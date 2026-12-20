@@ -1,7 +1,11 @@
 // adaptive_recycle.inc — Prompt probing, online neuron/expert promotion, NLL eval, and state reset
     // Evaluate exact BF16 LM-head log-prob of target_tok & greedy top-1 at position pos (for scientific PPL/KL ablations!)
     std::pair<float, int> eval_step_nll(int tok_id, int pos, int target_tok) {
-        step(tok_id, pos, true); // run full 64 layers, skip sampled LM head
+        // [v1.2-mtp] Suppress blk.40 catch-up during skip_lm so b_hc_x stays at exact trunk layer-(L-1) state
+        const bool prev_mtp_v = mtp_in_verify;
+        mtp_in_verify = true;
+        step(tok_id, pos, true); // run full trunk layers, skip sampled LM head
+        mtp_in_verify = prev_mtp_v;
         // Read final hidden state x (post final RMSNorm) from GPU -> exact BF16 dot against ALL V or top-2048 + target!
         const auto& C = model.cfg;
         int H = C.hidden_size, V = C.vocab_size;

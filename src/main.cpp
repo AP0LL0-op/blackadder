@@ -278,6 +278,7 @@ int main(int argc, char** argv) {
             int n_eval = std::min<int>((int)ids.size() - 1, 140);
             int start_eval = std::max(1, n_eval - 48);
             eng.reset();
+            eng.mtp_active = false; // [v1.2-mtp] NLL eval scores trunk logits only; skip unused blk.40 catchups
             auto t0 = std::chrono::steady_clock::now();
             double nll_sum = 0.0; int n_cnt = 0;
             std::string top1_csv;
