@@ -513,7 +513,7 @@
                 vkCmdCopyBuffer(cmd, b_idx_pool_acc.buf, b_mtp_pool_acc_snap.buf, 1, &c_pa);
                 transfer_barrier();
             }
-            if (n_comp > (uint32_t)idx_top_pools) {
+            if (!skip_lm && n_comp > (uint32_t)idx_top_pools) { // [v1.2-mtp] skip QSA top-K when KV/QSA-only
                 emit_w(p_idx_q, p_s8_idx_q, ML.idx_q);
                 barrier();
                 IdxPC ipc1{1u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 0u,
@@ -566,6 +566,10 @@
                        (uint32_t)pos, (uint32_t)pos + 1u, qsa_active ? 1u : 0u,
                        qsa_active ? (uint32_t)idx_top_pools : 0u};
             dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads + lnkv);
+            if (skip_lm) { // [v1.2-mtp] KV+QSA-only fast exit: post-ph=0 ops are dead outputs (pending_h comes from trunk)
+                submit_and_wait();
+                return 0;
+            }
             barrier();
             apc.ph = 1u;
             dispatch2d(p_attn, &apc, sizeof(apc), lnkv * g_chunks, n_splits);
@@ -742,14 +746,12 @@
         if (!mtp_active || B <= 0) return;
         const auto& C = model.cfg;
         const auto& ML = model.mtp.layer;
-        const int H = C.hidden_size, NE = C.num_experts, TK = C.num_experts_per_tok, MI = C.moe_intermediate_size;
-        const int SI = C.shared_expert_intermediate_size;
+        const int H = C.hidden_size;
         const int kv_slot_idx = C.num_hidden_layers;
         const uint32_t W = (uint32_t)C.hc_width();
         const uint32_t R = (uint32_t)C.hc_low_rank;
         const float inv_nhc = 1.0f / (float)C.n_hc;
         const uint32_t hc_lo_str = (uint32_t)(C.hc_low_rank + C.n_hc);
-        const uint32_t act_mode = C.use_gelu ? 4u : 0u;
         const uint32_t q_dim = (uint32_t)C.max_q_dim();
         const uint32_t q_proj_out = C.has_q_gate ? (q_dim * 2u) : q_dim;
         const uint32_t kv_dim = (uint32_t)C.max_kv_dim();
@@ -766,6 +768,7 @@
             } else {
                 VkBufferCopy ch{0, 0, (VkDeviceSize)W * 4ULL};
                 vkCmdCopyBuffer(cmd, b_mtp_h_pending.buf, b_mtp_h_in.buf, 1, &ch);
+                transfer_barrier(); // [v1.2-mtp] prevent WAR hazard before overwriting b_mtp_h_pending
                 VkBufferCopy cp{0, 0, (VkDeviceSize)W * 4ULL};
                 vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_pending.buf, 1, &cp);
             }
@@ -775,9 +778,7 @@
             return;
         }
 
-        struct GemvS4PC    { uint32_t q, s, xo, yo, M, K, add; float sc; };
         struct GemmBatchPC { uint32_t q, s, x_str_v4, y_str_f32, M, K, B; float sc; };
-        struct VecPC       { uint32_t mode, N; float sc; uint32_t pad; };
         struct HcPC        { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
         struct IdxPC       { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
         struct MtpPrepPC   { uint32_t B, H, n_hc, enorm_off, hnorm_off, h_in_off_f32; float eps; };
@@ -812,21 +813,8 @@
             dispatch(p_hc_ops_attn_b, &h2, sizeof(h2), ((uint32_t)(B * H) + 255u) / 256u);
             barrier();
         };
-        auto emit_hc_combine_b = [&](const VkPipe& hp, uint32_t lo_str) {
-            HcPC h3{3u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, R, lo_str, 0u, C.rms_norm_eps, inv_nhc};
-            dispatch(hp, &h3, sizeof(h3), ((uint32_t)(B * H) + 255u) / 256u);
-            barrier();
-        };
-        auto dispatch2d_dyn = [&](const VkPipe& p, const void* pc, uint32_t sz,
-                                  const uint32_t* dyn_offs, uint32_t n_dyn, uint32_t gx, uint32_t gy) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.dset, n_dyn, dyn_offs);
-            vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sz, pc);
-            vkCmdDispatch(cmd, gx, gy, 1);
-        };
 
         mtp_fill_embed_io(tok_ids, B);
-        VecPC va_b{1u, (uint32_t)(B * H), 1.0f, 0u};
 
         begin_cmd();
         VkBufferCopy c_eb{0, 0, (VkDeviceSize)B * H * 4ULL};
@@ -841,6 +829,7 @@
             vkCmdCopyBuffer(cmd, b_mtp_h_pending.buf, b_mtp_h_in.buf, 1, &ch0);
             VkBufferCopy chr{0, (VkDeviceSize)W * 4ULL, (VkDeviceSize)(B - 1) * W * 4ULL};
             vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_in.buf, 1, &chr);
+            transfer_barrier(); // [v1.2-mtp] prevent WAR hazard before overwriting b_mtp_h_pending
             VkBufferCopy cp{(VkDeviceSize)(B - 1) * W * 4ULL, 0, (VkDeviceSize)W * 4ULL};
             vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_pending.buf, 1, &cp);
         }
@@ -858,7 +847,7 @@
 
         emit_hc_mix_b(ML.hc_attn_norm_off, ML.hc_attn_down_inject, ML.hc_attn_up, hc_lo_str);
 
-        uint32_t qsa_sel_stride = 0u;
+        // [v1.2-mtp] Populate QSA pool keys (mode=0) & KV cache (ph=0) only; skip dead idx_q/attn(ph=1)/wo/MoE
         if (C.has_sparse_indexer && ML.has_indexer && mtp_full_idx >= 0) {
             uint32_t fi = (uint32_t)mtp_full_idx;
             uint32_t idim = (uint32_t)C.indexer_key_length;
@@ -876,38 +865,6 @@
                       idim, inh, lrd_i, kpool, n_comp, (uint32_t)idx_top_pools,
                       ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
             dispatch(p_idx_ops_b, &ipc, sizeof(ipc), 1u);
-            if (n_comp > (uint32_t)idx_top_pools) {
-                barrier();
-                GemmBatchPC pq{(uint32_t)(ML.idx_q.off_q >> 4), (uint32_t)(ML.idx_q.off_s >> 2),
-                               (uint32_t)(H >> 2), inh * idim, (uint32_t)ML.idx_q.M, (uint32_t)ML.idx_q.K, (uint32_t)B, 1.0f};
-                dispatch2d((ML.idx_q.fmt == FMT_S8 && p_bs8_idx_q.pipe) ? p_bs8_idx_q : p_idx_q_b[ML.idx_q.slab_id & 3],
-                           &pq, sizeof(pq), ((uint32_t)ML.idx_q.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
-                barrier();
-                const uint32_t qsa_stride = 1u + (uint32_t)idx_top_pools;
-                for (int b = 0; b < B; ++b) {
-                    uint32_t pb = (uint32_t)(pos0 + b);
-                    uint32_t n_comp_b = (pb + 1u) / kpool;
-                    if (n_comp_b <= (uint32_t)idx_top_pools) {
-                        IdxPC ipc3{3u, fi, (uint32_t)idx_max_pools, pb, (uint32_t)b * qsa_stride,
-                                   idim, inh, lrd_i, kpool, n_comp_b, (uint32_t)idx_top_pools,
-                                   ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
-                        dispatch(p_idx_ops_b, &ipc3, sizeof(ipc3), 1u);
-                    } else {
-                        IdxPC ipc1{1u, fi, (uint32_t)idx_max_pools, pb, (uint32_t)b,
-                                   idim, inh, lrd_i, kpool, n_comp_b, (uint32_t)idx_top_pools,
-                                   ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
-                        dispatch(p_idx_ops_b, &ipc1, sizeof(ipc1), inh);
-                        barrier();
-                        IdxPC ipc2 = ipc1; ipc2.mode = 2u;
-                        dispatch(p_idx_ops_b, &ipc2, sizeof(ipc2), (n_comp_b + 3u) / 4u);
-                        barrier();
-                        IdxPC ipc3 = ipc1; ipc3.mode = 3u; ipc3.B = (uint32_t)b * qsa_stride;
-                        dispatch(p_idx_ops_b, &ipc3, sizeof(ipc3), 1u);
-                        barrier();
-                    }
-                }
-                qsa_sel_stride = qsa_stride;
-            }
         }
 
         emit_bs8(p_bl_q, p_bs8_q, ML.wq, (uint32_t)H, q_proj_out);
@@ -923,262 +880,13 @@
             uint32_t flags = (ML.has_qk_norm ? 1u : 0u) | (C.one_plus_w_norm ? 2u : 0u)
                            | (ML.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
                            | (C.has_v_norm ? 16u : 0u) | (ML.k_eq_v ? 32u : 0u)
-                           | (C.layer_rope_prop(kv_slot_idx) ? 64u : 0u)
-                           | (qsa_sel_stride > 0u ? 128u : 0u);
+                           | (C.layer_rope_prop(kv_slot_idx) ? 64u : 0u);
             AttnPrefillPC pfpc{0u, kv_layer_base_u32[kv_slot_idx], (uint32_t)pos0, (uint32_t)B, kv_layer_max_slots[kv_slot_idx],
                                (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                ML.q_norm_off, ML.k_norm_off, ML.q_bias_off, ML.k_bias_off, ML.v_bias_off,
                                q_proj_out, kv_dim, aout_dim,
-                               C.rms_norm_eps, l_theta, l_asc, 0u, (uint32_t)pos0, qsa_sel_stride};
+                               C.rms_norm_eps, l_theta, l_asc, 0u, (uint32_t)pos0, 0u};
             dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), (uint32_t)C.num_attention_heads + lnkv, (uint32_t)B);
-            barrier();
-            pfpc.ph = 1u;
-            uint32_t pf_gx = (lhd == 128u) ? (lnkv * ((((uint32_t)C.num_attention_heads / std::max(1u, lnkv)) + 3u) >> 2u)) : (uint32_t)C.num_attention_heads;
-            uint32_t pf_gy = (lhd == 128u) ? (uint32_t)B : (((uint32_t)B + 3u) >> 2u);
-            dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), pf_gx, pf_gy);
-            barrier();
-        }
-        emit_bs8(p_bl_o, p_bs8_o, ML.wo, aout_dim, (uint32_t)H);
-        barrier();
-        emit_hc_combine_b(p_hc_ops_attn_b, hc_lo_str);
-        emit_hc_mix_b(ML.hc_ffn_norm_off, ML.hc_ffn_down_inject, ML.hc_ffn_up, hc_lo_str);
-
-        if (ML.has_shared_expert) {
-            emit_bs8(p_bl_g, p_bs8_g, ML.wgate, (uint32_t)H, (uint32_t)SI);
-            emit_bs8(p_bl_u, p_bs8_u, ML.wup,   (uint32_t)H, (uint32_t)SI);
-            barrier();
-            VecPC vsw_b{act_mode, (uint32_t)(B * SI), 1.0f, 0u};
-            dispatch(p_swiglu_b, &vsw_b, sizeof(vsw_b), ((uint32_t)(B * SI) + 255u) / 256u);
-            barrier();
-            emit_bs8(p_bl_d, p_bs8_d, ML.wdown, (uint32_t)SI, (uint32_t)H);
-            barrier();
-        }
-        transfer_barrier();
-        VkBufferCopy c_rb_xn{0, 0, (VkDeviceSize)B * H * 4ULL};
-        vkCmdCopyBuffer(cmd, b_xn_b.buf, b_rb.buf, 1, &c_rb_xn);
-        submit_and_wait();
-
-        const float* rb = (const float*)b_rb.mapped;
-        std::vector<std::vector<float>> Xn_b(B, std::vector<float>(H));
-        for (int b = 0; b < B; ++b) std::memcpy(Xn_b[b].data(), rb + (size_t)b * H, (size_t)H * 4ULL);
-
-        const float* rw    = model.misc_f32.data() + ML.router_off;
-        const float* rbias = ML.has_router_bias ? (model.misc_f32.data() + ML.router_bias_off) : nullptr;
-        const float* shgw  = ML.has_shared_gate ? (model.misc_f32.data() + ML.sh_gate_off) : nullptr;
-        std::vector<std::vector<std::pair<int, float>>> gpu_hits_b(B), cpu_misses_b(B);
-        std::vector<float> sh_scales(B, 1.0f);
-        bool any_cpu_miss = false;
-        for (int b = 0; b < B; ++b) {
-            const float* xv = Xn_b[b].data();
-            if (shgw) {
-                float ds = 0.0f; for (int i = 0; i < H; ++i) ds += shgw[i] * xv[i];
-                sh_scales[b] = 1.0f / (1.0f + std::exp(-ds));
-            }
-            std::vector<float> rlog(NE, 0.0f), sig_raw;
-            std::vector<std::pair<float, int>> sc_e(NE);
-            for (int e = 0; e < NE; ++e) {
-                const float* er = rw + (size_t)e * H;
-                __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
-                int c = 0;
-                for (; c + 16 <= H; c += 16) {
-                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(er + c),     _mm256_loadu_ps(xv + c),     s0);
-                    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(er + c + 8), _mm256_loadu_ps(xv + c + 8), s1);
-                }
-                float res = hsum256(_mm256_add_ps(s0, s1));
-                for (; c < H; ++c) res += er[c] * xv[c];
-                rlog[e] = res;
-            }
-            if (C.use_sigmoid_router) {
-                sig_raw.resize(NE);
-                for (int e = 0; e < NE; ++e) {
-                    float s = 1.0f / (1.0f + std::exp(-rlog[e]));
-                    sig_raw[e] = s;
-                    sc_e[e] = {s + (rbias ? rbias[e] : 0.0f), e};
-                }
-            } else {
-                float mx = -1e30f;
-                for (int e = 0; e < NE; ++e) if (rlog[e] > mx) mx = rlog[e];
-                for (int e = 0; e < NE; ++e) sc_e[e] = {std::exp(rlog[e] - mx), e};
-            }
-            std::partial_sort(sc_e.begin(), sc_e.begin() + TK, sc_e.end(),
-                              [](const auto& a, const auto& c) { return a.first > c.first; });
-            double top_sum = 0.0;
-            for (int k = 0; k < TK; ++k) {
-                int e = sc_e[k].second;
-                top_sum += C.use_sigmoid_router ? (double)sig_raw[e] : (double)sc_e[k].first;
-            }
-            for (int k = 0; k < TK; ++k) {
-                int e = sc_e[k].second;
-                float raw_w = C.use_sigmoid_router ? sig_raw[e] : sc_e[k].first;
-                float wt = (C.norm_topk_prob ? (float)((double)raw_w / std::max(1e-12, top_sum)) : raw_w) * C.routed_scaling_factor;
-                mtp_exp_hits[e]++;
-                int sl = mtp_exp_slot[e];
-                if (sl >= 0) gpu_hits_b[b].push_back({sl, wt});
-                else         { cpu_misses_b[b].push_back({-sl - 1, wt}); any_cpu_miss = true; }
-            }
-        }
-
-        begin_cmd();
-        vkCmdFillBuffer(cmd, b_x_b.buf, 0, (VkDeviceSize)B * H * 4ULL, 0);
-        transfer_barrier();
-        if (ML.has_shared_expert && !ML.has_shared_gate) {
-            dispatch(p_add_sub_b, &va_b, sizeof(va_b), ((uint32_t)(B * H) + 255u) / 256u);
-            barrier();
-        }
-        if (moe_grouped_gpu_active) {
-            if (ML.has_shared_expert && ML.has_shared_gate) {
-                for (int b = 0; b < B; ++b) {
-                    uint32_t d_off[2] = {(uint32_t)((size_t)b * H * 4ULL), (uint32_t)((size_t)b * H * 4ULL)};
-                    VecPC vsh{1u, (uint32_t)H, sh_scales[b], 0u};
-                    dispatch2d_dyn(p_add_sub_dyn, &vsh, sizeof(vsh), d_off, 2, ((uint32_t)H + 255u) / 256u, 1u);
-                }
-                barrier();
-            }
-            struct GpuHit { int tok; float wt; };
-            struct GpuGrp { int slot, off, nh; };
-            struct TokHitOut { int hit_idx; float wt; };
-            const int n_hot = std::max(0, ML.gpu_hot_experts);
-            std::vector<std::vector<GpuHit>> by_gpu(n_hot);
-            std::vector<int> active_slots;
-            int total_hits = 0;
-            for (int b = 0; b < B; ++b)
-                for (const auto& gh : gpu_hits_b[b])
-                    if (gh.first >= 0 && gh.first < n_hot) {
-                        if (by_gpu[gh.first].empty()) active_slots.push_back(gh.first);
-                        by_gpu[gh.first].push_back({b, gh.second});
-                        total_hits++;
-                    }
-            if (total_hits > 0) {
-                std::vector<GpuGrp> groups; groups.reserve(active_slots.size());
-                std::vector<std::vector<TokHitOut>> tok_outs(B);
-                std::vector<VkBufferCopy> gc; gc.reserve(total_hits);
-                int cur_off = 0;
-                for (int sl : active_slots) {
-                    const auto& hs = by_gpu[sl];
-                    groups.push_back({sl, cur_off, (int)hs.size()});
-                    for (size_t k = 0; k < hs.size(); ++k) {
-                        int hi = cur_off + (int)k;
-                        gc.push_back({(VkDeviceSize)hs[k].tok * H * 4ULL, (VkDeviceSize)hi * H * 4ULL, (VkDeviceSize)H * 4ULL});
-                        tok_outs[hs[k].tok].push_back({hi, hs[k].wt});
-                    }
-                    cur_off += (int)hs.size();
-                }
-                transfer_barrier();
-                vkCmdCopyBuffer(cmd, b_xn_b.buf, b_moe_xin.buf, (uint32_t)gc.size(), gc.data());
-                transfer_barrier();
-                const int eslab = ML.gpu_exp_slab & 3;
-                for (const auto& grp : groups) {
-                    uint64_t eb = ML.gpu_exp_off + (uint64_t)grp.slot * model.exp_one_bytes;
-                    if (grp.nh == 1) {
-                        GemvS4PC pg{(uint32_t)((eb + model.exp_off_gq) >> 4), (uint32_t)((eb + model.exp_off_gs) >> 2),
-                                    (uint32_t)(((size_t)grp.off * H) >> 2), (uint32_t)((size_t)grp.off * MI), (uint32_t)MI, (uint32_t)H, 0u, 1.0f};
-                        GemvS4PC pu{(uint32_t)((eb + model.exp_off_uq) >> 4), (uint32_t)((eb + model.exp_off_us) >> 2),
-                                    (uint32_t)(((size_t)grp.off * H) >> 2), (uint32_t)((size_t)grp.off * MI), (uint32_t)MI, (uint32_t)H, 0u, 1.0f};
-                        dispatch(p_sl_eg_m[eslab], &pg, sizeof(pg), ((uint32_t)MI + 7u) / 8u);
-                        dispatch(p_sl_eu_m[eslab], &pu, sizeof(pu), ((uint32_t)MI + 7u) / 8u);
-                    } else {
-                        uint32_t d_gu[2] = {(uint32_t)((size_t)grp.off * H * 4ULL), (uint32_t)((size_t)grp.off * MI * 4ULL)};
-                        GemmBatchPC pg{(uint32_t)((eb + model.exp_off_gq) >> 4), (uint32_t)((eb + model.exp_off_gs) >> 2),
-                                       (uint32_t)(H >> 2), (uint32_t)MI, (uint32_t)MI, (uint32_t)H, (uint32_t)grp.nh, 1.0f};
-                        GemmBatchPC pu{(uint32_t)((eb + model.exp_off_uq) >> 4), (uint32_t)((eb + model.exp_off_us) >> 2),
-                                       (uint32_t)(H >> 2), (uint32_t)MI, (uint32_t)MI, (uint32_t)H, (uint32_t)grp.nh, 1.0f};
-                        dispatch2d_dyn(p_bl_eg_dyn[eslab], &pg, sizeof(pg), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
-                        dispatch2d_dyn(p_bl_eu_dyn[eslab], &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
-                    }
-                }
-                barrier();
-                VecPC ves{act_mode, (uint32_t)((size_t)total_hits * MI), 1.0f, 0u};
-                dispatch(p_eswiglu_m, &ves, sizeof(ves), ((uint32_t)((size_t)total_hits * MI) + 255u) / 256u);
-                barrier();
-                for (const auto& grp : groups) {
-                    uint64_t eb = ML.gpu_exp_off + (uint64_t)grp.slot * model.exp_one_bytes;
-                    if (grp.nh == 1) {
-                        GemvS4PC pd{(uint32_t)((eb + model.exp_off_dq) >> 4), (uint32_t)((eb + model.exp_off_ds) >> 2),
-                                    (uint32_t)(((size_t)grp.off * MI) >> 2), (uint32_t)((size_t)grp.off * H), (uint32_t)H, (uint32_t)MI, 0u, 1.0f};
-                        dispatch(p_sl_ed_m[eslab], &pd, sizeof(pd), ((uint32_t)H + 7u) / 8u);
-                    } else {
-                        uint32_t d_dn[2] = {(uint32_t)((size_t)grp.off * MI * 4ULL), (uint32_t)((size_t)grp.off * H * 4ULL)};
-                        GemmBatchPC pd{(uint32_t)((eb + model.exp_off_dq) >> 4), (uint32_t)((eb + model.exp_off_ds) >> 2),
-                                       (uint32_t)(MI >> 2), (uint32_t)H, (uint32_t)H, (uint32_t)MI, (uint32_t)grp.nh, 1.0f};
-                        dispatch2d_dyn(p_bl_ed_dyn[eslab], &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
-                    }
-                }
-                barrier();
-                size_t max_r = 0;
-                for (int b = 0; b < B; ++b) if (tok_outs[b].size() > max_r) max_r = tok_outs[b].size();
-                for (size_t k = 0; k < max_r; ++k) {
-                    for (int b = 0; b < B; ++b) {
-                        if (k >= tok_outs[b].size()) continue;
-                        uint32_t d_rd[2] = {(uint32_t)((size_t)tok_outs[b][k].hit_idx * H * 4ULL), (uint32_t)((size_t)b * H * 4ULL)};
-                        VecPC vr{1u, (uint32_t)H, tok_outs[b][k].wt, 0u};
-                        dispatch2d_dyn(p_add_moe_dyn, &vr, sizeof(vr), d_rd, 2, ((uint32_t)H + 255u) / 256u, 1u);
-                    }
-                    if (k + 1 < max_r) barrier();
-                }
-            }
-            barrier();
-        } else {
-            const VkPipe& peg = p_sl_eg[ML.gpu_exp_slab & 3];
-            const VkPipe& peu = p_sl_eu[ML.gpu_exp_slab & 3];
-            const VkPipe& ped = p_sl_ed[ML.gpu_exp_slab & 3];
-            for (int b = 0; b < B; ++b) {
-                bool need_b = (!gpu_hits_b[b].empty()) || (ML.has_shared_expert && ML.has_shared_gate);
-                if (!need_b) continue;
-                VkBufferCopy cx_in{(VkDeviceSize)b * H * 4ULL, 0, (VkDeviceSize)H * 4ULL};
-                vkCmdCopyBuffer(cmd, b_x_b.buf, b_x.buf, 1, &cx_in);
-                if (!gpu_hits_b[b].empty()) vkCmdCopyBuffer(cmd, b_xn_b.buf, b_xn.buf, 1, &cx_in);
-                if (ML.has_shared_expert && ML.has_shared_gate) vkCmdCopyBuffer(cmd, b_sub_b.buf, b_sub.buf, 1, &cx_in);
-                transfer_barrier();
-                if (!gpu_hits_b[b].empty()) {
-                    const auto& gh = gpu_hits_b[b];
-                    for (size_t k = 0; k < gh.size(); ++k) {
-                        uint64_t eb = ML.gpu_exp_off + (uint64_t)gh[k].first * model.exp_one_bytes;
-                        GemvS4PC pg{(uint32_t)((eb + model.exp_off_gq) >> 4), (uint32_t)((eb + model.exp_off_gs) >> 2), 0u, (uint32_t)(k * MI), (uint32_t)MI, (uint32_t)H, 0u, 1.0f};
-                        GemvS4PC pu{(uint32_t)((eb + model.exp_off_uq) >> 4), (uint32_t)((eb + model.exp_off_us) >> 2), 0u, (uint32_t)(k * MI), (uint32_t)MI, (uint32_t)H, 0u, 1.0f};
-                        dispatch(peg, &pg, sizeof(pg), ((uint32_t)MI + 7u) / 8u);
-                        dispatch(peu, &pu, sizeof(pu), ((uint32_t)MI + 7u) / 8u);
-                    }
-                    barrier();
-                    VecPC ves{act_mode, (uint32_t)(gh.size() * MI), 1.0f, 0u};
-                    dispatch(p_eswiglu, &ves, sizeof(ves), ((uint32_t)(gh.size() * MI) + 255u) / 256u);
-                    barrier();
-                    for (size_t k = 0; k < gh.size(); ++k) {
-                        uint64_t eb = ML.gpu_exp_off + (uint64_t)gh[k].first * model.exp_one_bytes;
-                        GemvS4PC pd{(uint32_t)((eb + model.exp_off_dq) >> 4), (uint32_t)((eb + model.exp_off_ds) >> 2), (uint32_t)((k * MI) >> 2), (uint32_t)(k * H), (uint32_t)H, (uint32_t)MI, 0u, gh[k].second};
-                        dispatch(ped, &pd, sizeof(pd), ((uint32_t)H + 7u) / 8u);
-                    }
-                    barrier();
-                    VecPC ver{3u, (uint32_t)H, 1.0f, (uint32_t)gh.size()};
-                    dispatch(p_ered, &ver, sizeof(ver), ((uint32_t)H + 255u) / 256u);
-                    transfer_barrier();
-                }
-                if (ML.has_shared_expert && ML.has_shared_gate) {
-                    VecPC vsh{1u, (uint32_t)H, sh_scales[b], 0u};
-                    dispatch(p_add_sub, &vsh, sizeof(vsh), ((uint32_t)H + 255u) / 256u);
-                    transfer_barrier();
-                }
-                VkBufferCopy cx_out{0, (VkDeviceSize)b * H * 4ULL, (VkDeviceSize)H * 4ULL};
-                vkCmdCopyBuffer(cmd, b_x.buf, b_x_b.buf, 1, &cx_out);
-                transfer_barrier();
-            }
-        }
-        if (any_cpu_miss) {
-            std::vector<std::vector<float>> Sub_b(B, std::vector<float>(H));
-            ORO_VK_CHECK(vkEndCommandBuffer(cmd));
-            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-            ORO_VK_CHECK(vkResetFences(dev, 1, &sync_fence));
-            ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, sync_fence));
-            run_cpu_moe_experts_batch(ML, Xn_b, B, cpu_misses_b, Sub_b);
-            ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
-            begin_cmd();
-            float* io = (float*)b_io.mapped;
-            for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, Sub_b[b].data(), (size_t)H * 4ULL);
-            transfer_barrier();
-            VkBufferCopy c_sub{0, 0, (VkDeviceSize)B * H * 4ULL};
-            vkCmdCopyBuffer(cmd, b_io.buf, b_sub_b.buf, 1, &c_sub);
-            transfer_barrier();
-            dispatch(p_add_sub_b, &va_b, sizeof(va_b), ((uint32_t)(B * H) + 255u) / 256u);
-            barrier();
         }
         submit_and_wait();
         mtp_synced_len = pos0 + B;
