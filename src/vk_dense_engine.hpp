@@ -118,7 +118,7 @@ public:
     VkPipe p_sl_eg_m[MAX_S4_SLABS]{}, p_sl_eu_m[MAX_S4_SLABS]{}, p_sl_ed_m[MAX_S4_SLABS]{}, p_eswiglu_m{};
     VkPipe p_bl_eg_dyn[MAX_S4_SLABS]{}, p_bl_eu_dyn[MAX_S4_SLABS]{}, p_bl_ed_dyn[MAX_S4_SLABS]{}, p_add_sub_dyn{}, p_add_moe_dyn{};
     // Qwen4-exp Hyper-Connections, PLE, and Sparse Indexer pipelines
-    VkPipe p_hc_ops_attn{}, p_hc_ops_moe{}, p_hc_ops_attn_b{}, p_hc_ops_moe_b{};
+    VkPipe p_hc_ops_attn{}, p_hc_ops_moe{}, p_hc_ops_moe_io{}, p_hc_ops_attn_b{}, p_hc_ops_moe_b{}; // [v1.2-turbo]
     VkPipe p_hc_dn[MAX_S4_SLABS]{}, p_hc_up[MAX_S4_SLABS]{}, p_hc_dn_b[MAX_S4_SLABS]{}, p_hc_up_b[MAX_S4_SLABS]{};
     VkPipe p_ple_k[MAX_S4_SLABS]{}, p_ple_v[MAX_S4_SLABS]{}, p_ple_k_b[MAX_S4_SLABS]{}, p_ple_v_b[MAX_S4_SLABS]{}, p_ple_fuse{}, p_ple_fuse_b{};
     VkPipe p_idx_q[MAX_S4_SLABS]{}, p_idx_k[MAX_S4_SLABS]{}, p_idx_q_b[MAX_S4_SLABS]{}, p_idx_k_b[MAX_S4_SLABS]{}, p_idx_ops{}, p_idx_ops_b{};
@@ -127,6 +127,10 @@ public:
     VkPipe p_s8_hc_dn{}, p_s8_hc_up{}, p_s8_ple_k{}, p_s8_ple_v{}, p_s8_idx_q{}, p_s8_idx_k{};
     VkPipe p_bs8_q{}, p_bs8_k{}, p_bs8_v{}, p_bs8_o{}, p_bs8_g{}, p_bs8_u{}, p_bs8_d{}, p_bs8_qkv{}, p_bs8_z{};
     VkPipe p_bs8_hc_dn{}, p_bs8_hc_up{}, p_bs8_ple_k{}, p_bs8_ple_v{}, p_bs8_idx_q{}, p_bs8_idx_k{};
+    // [v1.2-turbo] DP4A int8xint8 FMT_S8 prefill pipelines + HC/PLE quantizers
+    VkPipe p_is8_q{}, p_is8_k{}, p_is8_v{}, p_is8_o{}, p_is8_g{}, p_is8_u{}, p_is8_d{}, p_is8_qkv{}, p_is8_z{};
+    VkPipe p_is8_hc_dn{}, p_is8_hc_up{}, p_is8_ple_k{}, p_is8_ple_v{}, p_is8_idx_q{}, p_is8_idx_k{};
+    VkPipe p_qx_hc_xn{}, p_qx_hc_lo{}, p_qx_ple_emb{};
     bool s8_active = false;
     // Core ops
     VkPipe p_rmsnorm, p_rmsnorm_sub, p_rmsnorm_f, p_rmsnorm_fb, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
@@ -217,7 +221,8 @@ public:
     std::vector<std::vector<float>> tl_out; // [nt][H] L1-resident thread-private W_down_T accumulators
     static constexpr int MAX_SPEC_B = 16;
     static constexpr int MAX_PREFILL_B = 64;
-    static constexpr int MAX_MOE_PREFILL_B = 64;
+    static constexpr int MAX_MOE_PREFILL_B = 256; // [v1.2-turbo] upper cap; runtime moe_prefill_b defaults to 128 on >=12 GiB VRAM (OROCHI_MOE_PREFILL_B)
+    int moe_prefill_b = 64;                       // [v1.2-turbo]
     int spec_k = 0;           // 0 = Single-Pass 4-bit GPU + 2-bit Exact-Gate Cold (~15 tok/s!); set OROCHI_SPEC_K=5 for batched verify
     float s2_1tok_gate_thr = -0.10f; // Exact 2-bit W_gate firing threshold for B=1 single-pass (OROCHI_S2_1TOK_THR)
     int spec_draft_k = 384;   // Fast Dual-Brain draft K_COLD (verified 100% exact 17,408/17,408 in 4-bit S4!)
@@ -328,6 +333,17 @@ public:
 
     // Cooperative cancellation flag for aborting long prefills cleanly between layers
     std::atomic<bool> cancel_requested{false};
+
+    // [v1.2-turbo] Idempotent cleanup hook for v1.2-turbo pipes; call from teardown_vulkan_engine() before destroying dev.
+    void free_v12_turbo_resources() {
+        if (!dev) return;
+        free_pipe(p_is8_q); free_pipe(p_is8_k); free_pipe(p_is8_v); free_pipe(p_is8_o);
+        free_pipe(p_is8_g); free_pipe(p_is8_u); free_pipe(p_is8_d); free_pipe(p_is8_qkv); free_pipe(p_is8_z);
+        free_pipe(p_is8_hc_dn); free_pipe(p_is8_hc_up); free_pipe(p_is8_ple_k); free_pipe(p_is8_ple_v);
+        free_pipe(p_is8_idx_q); free_pipe(p_is8_idx_k);
+        free_pipe(p_qx_hc_xn); free_pipe(p_qx_hc_lo); free_pipe(p_qx_ple_emb);
+        free_pipe(p_hc_ops_moe_io);
+    }
 
     // Modular engine implementation units (zero virtual-call overhead)
     #include "engine/vk_context.inc"

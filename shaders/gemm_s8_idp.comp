@@ -1,0 +1,170 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+
+// OROCHI Pure Vulkan 1.2 — BM=64 x BN=64 x BK=64 Signed dotPacked4x8EXT Planar 8-bit S8 GEMM [v1.2-turbo]
+// Consumes pre-quantized Q8_K32 activations from quant_x_i8.comp (mode=0, (0,2,1,3) byte lane order).
+// Multiplies planar FMT_S8 weights (int8[M, K] + 1 FP16 scale per 32 weights) natively on RDNA2/RDNA3 DP4A.
+// WG: 16x16 = 256 threads | 4x4 register tile | 128-bit uvec4/ivec4 prefetch | K-stride phase rotation.
+// Target: <= 128 VGPRs, 0 spills, forced Wave32.
+// Does NOT require shaderInt8, storageBuffer8BitAccess, storageBuffer16BitAccess, or Float16.
+// Dispatch: ((M + 63) / 64, (B + 63) / 64, 1)
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer SlabU4  { uvec4 w_u4[];  };
+layout(std430, binding = 1) readonly buffer SlabS16 { uint  w_s16[]; };
+layout(std430, binding = 2) readonly buffer InXq    { ivec4 x_q4[];  };
+layout(std430, binding = 3) readonly buffer InXs    { float x_sc[];  };
+layout(std430, binding = 4) writeonly buffer OutY   { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off_u4;   // byte_offset_qs / 16
+    uint s_off_f32;  // byte_offset_scales / 4
+    uint x_str_q;    // per-token x_q stride in int32 (K / 4; must be multiple of 4 -> K % 128 == 0)
+    uint y_str_f32;  // per-token output stride in floats
+    uint M;
+    uint K;          // multiple of 128 (so ng = K >> 5 is multiple of 4, even tiles)
+    uint B;          // batch tokens
+    float scale_out;
+} pc;
+
+// +4 pad eliminates LDS bank conflicts
+shared int   s_W[16][68];
+shared int   s_X[16][68];
+shared float s_ws[2][64];
+shared float s_xs[2][64];
+
+// Swap byte lanes (0,1,2,3) -> (0,2,1,3) to match quant_x_i8.comp mode=0 packing
+int swizzle_0213(uint w) {
+    return int((w & 0xFF0000FFu) | ((w & 0x0000FF00u) << 8u) | ((w & 0x00FF0000u) >> 8u));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255 (16x16 logical tile; local_size_x % 32 == 0 for REQUIRE_FULL_SUBGROUPS)
+    uint tx  = tid & 15u;              // 0..15 -> 4 tokens (n0 = tx*4 .. +3)
+    uint ty  = tid >> 4u;              // 0..15 -> 4 rows   (r0 = ty*4 .. +3)
+
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint b0 = gl_WorkGroupID.y * 64u;
+
+    uint ng = pc.K >> 5u;
+    if (ng == 0u) return;
+    uint nsw = ((pc.K >> 5u) + 1u) >> 1u;
+    uint row_u4 = ng << 1u;            // K / 16 uvec4 per row
+    uint x_str_u4 = pc.x_str_q >> 2u;  // K / 16 ivec4 per token
+
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+
+    uint w_r   = tid >> 2u;            // 0..63
+    uint w_sub = tid & 3u;             // 0..3 -> 1 uvec4 (16 int8 weights = 4 packed ints)
+    bool w_ok  = (m0 + w_r < pc.M);
+    uint w_qb  = pc.q_off_u4 + (m0 + w_r) * row_u4 + w_sub;
+    uint w_sb  = pc.s_off_f32 + (m0 + w_r) * nsw;
+
+    uint x_t    = tid >> 2u;           // 0..63
+    uint x_sub  = tid & 3u;            // 0..3 -> 1 ivec4 (16 int8 activations = 4 packed ints)
+    bool x_ok   = (b0 + x_t < pc.B);
+    uint x_off  = (b0 + x_t) * x_str_u4 + x_sub;
+    uint xs_off = (b0 + x_t) * ng;
+
+    uint r0 = ty * 4u;
+    uint n0 = tx * 4u;
+
+    // WG-uniform K-stride phase rotation breaks RDNA2 L2/DRAM set conflicts on K % 2048 == 0.
+    // p_off is always a multiple of 32 (even), preserving aligned (g, g+1) FP16 scale pairs.
+    bool is_p64 = (ng >= 64u) && ((ng & 63u) == 0u);
+    uint p_mask = (ng >= 256u) ? 7u : ((ng >= 128u) ? 3u : 1u);
+    uint p_off  = is_p64 ? ((gl_WorkGroupID.x & p_mask) * 32u) : 0u;
+    uint g0r    = p_off;
+    uint g1r    = p_off + 1u;
+
+    // Prefetch first BK=64 tile (2 groups of 32)
+    uvec4 pw   = w_ok ? w_u4[w_qb + (g0r << 1u)] : uvec4(0u);
+    uint  ps   = (w_ok && w_sub == 0u) ? w_s16[w_sb + (g0r >> 1u)] : 0u;
+    ivec4 px   = x_ok ? x_q4[x_off + (g0r << 1u)] : ivec4(0);
+    float pxs0 = (x_ok && x_sub == 0u) ? x_sc[xs_off + g0r] : 0.0;
+    float pxs1 = (x_ok && x_sub == 0u && ng > 1u) ? x_sc[xs_off + g1r] : 0.0;
+
+    uint wk = w_sub << 2u;
+    uint xk = x_sub << 2u;
+
+    for (uint g = 0u; g < ng; g += 2u) {
+        s_W[wk + 0u][w_r] = swizzle_0213(pw.x);
+        s_W[wk + 1u][w_r] = swizzle_0213(pw.y);
+        s_W[wk + 2u][w_r] = swizzle_0213(pw.z);
+        s_W[wk + 3u][w_r] = swizzle_0213(pw.w);
+        if (w_sub == 0u) {
+            vec2 sp = unpackHalf2x16(ps);
+            s_ws[0][w_r] = w_ok ? sp.x : 0.0;
+            s_ws[1][w_r] = (w_ok && (g + 1u < ng)) ? sp.y : 0.0;
+        }
+        s_X[xk + 0u][x_t] = px.x;
+        s_X[xk + 1u][x_t] = px.y;
+        s_X[xk + 2u][x_t] = px.z;
+        s_X[xk + 3u][x_t] = px.w;
+        if (x_sub == 0u) {
+            s_xs[0][x_t] = pxs0;
+            s_xs[1][x_t] = pxs1;
+        }
+        barrier();
+
+        uint gn = g + 2u;
+        if (gn < ng) {
+            uint gnr = gn + p_off;
+            if (is_p64 && gnr >= ng) gnr -= ng;
+            uint gn1r = gnr + 1u;
+            bool h1 = (gn + 1u < ng);
+            pw = w_ok ? w_u4[w_qb + (gnr << 1u)] : uvec4(0u);
+            if (w_sub == 0u) ps = w_ok ? w_s16[w_sb + (gnr >> 1u)] : 0u;
+            px = x_ok ? x_q4[x_off + (gnr << 1u)] : ivec4(0);
+            if (x_sub == 0u) {
+                pxs0 = x_ok ? x_sc[xs_off + gnr] : 0.0;
+                pxs1 = (x_ok && h1) ? x_sc[xs_off + gn1r] : 0.0;
+            }
+        }
+
+        vec4 xsa = vec4(s_xs[0][n0 + 0u], s_xs[0][n0 + 1u], s_xs[0][n0 + 2u], s_xs[0][n0 + 3u]);
+        vec4 xsb = vec4(s_xs[1][n0 + 0u], s_xs[1][n0 + 1u], s_xs[1][n0 + 2u], s_xs[1][n0 + 3u]);
+
+        for (uint hh = 0u; hh < 2u; ++hh) {
+            uint kb = hh << 3u;
+            // Per-K32 signed int32 sum max = 32 * 128 * 127 = 520,192 (zero int32 overflow)
+            ivec4 h0 = ivec4(0), h1 = ivec4(0), h2 = ivec4(0), h3 = ivec4(0);
+            for (uint k = 0u; k < 8u; ++k) {
+                int w0 = s_W[kb + k][r0 + 0u], w1 = s_W[kb + k][r0 + 1u];
+                int w2 = s_W[kb + k][r0 + 2u], w3 = s_W[kb + k][r0 + 3u];
+                int x0 = s_X[kb + k][n0 + 0u], x1 = s_X[kb + k][n0 + 1u];
+                int x2 = s_X[kb + k][n0 + 2u], x3 = s_X[kb + k][n0 + 3u];
+                #define D4(A, W) \
+                    A.x += dotPacked4x8EXT(W, x0); A.y += dotPacked4x8EXT(W, x1); \
+                    A.z += dotPacked4x8EXT(W, x2); A.w += dotPacked4x8EXT(W, x3);
+                D4(h0, w0) D4(h1, w1) D4(h2, w2) D4(h3, w3)
+                #undef D4
+            }
+            vec4 xs = (hh == 0u) ? xsa : xsb;
+            c0 = fma(vec4(h0), xs * s_ws[hh][r0 + 0u], c0);
+            c1 = fma(vec4(h1), xs * s_ws[hh][r0 + 1u], c1);
+            c2 = fma(vec4(h2), xs * s_ws[hh][r0 + 2u], c2);
+            c3 = fma(vec4(h3), xs * s_ws[hh][r0 + 3u], c3);
+        }
+        barrier();
+    }
+
+    float sc = pc.scale_out;
+    uint gr0 = m0 + r0;
+    uint gb0 = b0 + n0;
+
+    #define STORE_ROW(ROW, CV) \
+        if ((ROW) < pc.M) { \
+            vec4 v = (CV) * sc; \
+            if (gb0 + 0u < pc.B) y_out[(gb0 + 0u) * pc.y_str_f32 + (ROW)] = v.x; \
+            if (gb0 + 1u < pc.B) y_out[(gb0 + 1u) * pc.y_str_f32 + (ROW)] = v.y; \
+            if (gb0 + 2u < pc.B) y_out[(gb0 + 2u) * pc.y_str_f32 + (ROW)] = v.z; \
+            if (gb0 + 3u < pc.B) y_out[(gb0 + 3u) * pc.y_str_f32 + (ROW)] = v.w; \
+        }
+
+    STORE_ROW(gr0 + 0u, c0)
+    STORE_ROW(gr0 + 1u, c1)
+    STORE_ROW(gr0 + 2u, c2)
+    STORE_ROW(gr0 + 3u, c3)
+    #undef STORE_ROW
+}

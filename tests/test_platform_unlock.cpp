@@ -572,7 +572,7 @@ static void test_multi_slab_and_v10_compat(const fs::path& tmp_dir) {
 }
 
 int main() {
-    fs::path tmp_dir = fs::path("/home/darkfibr/.gemini/antigravity-cli/brain/49eb62e4-d305-4101-af15-651c02b9a8ab/scratch/platform_tests");
+    fs::path tmp_dir = fs::temp_directory_path() / "blackadder_platform_tests";
     fs::remove_all(tmp_dir);
     fs::create_directories(tmp_dir);
     test_lora_unit(tmp_dir);

@@ -608,6 +608,7 @@ static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
     eng.free_pipe(eng.p_bs8_g); eng.free_pipe(eng.p_bs8_u); eng.free_pipe(eng.p_bs8_d); eng.free_pipe(eng.p_bs8_qkv); eng.free_pipe(eng.p_bs8_z);
     eng.free_pipe(eng.p_bs8_hc_dn); eng.free_pipe(eng.p_bs8_hc_up); eng.free_pipe(eng.p_bs8_ple_k); eng.free_pipe(eng.p_bs8_ple_v);
     eng.free_pipe(eng.p_bs8_idx_q); eng.free_pipe(eng.p_bs8_idx_k);
+    eng.free_v12_turbo_resources();
 
     // 3. All VkBuf allocations (KV-Vault staging, dynamic slabs, caches, scratch, batch, MoE, S2, LM, ngram, PCIe, bidir)
     eng.free_buf(eng.kv_vault.b_stg_k); eng.free_buf(eng.kv_vault.b_stg_v); eng.free_buf(eng.kv_vault.b_q_rb);
