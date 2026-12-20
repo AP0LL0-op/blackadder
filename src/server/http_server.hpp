@@ -321,7 +321,7 @@ static void run_http_server(DenseVulkanEngine& eng, const BpeTokenizer& tok, int
                             eng.probe_prompt_hm = true; eng.step(ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
                             i++;
                         } else {
-                            int bs = (int)std::min<size_t>(DenseVulkanEngine::MAX_SPEC_B, batch_end - i);
+                            int bs = (int)std::min<size_t>(eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B, batch_end - i);
                             if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&ids[i], bs, (int)i);
                             else                      eng.verify_batch(&ids[i], bs, (int)i, true, nullptr);
                             i += (size_t)bs;
@@ -344,7 +344,7 @@ static void run_http_server(DenseVulkanEngine& eng, const BpeTokenizer& tok, int
                             eng.kv_vault.decode_ticks_since_recall = 0u;
                         } else {
                             while (i < pf_end && !bg.cancel_req.load()) {
-                                int bs = (int)std::min<size_t>(DenseVulkanEngine::MAX_SPEC_B, pf_end - i);
+                                int bs = (int)std::min<size_t>(eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B, pf_end - i);
                                 if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&ids[i], bs, (int)i);
                                 else                      eng.verify_batch(&ids[i], bs, (int)i, true, nullptr);
                                 i += (size_t)bs;
@@ -375,7 +375,7 @@ static void run_http_server(DenseVulkanEngine& eng, const BpeTokenizer& tok, int
                     bg.phase = "stopped"; return;
                 }
                 int nxt = 0;
-                if (eng.dual_brain_active && eng.spec_k > 0) {
+                if (eng.dual_brain_active && eng.spec_k > 0 && !eng.kv_vault.active) {
                     int last_id = ids.back();
                     eng.verify_batch(&last_id, 1, (int)ids.size() - 1, false, &nxt);
                 } else {
@@ -517,7 +517,7 @@ static void run_http_server(DenseVulkanEngine& eng, const BpeTokenizer& tok, int
                             eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
                             i++;
                         } else {
-                            int bs = (int)std::min<size_t>(DenseVulkanEngine::MAX_SPEC_B, batch_end - i);
+                            int bs = (int)std::min<size_t>(eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B, batch_end - i);
                             if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                             else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
                             i += (size_t)bs;
@@ -535,7 +535,7 @@ static void run_http_server(DenseVulkanEngine& eng, const BpeTokenizer& tok, int
                         } else {
                             while (i < pf_end) {
                                 if (oro_client_disconnected(sock)) { cancelled = true; break; }
-                                int bs = (int)std::min<size_t>(DenseVulkanEngine::MAX_SPEC_B, pf_end - i);
+                                int bs = (int)std::min<size_t>(eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B, pf_end - i);
                                 if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                                 else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
                                 i += (size_t)bs;
@@ -571,7 +571,7 @@ static void run_http_server(DenseVulkanEngine& eng, const BpeTokenizer& tok, int
                 prefill_prompt(cli, ids, pf_start, cancelled);
                 if (cancelled) { oro_close_sock(cli); continue; }
                 int nxt = 0;
-                if (eng.dual_brain_active && eng.spec_k > 0) {
+                if (eng.dual_brain_active && eng.spec_k > 0 && !eng.kv_vault.active) {
                     int last_id = ids.back();
                     eng.verify_batch(&last_id, 1, (int)ids.size() - 1, false, &nxt);
                 } else {
@@ -645,7 +645,7 @@ static void run_http_server(DenseVulkanEngine& eng, const BpeTokenizer& tok, int
                 prefill_prompt(cli, ids, pf_start, cancelled);
                 if (cancelled) { oro_close_sock(cli); continue; }
             int nxt = 0;
-            if (eng.dual_brain_active && eng.spec_k > 0) {
+            if (eng.dual_brain_active && eng.spec_k > 0 && !eng.kv_vault.active) {
                 int last_id = ids.back();
                 eng.verify_batch(&last_id, 1, (int)ids.size() - 1, false, &nxt);
             } else {

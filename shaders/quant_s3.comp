@@ -1,4 +1,5 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
@@ -19,7 +20,7 @@ layout(push_constant) uniform PC {
 const float LM8[8] = float[8](-2.1519, -1.3439, -0.7560, -0.2451, 0.2451, 0.7560, 1.3439, 2.1519);
 
 shared float s_w[128];
-shared float s_red[4];
+shared float s_red[8];
 
 float bf16_to_f32(uint h) { return uintBitsToFloat(h << 16u); }
 
@@ -27,7 +28,8 @@ float wg_sum_128(float v) {
     float sg = subgroupAdd(v);
     if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
     barrier();
-    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_red[i];
     barrier();
     return tot;
 }
@@ -82,15 +84,27 @@ void main() {
         sc = max(1e-12, wg_sum_128(w * qv) / (wg_sum_128(qv * qv) + 1e-12));
     }
 
-    // 4. Bit-plane pack 32 codes per subgroup into 3 uint32 words in 3 hardware instructions!
-    uint b0 = subgroupBallot((qi & 1u) != 0u).x;
-    uint b1 = subgroupBallot((qi & 2u) != 0u).x;
-    uint b2 = subgroupBallot((qi & 4u) != 0u).x;
+    // 4. Bit-plane pack codes per subgroup into 3 uint32 words per 32 weights (Wave32/Wave64/Wave128 safe)
+    uvec4 b0 = subgroupBallot((qi & 1u) != 0u);
+    uvec4 b1 = subgroupBallot((qi & 2u) != 0u);
+    uvec4 b2 = subgroupBallot((qi & 4u) != 0u);
     if (gl_SubgroupInvocationID == 0u) {
-        uint o = grp * 12u + gl_SubgroupID * 3u;
-        out_q[o     ] = b0;
-        out_q[o + 1u] = b1;
-        out_q[o + 2u] = b2;
+        if (gl_SubgroupSize == 64u) {
+            uint o0 = grp * 12u + gl_SubgroupID * 6u;
+            out_q[o0     ] = b0.x; out_q[o0 + 1u] = b1.x; out_q[o0 + 2u] = b2.x;
+            out_q[o0 + 3u] = b0.y; out_q[o0 + 4u] = b1.y; out_q[o0 + 5u] = b2.y;
+        } else if (gl_SubgroupSize == 32u) {
+            uint o = grp * 12u + gl_SubgroupID * 3u;
+            out_q[o     ] = b0.x;
+            out_q[o + 1u] = b1.x;
+            out_q[o + 2u] = b2.x;
+        } else if (gl_SubgroupSize == 128u) {
+            uint o0 = grp * 12u;
+            out_q[o0 +  0u] = b0.x; out_q[o0 +  1u] = b1.x; out_q[o0 +  2u] = b2.x;
+            out_q[o0 +  3u] = b0.y; out_q[o0 +  4u] = b1.y; out_q[o0 +  5u] = b2.y;
+            out_q[o0 +  6u] = b0.z; out_q[o0 +  7u] = b1.z; out_q[o0 +  8u] = b2.z;
+            out_q[o0 +  9u] = b0.w; out_q[o0 + 10u] = b1.w; out_q[o0 + 11u] = b2.w;
+        }
     }
     if (tid == 0u) {
         out_sc[grp] = floatBitsToUint(sc);

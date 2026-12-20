@@ -36,11 +36,13 @@
         begin_cmd();
         VkBufferCopy c_emb{0, 0, (VkDeviceSize)H * 4};
         vkCmdCopyBuffer(cmd, b_io.buf, b_x.buf, 1, &c_emb);
-        barrier();
+        transfer_barrier();
 
         struct GemvS4PC      { uint32_t q, s, xo, yo, M, K, add; float sc; };
+        struct GemvGUActPC   { uint32_t gq, gs, uq, us, M, K, act_mode; };
         struct GemvS4TransPC { uint32_t q, s, K, H, add; float sc; };
         struct RmsPC         { uint32_t w, N; float eps; uint32_t opw; };
+        struct RmsFusedPC    { uint32_t mode, H, w_post, w_next; float eps_post, eps_next, layer_scalar; uint32_t opw; };
         struct VecPC         { uint32_t mode, N; float sc; uint32_t pad; };
         struct AttnPC {
             uint32_t ph, kv_base, pos, max_slots, nq, nkv, D, rd, flags, qn, kn, qb, kb, vb;
@@ -58,12 +60,16 @@
         uint32_t act_mode = C.use_gelu ? 4u : 0u;
         uint32_t lin_c = (uint32_t)(C.lin_nk * C.lin_kd * 2 + C.lin_nv * C.lin_vd);
 
+        bool xn_ready = false;
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
 
-            RmsPC r1{L.in_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
-            dispatch(p_rmsnorm, &r1, sizeof(r1), 1);
-            barrier();
+            if (!xn_ready) {
+                RmsFusedPC r1{0u, (uint32_t)H, 0u, L.in_ln_off, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
+                dispatch(p_rmsnorm_f, &r1, sizeof(r1), 1);
+                barrier();
+            }
+            xn_ready = false;
 
             if (L.is_lin) {
                 emit_s4(p_sl_qkv, L.wqkv);
@@ -100,11 +106,21 @@
                 uint32_t max_sp = MAX_ATTN_SPLITS;
                 if (const char* es = std::getenv("OROCHI_ATTN_SPLITS")) max_sp = (uint32_t)std::max(1, std::min((int)MAX_ATTN_SPLITS, std::atoi(es)));
                 uint32_t eff_t = (win_len > 0u) ? std::min<uint32_t>((uint32_t)pos + 1u, win_len) : ((uint32_t)pos + 1u);
-                uint32_t n_splits = (eff_t >= 16384u) ? std::min(64u, max_sp)
-                                  : ((eff_t >= 4096u) ? std::min(32u, max_sp)
-                                  : ((eff_t >= 256u)  ? std::min(16u, max_sp) : 1u));
                 uint32_t G = (uint32_t)C.num_attention_heads / std::max(1u, lnkv);
-                uint32_t g_chunks = (G + 7u) >> 3u;
+                uint32_t g_chunks = (lhd == 128u) ? ((G + 15u) >> 4u) : ((G + 7u) >> 3u);
+                uint32_t base_wg = std::max(1u, lnkv * g_chunks);
+                auto pick_splits = [&](uint32_t t_len) -> uint32_t {
+                    if (t_len < 32u || max_sp <= 1u) return 1u;
+                    uint32_t sp = (t_len >= 8192u) ? 64u
+                                : ((t_len >= 2048u) ? 32u
+                                : std::max(1u, (64u + base_wg - 1u) / base_wg));
+                    sp = std::min(sp, max_sp);
+                    sp = std::min(sp, std::max(1u, t_len / 8u));
+                    uint32_t p2 = 1u;
+                    while ((p2 << 1u) <= sp) p2 <<= 1u;
+                    return p2;
+                };
+                uint32_t n_splits = pick_splits(eff_t);
                 AttnPC apc{0, kv_layer_base_u32[li], (uint32_t)pos, kv_layer_max_slots[li],
                            (uint32_t)C.num_attention_heads, lnkv,
                            lhd, lrd, flags,
@@ -116,10 +132,7 @@
                     uint32_t rlen = kv_vault_recall_for_layer(li, (uint32_t)C.num_attention_heads, lhd, kv_do_refresh);
                     apc.recall_len = rlen;
                     kv_step_rlen = rlen;
-                    uint32_t tot_t = apc.hot_len + rlen;
-                    n_splits = (tot_t >= 16384u) ? std::min(64u, max_sp)
-                             : ((tot_t >= 4096u) ? std::min(32u, max_sp)
-                             : ((tot_t >= 256u)  ? std::min(16u, max_sp) : 1u));
+                    n_splits = pick_splits(apc.hot_len + rlen);
                     apc.n_splits = n_splits;
                 } else {
                     barrier();
@@ -137,19 +150,12 @@
             barrier();
             VecPC va{1, (uint32_t)H, 1.0f, 0};
             if (L.has_post_norms) {
-                RmsPC rpa{L.post_ln_off, (uint32_t)H, post_eps, opw};
-                dispatch(p_rmsnorm_sub, &rpa, sizeof(rpa), 1);
-                barrier();
-                dispatch(p_add_xn, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
-                barrier();
-                RmsPC r2{L.pre_ff_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
-                dispatch(p_rmsnorm, &r2, sizeof(r2), 1);
+                RmsFusedPC rpa{2u, (uint32_t)H, L.post_ln_off, L.pre_ff_ln_off, post_eps, C.rms_norm_eps, 1.0f, opw};
+                dispatch(p_rmsnorm_f, &rpa, sizeof(rpa), 1);
                 barrier();
             } else {
-                dispatch(p_add_sub, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
-                barrier();
-                RmsPC r2{L.post_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
-                dispatch(p_rmsnorm, &r2, sizeof(r2), 1);
+                RmsFusedPC rpa{1u, (uint32_t)H, 0u, L.post_ln_off, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
+                dispatch(p_rmsnorm_f, &rpa, sizeof(rpa), 1);
                 barrier();
             }
 
@@ -157,6 +163,7 @@
                 // Overlapped Dual-Brain MoE (GPU Router -> CPU-Cached b_rb + GPU Shared/Hot Experts || AVX2 Cold Experts — 100% 4-bit S4!)
                 struct RouterPC { uint32_t ro, so, H, ne; } rpc{L.router_off, L.sh_gate_off, (uint32_t)H, (uint32_t)C.num_experts};
                 dispatch(p_router, &rpc, sizeof(rpc), ((uint32_t)C.num_experts + 4u) / 4u);
+                transfer_barrier();
                 VkBufferCopy c_xn{0, 0, (VkDeviceSize)H * 4};
                 vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_xn);
                 if (L.has_shared_expert) {
@@ -241,11 +248,12 @@
                 }
                 ORO_VK_CHECK(vkEndCommandBuffer(cmd));
                 VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-                ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+                ORO_VK_CHECK(vkResetFences(dev, 1, &sync_fence));
+                ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, sync_fence));
 
                 // Run cold experts in parallel on AVX2 while GPU executes!
                 if (!cpu_misses.empty()) run_cpu_moe_experts(L, cpu_x.data(), cpu_misses, cpu_sub.data());
-                ORO_VK_CHECK(vkQueueWaitIdle(queue));
+                ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
 
                 begin_cmd();
                 if (!cpu_misses.empty()) {
@@ -300,6 +308,7 @@
                     int k_tail = I - L.gpu_hot_experts - (gpu_s2_active ? gpu_s2_k[li] : 0);
                     float* rb = (float*)b_rb.mapped;
                     if (k_tail > 0) {
+                        transfer_barrier();
                         VkBufferCopy c_xn{0, 0, (VkDeviceSize)H * 4};
                         vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_xn);
                         submit_and_wait();
@@ -420,7 +429,7 @@
                 uint32_t sp = (uint32_t)simhash_pool_l[li];
                 SimHashPC shpc{simhash_off_u4[li], sp, n_u4, 0u};
                 dispatch(p_simhash, &shpc, sizeof(shpc), (sp + 15u) / 16u);
-                barrier();
+                transfer_barrier();
                 VkBufferCopy c_xn{0, 0, (VkDeviceSize)H * 4};
                 vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_xn);
                 VkBufferCopy c_gh{0, (VkDeviceSize)H * 4, (VkDeviceSize)sp * 4};
@@ -460,6 +469,7 @@
 
                 begin_cmd();
                 if (probe_prompt_hm) {
+                    transfer_barrier();
                     VkBufferCopy c_ph{0, 0, (VkDeviceSize)kh * 4};
                     vkCmdCopyBuffer(cmd, b_h.buf, b_rb.buf, 1, &c_ph);
                     submit_and_wait();
@@ -507,7 +517,7 @@
                 uint32_t kc = (uint32_t)(I - L.gpu_hot_experts); (void)kc;
                 float* rb = (float*)b_rb.mapped;
                 emit_s4(p_sl_g, L.wgate);
-                barrier();
+                transfer_barrier();
                 VkBufferCopy c_xn{0, 0, (VkDeviceSize)H * 4};
                 vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_xn);
                 VkBufferCopy c_cg{(VkDeviceSize)kh * 4, (VkDeviceSize)H * 4, (VkDeviceSize)kc * 4};
@@ -527,6 +537,7 @@
                 dispatch(p_swiglu, &vsw, sizeof(vsw), (kh + 255u) / 256u);
                 barrier();
                 if (collect_heatmap) {
+                    transfer_barrier();
                     VkBufferCopy c_hh{0, (VkDeviceSize)(H + kc) * 4, (VkDeviceSize)kh * 4};
                     vkCmdCopyBuffer(cmd, b_h.buf, b_rb.buf, 1, &c_hh);
                 }
@@ -536,13 +547,14 @@
                 dispatch(p_add_sub, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
                 ORO_VK_CHECK(vkEndCommandBuffer(cmd));
                 VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-                ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+                ORO_VK_CHECK(vkResetFences(dev, 1, &sync_fence));
+                ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, sync_fence));
 
                 // CPU runs dynamic active cold neurons IN PARALLEL with GPU!
                 int eff_k = (skip_lm && dense_prefill_k >= 0) ? dense_prefill_k : dense_cold_k;
                 run_cpu_dense_cold(li, L, cpu_x.data(), cpu_cold_g.data(), (int)kc, eff_k, cpu_sub.data());
                 auto tp3 = std::chrono::steady_clock::now();
-                ORO_VK_CHECK(vkQueueWaitIdle(queue));
+                ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
                 auto tp4 = std::chrono::steady_clock::now();
 
                 if (collect_heatmap && dense_cold_k >= (int)kc) {
@@ -612,11 +624,19 @@
                 }
             } else if (L.mlp_on_gpu) {
                 uint32_t act_i = (L.gpu_exp_slab == 1) ? (uint32_t)L.gpu_hot_experts : (uint32_t)I;
-                emit_s4(p_sl_g, L.wgate);
-                emit_s4(p_sl_u, L.wup);
-                barrier();
-                VecPC vsw{act_mode, act_i, 1.0f, 0};
-                dispatch(p_swiglu, &vsw, sizeof(vsw), (act_i + 255u) / 256u);
+                if (L.wgate.M == (int)act_i && L.wup.M == (int)act_i && L.wgate.K == L.wup.K && (L.wgate.K % 128 == 0) &&
+                    p_sl_gu_act[L.wgate.slab_id & 3][L.wup.slab_id & 3].pipe) {
+                    GemvGUActPC gupc{(uint32_t)(L.wgate.off_q >> 4), (uint32_t)(L.wgate.off_s >> 2),
+                                     (uint32_t)(L.wup.off_q >> 4),   (uint32_t)(L.wup.off_s >> 2),
+                                     act_i, (uint32_t)L.wgate.K, act_mode};
+                    dispatch(p_sl_gu_act[L.wgate.slab_id & 3][L.wup.slab_id & 3], &gupc, sizeof(gupc), (act_i + 7u) / 8u);
+                } else {
+                    emit_s4(p_sl_g, L.wgate);
+                    emit_s4(p_sl_u, L.wup);
+                    barrier();
+                    VecPC vsw{act_mode, act_i, 1.0f, 0};
+                    dispatch(p_swiglu, &vsw, sizeof(vsw), (act_i + 255u) / 256u);
+                }
                 barrier();
                 if (L.gpu_exp_slab == 1) {
                     float msc = (!layer_mlp_scale.empty()) ? layer_mlp_scale[li] : 1.0f;
@@ -626,21 +646,22 @@
                     emit_s4(p_sl_d, L.wdown);
                 }
                 barrier();
+                bool has_next_ln = (li + 1 < C.num_hidden_layers) || !skip_lm;
+                uint32_t next_w = (li + 1 < C.num_hidden_layers) ? model.layers[li + 1].in_ln_off : model.final_norm_off;
                 if (L.has_post_norms) {
-                    RmsPC rpf{L.post_ff_ln_off, (uint32_t)H, post_eps, opw};
-                    dispatch(p_rmsnorm_sub, &rpf, sizeof(rpf), 1);
-                    barrier();
-                    dispatch(p_add_xn, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
-                    if (L.layer_scalar != 1.0f) {
-                        barrier();
-                        VecPC vls{5u, (uint32_t)H, L.layer_scalar, 0u};
-                        dispatch(p_scale_x, &vls, sizeof(vls), ((uint32_t)H + 255u) / 256u);
-                    }
+                    RmsFusedPC rpf{has_next_ln ? 2u : 3u, (uint32_t)H, L.post_ff_ln_off, next_w, post_eps, C.rms_norm_eps, L.layer_scalar, opw};
+                    dispatch(p_rmsnorm_f, &rpf, sizeof(rpf), 1);
+                    xn_ready = has_next_ln;
+                } else if (has_next_ln) {
+                    RmsFusedPC rpf{1u, (uint32_t)H, 0u, next_w, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
+                    dispatch(p_rmsnorm_f, &rpf, sizeof(rpf), 1);
+                    xn_ready = true;
                 } else {
                     dispatch(p_add_sub, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
                 }
                 barrier();
             } else {
+                transfer_barrier();
                 VkBufferCopy c_xn{0, 0, (VkDeviceSize)H * 4};
                 vkCmdCopyBuffer(cmd, b_xn.buf, b_io.buf, 1, &c_xn);
                 submit_and_wait();
@@ -706,22 +727,40 @@
             submit_and_wait();
             return 0;
         }
-        RmsPC rf{model.final_norm_off, (uint32_t)H, C.rms_norm_eps, opw};
-        dispatch(p_rmsnorm, &rf, sizeof(rf), 1);
-        barrier();
+        if (!xn_ready) {
+            RmsFusedPC rf{0u, (uint32_t)H, 0u, model.final_norm_off, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
+            dispatch(p_rmsnorm_f, &rf, sizeof(rf), 1);
+            transfer_barrier();
+        } else {
+            transfer_barrier();
+        }
         VkBufferCopy c_out{0, 0, (VkDeviceSize)H * 4};
         vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_out);
+        int topk_k = (samp_temp <= 1e-4f) ? 64 : std::min(256, std::max(128, samp_top_k * 2));
         if (gpu_lm_active) {
             GemvS4PC lpc{(uint32_t)(lm_s4_mat.off_q >> 4), (uint32_t)(lm_s4_mat.off_s >> 2), 0u, 0u, (uint32_t)V, (uint32_t)H, 0u, 1.0f};
             dispatch(p_lm_s4, &lpc, sizeof(lpc), ((uint32_t)V + 7u) / 8u);
-            barrier();
-            VkBufferCopy c_lm{0, 0, (VkDeviceSize)V * 4};
-            vkCmdCopyBuffer(cmd, b_lm_out.buf, b_lm_rb.buf, 1, &c_lm);
+            if (!lm_full_rerank) {
+                struct TopKPC { uint32_t phase, V, K, K_loc, logits_off, tmp_off, out_off; };
+                uint32_t k_loc = (topk_k <= 64) ? 16u : 32u;
+                barrier();
+                TopKPC tk0{0u, (uint32_t)V, (uint32_t)topk_k, k_loc, 0u, 0u, 0u};
+                dispatch(p_lm_topk, &tk0, sizeof(tk0), 128u);
+                barrier();
+                TopKPC tk1{1u, (uint32_t)V, (uint32_t)topk_k, k_loc, 0u, 0u, 0u};
+                dispatch(p_lm_topk, &tk1, sizeof(tk1), 1u);
+            } else {
+                transfer_barrier();
+                VkBufferCopy c_lm{0, 0, (VkDeviceSize)V * 4};
+                vkCmdCopyBuffer(cmd, b_lm_out.buf, b_lm_rb.buf, 1, &c_lm);
+            }
         }
         auto ts0 = std::chrono::steady_clock::now();
         submit_and_wait();
         auto ts1 = std::chrono::steady_clock::now();
-        int tok_out = cpu_lm_sample((const float*)b_rb.mapped, gpu_lm_active ? (const float*)b_lm_rb.mapped : nullptr);
+        int tok_out = (gpu_lm_active && !lm_full_rerank)
+            ? cpu_lm_sample_gpu_topk((const float*)b_rb.mapped, (const uint32_t*)b_lm_topk_rb.mapped, topk_k)
+            : cpu_lm_sample((const float*)b_rb.mapped, gpu_lm_active ? (const float*)b_lm_rb.mapped : nullptr);
         if (std::getenv("OROCHI_PROF_STEP")) {
             static int pc = 0; static double sg = 0, sl = 0;
             sg += std::chrono::duration<double, std::milli>(ts1 - ts0).count();

@@ -1,11 +1,12 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Unified-Buffer Pure Vulkan 1.2 Fused Gated DeltaNet Recurrence (Qwen3.5-35B-A3B & 27B)
-// Computes `a = in_a . xn`, `b = in_b . xn`, `g = exp(-exp(A_log)*softplus(a+dt_bias))`, `beta = sigmoid(b)`
-// right inside the same dispatch, updates S[lin_idx, hv, 128, 128], and applies Gated RMSNorm!
-// Dispatch: (n_v_heads, 1, 1) x 128 threads
-layout(local_size_x = 128) in;
+// OROCHI Pure Vulkan 1.2 — Register-Resident Single-Pass Gated DeltaNet Recurrence (Wave32/Wave64 agnostic)
+// local_size_x = 512 (4 row-bands x 128 cols): each thread owns 1 col d and 32 scalar state rows s00..s31.
+// Reads S[128,128] ONCE, runs decay/delta/query in VGPRs, writes S ONCE (33% less DRAM, 0 B scratch!).
+// Dispatch: (n_v_heads, 1, 1) x 512 threads
+layout(local_size_x = 512) in;
 
 layout(std430, binding = 0) buffer          StateBuf { float S[]; };       // [n_lin * n_v * 128 * 128]
 layout(std430, binding = 1) readonly buffer QKVAct   { float qkv[]; };     // [q(n_k*128), k(n_k*128), v(n_v*128)]
@@ -30,21 +31,28 @@ layout(push_constant) uniform PC {
 
 shared float s_k[128];
 shared float s_q[128];
-shared float s_red[4];
+shared float s_vp[4][128];
+shared float s_od[4][128];
+shared float s_red[16];
 
-float wg_sum_128(float v) {
+float wg_sum_512(float v) {
     float sg = subgroupAdd(v);
     if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
     barrier();
-    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_red[i];
     barrier();
     return tot;
 }
 
 void main() {
-    uint hv = gl_WorkGroupID.x;
-    uint d  = gl_LocalInvocationID.x;
+    uint hv  = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
     if (hv >= pc.n_v_heads) return;
+
+    uint d  = tid & 127u;
+    uint rb = tid >> 7u;      // 0..3
+    uint r0 = rb << 5u;       // 0, 32, 64, 96
 
     uint nk = pc.n_k_heads & 0x7FFFFFFFu;
     bool tiled_v = (pc.n_k_heads & 0x80000000u) != 0u;
@@ -53,58 +61,141 @@ void main() {
     uint k_base = nk * 128u;
     uint v_base = k_base * 2u;
 
-    // 1. Compute scalar a[hv] = dot(in_a[hv], xn) and b[hv] = dot(in_b[hv], xn) cooperatively!
+    uint base     = (pc.lin_idx * pc.n_v_heads + hv) * 16384u + d;
+    uint row_base = base + (r0 << 7u);
+
+    // Issue all 32 coalesced state loads upfront into explicit scalar VGPRs (0 dynamic indexing, 0 scratch!)
+    float s00 = S[row_base +  0u * 128u], s01 = S[row_base +  1u * 128u];
+    float s02 = S[row_base +  2u * 128u], s03 = S[row_base +  3u * 128u];
+    float s04 = S[row_base +  4u * 128u], s05 = S[row_base +  5u * 128u];
+    float s06 = S[row_base +  6u * 128u], s07 = S[row_base +  7u * 128u];
+    float s08 = S[row_base +  8u * 128u], s09 = S[row_base +  9u * 128u];
+    float s10 = S[row_base + 10u * 128u], s11 = S[row_base + 11u * 128u];
+    float s12 = S[row_base + 12u * 128u], s13 = S[row_base + 13u * 128u];
+    float s14 = S[row_base + 14u * 128u], s15 = S[row_base + 15u * 128u];
+    float s16 = S[row_base + 16u * 128u], s17 = S[row_base + 17u * 128u];
+    float s18 = S[row_base + 18u * 128u], s19 = S[row_base + 19u * 128u];
+    float s20 = S[row_base + 20u * 128u], s21 = S[row_base + 21u * 128u];
+    float s22 = S[row_base + 22u * 128u], s23 = S[row_base + 23u * 128u];
+    float s24 = S[row_base + 24u * 128u], s25 = S[row_base + 25u * 128u];
+    float s26 = S[row_base + 26u * 128u], s27 = S[row_base + 27u * 128u];
+    float s28 = S[row_base + 28u * 128u], s29 = S[row_base + 29u * 128u];
+    float s30 = S[row_base + 30u * 128u], s31 = S[row_base + 31u * 128u];
+
+    // 1. Compute scalar a[hv] and b[hv] cooperatively across 512 threads (overlaps state loads!)
     float pa = 0.0, pb = 0.0;
     uint a_row = pc.ina_off + hv * pc.H;
     uint b_row = pc.inb_off + hv * pc.H;
-    for (uint i = d; i < pc.H; i += 128u) {
+    for (uint i = tid; i < pc.H; i += 512u) {
         float xv = xn[i];
         pa = fma(misc[a_row + i], xv, pa);
         pb = fma(misc[b_row + i], xv, pb);
     }
-    float a_val = wg_sum_128(pa);
-    float b_val = wg_sum_128(pb);
+    float a_val = wg_sum_512(pa);
+    float b_val = wg_sum_512(pb);
 
-    float alog = misc[pc.alog_off + hv];
-    float dtb  = misc[pc.dtb_off  + hv];
-    float x_sp = a_val + dtb;
-    // Numerically stable softplus(x) = x > 20 ? x : log(1 + exp(x))
-    float sp   = (x_sp > 20.0) ? x_sp : log(1.0 + exp(x_sp));
+    float alog  = misc[pc.alog_off + hv];
+    float dtb   = misc[pc.dtb_off  + hv];
+    float x_sp  = a_val + dtb;
+    float sp    = (x_sp > 20.0) ? x_sp : log(1.0 + exp(x_sp));
     float decay = exp(-exp(alog) * sp);
     float beta  = 1.0 / (1.0 + exp(-b_val));
 
     // 2. Load & L2-normalize Q[hk] and K[hk]
-    float qv = qkv[hk * 128u + d];
-    float kv = qkv[k_base + hk * 128u + d];
-    float q_norm2 = wg_sum_128(qv * qv);
-    float k_norm2 = wg_sum_128(kv * kv);
-    s_q[d] = qv * inversesqrt(q_norm2 + 1e-12) * pc.q_scale;
-    s_k[d] = kv * inversesqrt(k_norm2 + 1e-12);
+    float qv = (rb == 0u) ? qkv[hk * 128u + d] : 0.0;
+    float kv = (rb == 0u) ? qkv[k_base + hk * 128u + d] : 0.0;
+    float q_norm2 = wg_sum_512(qv * qv);
+    float k_norm2 = wg_sum_512(kv * kv);
+    if (rb == 0u) {
+        s_q[d] = qv * inversesqrt(q_norm2 + 1e-12) * pc.q_scale;
+        s_k[d] = kv * inversesqrt(k_norm2 + 1e-12);
+    }
     barrier();
 
-    float v_d = qkv[v_base + hv * 128u + d];
-    uint base = (pc.lin_idx * pc.n_v_heads + hv) * 16384u + d;
+    // 3. Decay + partial v_pred across 4 row-bands in registers
+    float vp = 0.0;
+    s00 *= decay; vp = fma(s00, s_k[r0 +  0u], vp);
+    s01 *= decay; vp = fma(s01, s_k[r0 +  1u], vp);
+    s02 *= decay; vp = fma(s02, s_k[r0 +  2u], vp);
+    s03 *= decay; vp = fma(s03, s_k[r0 +  3u], vp);
+    s04 *= decay; vp = fma(s04, s_k[r0 +  4u], vp);
+    s05 *= decay; vp = fma(s05, s_k[r0 +  5u], vp);
+    s06 *= decay; vp = fma(s06, s_k[r0 +  6u], vp);
+    s07 *= decay; vp = fma(s07, s_k[r0 +  7u], vp);
+    s08 *= decay; vp = fma(s08, s_k[r0 +  8u], vp);
+    s09 *= decay; vp = fma(s09, s_k[r0 +  9u], vp);
+    s10 *= decay; vp = fma(s10, s_k[r0 + 10u], vp);
+    s11 *= decay; vp = fma(s11, s_k[r0 + 11u], vp);
+    s12 *= decay; vp = fma(s12, s_k[r0 + 12u], vp);
+    s13 *= decay; vp = fma(s13, s_k[r0 + 13u], vp);
+    s14 *= decay; vp = fma(s14, s_k[r0 + 14u], vp);
+    s15 *= decay; vp = fma(s15, s_k[r0 + 15u], vp);
+    s16 *= decay; vp = fma(s16, s_k[r0 + 16u], vp);
+    s17 *= decay; vp = fma(s17, s_k[r0 + 17u], vp);
+    s18 *= decay; vp = fma(s18, s_k[r0 + 18u], vp);
+    s19 *= decay; vp = fma(s19, s_k[r0 + 19u], vp);
+    s20 *= decay; vp = fma(s20, s_k[r0 + 20u], vp);
+    s21 *= decay; vp = fma(s21, s_k[r0 + 21u], vp);
+    s22 *= decay; vp = fma(s22, s_k[r0 + 22u], vp);
+    s23 *= decay; vp = fma(s23, s_k[r0 + 23u], vp);
+    s24 *= decay; vp = fma(s24, s_k[r0 + 24u], vp);
+    s25 *= decay; vp = fma(s25, s_k[r0 + 25u], vp);
+    s26 *= decay; vp = fma(s26, s_k[r0 + 26u], vp);
+    s27 *= decay; vp = fma(s27, s_k[r0 + 27u], vp);
+    s28 *= decay; vp = fma(s28, s_k[r0 + 28u], vp);
+    s29 *= decay; vp = fma(s29, s_k[r0 + 29u], vp);
+    s30 *= decay; vp = fma(s30, s_k[r0 + 30u], vp);
+    s31 *= decay; vp = fma(s31, s_k[r0 + 31u], vp);
+    s_vp[rb][d] = vp;
+    barrier();
 
-    // 3. Decay + v_pred (read-only pass; avoids 151 MB dirty writeback -> stays clean in L2!)
-    float v_pred = 0.0;
-    for (uint r = 0u; r < 128u; ++r) {
-        float sv = S[base + r * 128u] * decay;
-        v_pred = fma(sv, s_k[r], v_pred);
+    // 4. Delta update + partial query output + single writeback of S
+    float v_pred = (s_vp[0][d] + s_vp[1][d]) + (s_vp[2][d] + s_vp[3][d]);
+    float v_d    = qkv[v_base + hv * 128u + d];
+    float delta  = beta * (v_d - v_pred);
+    float od = 0.0;
+    s00 = fma(s_k[r0 +  0u], delta, s00); od = fma(s00, s_q[r0 +  0u], od); S[row_base +  0u * 128u] = s00;
+    s01 = fma(s_k[r0 +  1u], delta, s01); od = fma(s01, s_q[r0 +  1u], od); S[row_base +  1u * 128u] = s01;
+    s02 = fma(s_k[r0 +  2u], delta, s02); od = fma(s02, s_q[r0 +  2u], od); S[row_base +  2u * 128u] = s02;
+    s03 = fma(s_k[r0 +  3u], delta, s03); od = fma(s03, s_q[r0 +  3u], od); S[row_base +  3u * 128u] = s03;
+    s04 = fma(s_k[r0 +  4u], delta, s04); od = fma(s04, s_q[r0 +  4u], od); S[row_base +  4u * 128u] = s04;
+    s05 = fma(s_k[r0 +  5u], delta, s05); od = fma(s05, s_q[r0 +  5u], od); S[row_base +  5u * 128u] = s05;
+    s06 = fma(s_k[r0 +  6u], delta, s06); od = fma(s06, s_q[r0 +  6u], od); S[row_base +  6u * 128u] = s06;
+    s07 = fma(s_k[r0 +  7u], delta, s07); od = fma(s07, s_q[r0 +  7u], od); S[row_base +  7u * 128u] = s07;
+    s08 = fma(s_k[r0 +  8u], delta, s08); od = fma(s08, s_q[r0 +  8u], od); S[row_base +  8u * 128u] = s08;
+    s09 = fma(s_k[r0 +  9u], delta, s09); od = fma(s09, s_q[r0 +  9u], od); S[row_base +  9u * 128u] = s09;
+    s10 = fma(s_k[r0 + 10u], delta, s10); od = fma(s10, s_q[r0 + 10u], od); S[row_base + 10u * 128u] = s10;
+    s11 = fma(s_k[r0 + 11u], delta, s11); od = fma(s11, s_q[r0 + 11u], od); S[row_base + 11u * 128u] = s11;
+    s12 = fma(s_k[r0 + 12u], delta, s12); od = fma(s12, s_q[r0 + 12u], od); S[row_base + 12u * 128u] = s12;
+    s13 = fma(s_k[r0 + 13u], delta, s13); od = fma(s13, s_q[r0 + 13u], od); S[row_base + 13u * 128u] = s13;
+    s14 = fma(s_k[r0 + 14u], delta, s14); od = fma(s14, s_q[r0 + 14u], od); S[row_base + 14u * 128u] = s14;
+    s15 = fma(s_k[r0 + 15u], delta, s15); od = fma(s15, s_q[r0 + 15u], od); S[row_base + 15u * 128u] = s15;
+    s16 = fma(s_k[r0 + 16u], delta, s16); od = fma(s16, s_q[r0 + 16u], od); S[row_base + 16u * 128u] = s16;
+    s17 = fma(s_k[r0 + 17u], delta, s17); od = fma(s17, s_q[r0 + 17u], od); S[row_base + 17u * 128u] = s17;
+    s18 = fma(s_k[r0 + 18u], delta, s18); od = fma(s18, s_q[r0 + 18u], od); S[row_base + 18u * 128u] = s18;
+    s19 = fma(s_k[r0 + 19u], delta, s19); od = fma(s19, s_q[r0 + 19u], od); S[row_base + 19u * 128u] = s19;
+    s20 = fma(s_k[r0 + 20u], delta, s20); od = fma(s20, s_q[r0 + 20u], od); S[row_base + 20u * 128u] = s20;
+    s21 = fma(s_k[r0 + 21u], delta, s21); od = fma(s21, s_q[r0 + 21u], od); S[row_base + 21u * 128u] = s21;
+    s22 = fma(s_k[r0 + 22u], delta, s22); od = fma(s22, s_q[r0 + 22u], od); S[row_base + 22u * 128u] = s22;
+    s23 = fma(s_k[r0 + 23u], delta, s23); od = fma(s23, s_q[r0 + 23u], od); S[row_base + 23u * 128u] = s23;
+    s24 = fma(s_k[r0 + 24u], delta, s24); od = fma(s24, s_q[r0 + 24u], od); S[row_base + 24u * 128u] = s24;
+    s25 = fma(s_k[r0 + 25u], delta, s25); od = fma(s25, s_q[r0 + 25u], od); S[row_base + 25u * 128u] = s25;
+    s26 = fma(s_k[r0 + 26u], delta, s26); od = fma(s26, s_q[r0 + 26u], od); S[row_base + 26u * 128u] = s26;
+    s27 = fma(s_k[r0 + 27u], delta, s27); od = fma(s27, s_q[r0 + 27u], od); S[row_base + 27u * 128u] = s27;
+    s28 = fma(s_k[r0 + 28u], delta, s28); od = fma(s28, s_q[r0 + 28u], od); S[row_base + 28u * 128u] = s28;
+    s29 = fma(s_k[r0 + 29u], delta, s29); od = fma(s29, s_q[r0 + 29u], od); S[row_base + 29u * 128u] = s29;
+    s30 = fma(s_k[r0 + 30u], delta, s30); od = fma(s30, s_q[r0 + 30u], od); S[row_base + 30u * 128u] = s30;
+    s31 = fma(s_k[r0 + 31u], delta, s31); od = fma(s31, s_q[r0 + 31u], od); S[row_base + 31u * 128u] = s31;
+    s_od[rb][d] = od;
+    barrier();
+
+    // 5. Gated RMSNorm (direct * norm_w)
+    float out_d = (rb == 0u) ? ((s_od[0][d] + s_od[1][d]) + (s_od[2][d] + s_od[3][d])) : 0.0;
+    float o_ss  = wg_sum_512(out_d * out_d);
+    if (rb == 0u) {
+        float inv_rms = inversesqrt(o_ss / 128.0 + pc.rms_eps);
+        float zv = Z[hv * 128u + d];
+        float silu_z = zv / (1.0 + exp(-zv));
+        Out[hv * 128u + d] = (out_d * inv_rms * misc[pc.norm_off + d]) * silu_z;
     }
-
-    // 4. Fused decay + delta update + query (single writeback!)
-    float delta = beta * (v_d - v_pred);
-    float out_d = 0.0;
-    for (uint r = 0u; r < 128u; ++r) {
-        float sn = fma(s_k[r], delta, S[base + r * 128u] * decay);
-        S[base + r * 128u] = sn;
-        out_d = fma(sn, s_q[r], out_d);
-    }
-
-    // 5. Gated RMSNorm (direct * norm_w in Qwen3.5!)
-    float o_ss = wg_sum_128(out_d * out_d);
-    float inv_rms = inversesqrt(o_ss / 128.0 + pc.rms_eps);
-    float zv = Z[hv * 128u + d];
-    float silu_z = zv / (1.0 + exp(-zv));
-    Out[hv * 128u + d] = (out_d * inv_rms * misc[pc.norm_off + d]) * silu_z;
 }

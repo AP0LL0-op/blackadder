@@ -48,9 +48,11 @@ void main() {
     }
     uint base = gl_WorkGroupID.x * 128u;
     uint idx  = base + tid;
-    if (idx >= pc.N) return;
-    float v = x_in[idx];
-    if (pc.H > 0u) v *= inv_s[pc.s_off + (idx % pc.H)];
+    float v = 0.0;
+    if (idx < pc.N) {
+        v = x_in[idx];
+        if (pc.H > 0u) v *= inv_s[pc.s_off + (idx % pc.H)];
+    }
     s[tid] = v;
     barrier();
 
@@ -62,5 +64,5 @@ void main() {
         s[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
         barrier();
     }
-    x_out[idx] = s[tid] * 0.08838834764831845; // 1 / sqrt(128)
+    if (idx < pc.N) x_out[idx] = s[tid] * 0.08838834764831845; // 1 / sqrt(128)
 }

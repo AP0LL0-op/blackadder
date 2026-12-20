@@ -85,16 +85,16 @@
         submit_and_wait();
         auto tr1 = std::chrono::steady_clock::now();
 
-        uint32_t changed_mask = 0u;
+        uint64_t changed_mask = 0ULL;
         uint32_t rlen = kv_vault.select_and_stage_recall(pool, li, (const float*)kv_vault.b_q_rb.mapped, n_q, changed_mask);
         auto tr2 = std::chrono::steady_clock::now();
 
         begin_cmd();
-        if (rlen > 0u && changed_mask != 0u) {
+        if (rlen > 0u && changed_mask != 0ULL) {
             const auto& vl = kv_vault.layers[vi];
             const uint32_t s4s = vl.s4_stride;
             for (uint32_t h = 0; h < vl.n_kv; ++h) {
-                if ((changed_mask & (1u << h)) == 0u) continue;
+                if (h < 64u && (changed_mask & (1ULL << h)) == 0ULL) continue;
                 VkDeviceSize src_off = (VkDeviceSize)h * rlen * s4s * 4ULL;
                 VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + (VkDeviceSize)(h * vl.max_slots + kv_vault.hot_limit) * s4s) * 4ULL;
                 VkDeviceSize sz      = (VkDeviceSize)rlen * s4s * 4ULL;

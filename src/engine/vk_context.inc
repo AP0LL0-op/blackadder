@@ -1,4 +1,29 @@
 // vk_context.inc — Vulkan 1.2 device init, VRAM/host-pinned buffers, pipelines, and GPU probe
+    void query_vram_budget(uint64_t& out_raw, uint64_t& out_avail) {
+        out_raw = 0; out_avail = 0;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mbp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        if (has_memory_budget) mp2.pNext = &mbp;
+        vkGetPhysicalDeviceMemoryProperties2(phys, &mp2);
+        mem_props = mp2.memoryProperties;
+        uint32_t best_heap = UINT32_MAX;
+        for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
+            if ((mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                mem_props.memoryHeaps[i].size > out_raw) {
+                out_raw = mem_props.memoryHeaps[i].size;
+                best_heap = i;
+            }
+        }
+        if (has_memory_budget && best_heap != UINT32_MAX) {
+            uint64_t b = mbp.heapBudget[best_heap];
+            uint64_t u = mbp.heapUsage[best_heap];
+            out_avail = (b > u) ? (b - u) : 0ULL;
+            if (out_avail > out_raw) out_avail = out_raw;
+        } else {
+            out_avail = out_raw;
+        }
+    }
+
     bool init_vulkan() {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "orochi"; app.apiVersion = VK_API_VERSION_1_2;
@@ -7,26 +32,145 @@
         uint32_t nd = 0; ORO_VK_CHECK(vkEnumeratePhysicalDevices(instance, &nd, nullptr));
         if (nd == 0) { fprintf(stderr, "[OROCHI ERR] No Vulkan GPU found!\n"); return false; }
         std::vector<VkPhysicalDevice> devs(nd); ORO_VK_CHECK(vkEnumeratePhysicalDevices(instance, &nd, devs.data()));
-        phys = devs[0];
-        for (auto d : devs) {
-            VkPhysicalDeviceProperties pr{}; vkGetPhysicalDeviceProperties(d, &pr);
-            if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { phys = d; break; }
+        uint32_t sel_idx = 0;
+        if (requested_gpu_idx >= 0) {
+            if ((uint32_t)requested_gpu_idx >= nd) {
+                fprintf(stderr, "[OROCHI ERR] --gpu %d out of range (found %u Vulkan devices):\n", requested_gpu_idx, nd);
+                for (uint32_t i = 0; i < nd; ++i) {
+                    VkPhysicalDeviceProperties pr{}; vkGetPhysicalDeviceProperties(devs[i], &pr);
+                    fprintf(stderr, "  [%u] %s (type=%d)\n", i, pr.deviceName, (int)pr.deviceType);
+                }
+                return false;
+            }
+            sel_idx = (uint32_t)requested_gpu_idx;
+        } else {
+            for (uint32_t i = 0; i < nd; ++i) {
+                VkPhysicalDeviceProperties pr{}; vkGetPhysicalDeviceProperties(devs[i], &pr);
+                if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { sel_idx = i; break; }
+            }
         }
-        VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(phys, &props);
+        phys = devs[sel_idx];
+
+        // Enumerate device extensions for VK_EXT_subgroup_size_control & VK_EXT_memory_budget
+        uint32_t ext_cnt = 0;
+        ORO_VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, nullptr));
+        std::vector<VkExtensionProperties> exts(ext_cnt);
+        if (ext_cnt > 0) ORO_VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, exts.data()));
+        auto has_ext = [&](const char* name) {
+            for (const auto& e : exts) if (std::strcmp(e.extensionName, name) == 0) return true;
+            return false;
+        };
+        has_subgroup_size_control = has_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        has_memory_budget         = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        has_ext_idp               = has_ext(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+
+        // Query properties, subgroup size control, maintenance3 limits, and integer dot product
+        VkPhysicalDeviceSubgroupProperties sg_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceMaintenance3Properties m3_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        VkPhysicalDeviceSubgroupSizeControlPropertiesEXT ssc_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
+        VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR idp_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        sg_props.pNext = &m3_props;
+        void** p_tail = &m3_props.pNext;
+        if (has_subgroup_size_control) { *p_tail = &ssc_props; p_tail = &ssc_props.pNext; }
+        if (has_ext_idp)               { *p_tail = &idp_props; p_tail = &idp_props.pNext; }
+        props2.pNext = &sg_props;
+        vkGetPhysicalDeviceProperties2(phys, &props2);
+
+        const VkPhysicalDeviceProperties& props = props2.properties;
         gpu_name = props.deviceName;
-        vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-        for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
-            if (mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-                total_vram_bytes = std::max<uint64_t>(total_vram_bytes, mem_props.memoryHeaps[i].size);
+        default_subgroup_size = sg_props.subgroupSize;
+        max_storage_buffer_range = (uint64_t)props.limits.maxStorageBufferRange;
+        max_memory_alloc_size    = (uint64_t)m3_props.maxMemoryAllocationSize;
+        max_buffer_size          = std::min(max_storage_buffer_range, max_memory_alloc_size > 0 ? max_memory_alloc_size : max_storage_buffer_range);
+
+        VkPhysicalDeviceShaderFloat16Int8Features f16_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        VkPhysicalDeviceSubgroupSizeControlFeaturesEXT ssc_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+        VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR idp_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        feat2.pNext = &f16_feat;
+        void** f_tail = &f16_feat.pNext;
+        if (has_subgroup_size_control) { *f_tail = &ssc_feat; f_tail = &ssc_feat.pNext; }
+        if (has_ext_idp)               { *f_tail = &idp_feat; f_tail = &idp_feat.pNext; }
+        vkGetPhysicalDeviceFeatures2(phys, &feat2);
+        has_shader_f16 = (f16_feat.shaderFloat16 == VK_TRUE);
+        has_int_dot_4x8_signed = has_ext_idp &&
+                                 (idp_feat.shaderIntegerDotProduct == VK_TRUE) &&
+                                 (idp_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE);
+        if (has_subgroup_size_control) {
+            min_subgroup_size   = ssc_props.minSubgroupSize;
+            max_subgroup_size   = ssc_props.maxSubgroupSize;
+            max_wg_subgroups    = ssc_props.maxComputeWorkgroupSubgroups;
+            req_subgroup_stages = ssc_props.requiredSubgroupSizeStages;
+            can_force_wave32 = (ssc_feat.subgroupSizeControl == VK_TRUE) &&
+                               (min_subgroup_size <= 32u && max_subgroup_size >= 32u) &&
+                               ((req_subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
+                               (max_wg_subgroups >= 8u);
+            has_compute_full_subgroups = can_force_wave32 && (ssc_feat.computeFullSubgroups == VK_TRUE);
+        } else {
+            min_subgroup_size = default_subgroup_size;
+            max_subgroup_size = default_subgroup_size;
+            max_wg_subgroups  = 0u;
+            req_subgroup_stages = 0u;
+            can_force_wave32 = false;
+            has_compute_full_subgroups = false;
         }
+        if (!can_force_wave32 && default_subgroup_size != 32u) {
+            fprintf(stderr,
+                    "[OROCHI ERR] GPU [%u] '%s' defaults to subgroupSize=%u and cannot satisfy required Wave32 "
+                    "(ext=%d, min=%u, max=%u, maxWgSg=%u, stages=0x%x). Refusing silent Wave64 corruption!\n",
+                    sel_idx, gpu_name.c_str(), default_subgroup_size,
+                    (int)has_subgroup_size_control, min_subgroup_size, max_subgroup_size,
+                    max_wg_subgroups, (unsigned)req_subgroup_stages);
+            return false;
+        }
+
+        query_vram_budget(raw_vram_bytes, avail_vram_bytes);
+        total_vram_bytes = avail_vram_bytes;
+        has_rebar = false;
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            VkMemoryPropertyFlags pf = mem_props.memoryTypes[i].propertyFlags;
+            if ((pf & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+                (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                uint32_t hi = mem_props.memoryTypes[i].heapIndex;
+                if (hi < mem_props.memoryHeapCount && mem_props.memoryHeaps[hi].size > (512ULL << 20))
+                    has_rebar = true;
+            }
+        }
+
         uint32_t qc = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &qc, nullptr);
         std::vector<VkQueueFamilyProperties> qp(qc); vkGetPhysicalDeviceQueueFamilyProperties(phys, &qc, qp.data());
         for (uint32_t i = 0; i < qc; ++i) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfamily = i; break; }
         float prio = 1.0f;
         VkDeviceQueueCreateInfo dqci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         dqci.queueFamilyIndex = qfamily; dqci.queueCount = 1; dqci.pQueuePriorities = &prio;
+
+        std::vector<const char*> enable_exts;
+        if (can_force_wave32) enable_exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        if (has_memory_budget) enable_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        if (has_int_dot_4x8_signed) enable_exts.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+
+        VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR idp_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR};
+        idp_enable.shaderIntegerDotProduct = has_int_dot_4x8_signed ? VK_TRUE : VK_FALSE;
+
+        VkPhysicalDeviceShaderFloat16Int8Features f16_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        f16_enable.pNext         = has_int_dot_4x8_signed ? (void*)&idp_enable : nullptr;
+        f16_enable.shaderFloat16 = has_shader_f16 ? VK_TRUE : VK_FALSE;
+        f16_enable.shaderInt8    = VK_FALSE;
+
+        VkPhysicalDeviceSubgroupSizeControlFeaturesEXT ssc_enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+        ssc_enable.pNext = has_shader_f16 ? (void*)&f16_enable : (has_int_dot_4x8_signed ? (void*)&idp_enable : nullptr);
+        ssc_enable.subgroupSizeControl  = can_force_wave32 ? VK_TRUE : VK_FALSE;
+        ssc_enable.computeFullSubgroups = has_compute_full_subgroups ? VK_TRUE : VK_FALSE;
+
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        dci.pNext = can_force_wave32 ? (void*)&ssc_enable
+                  : (has_shader_f16 ? (void*)&f16_enable
+                  : (has_int_dot_4x8_signed ? (void*)&idp_enable : nullptr));
+        dci.pEnabledFeatures = nullptr;
         dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &dqci;
+        dci.enabledExtensionCount = (uint32_t)enable_exts.size();
+        dci.ppEnabledExtensionNames = enable_exts.empty() ? nullptr : enable_exts.data();
         ORO_VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
         vkGetDeviceQueue(dev, qfamily, 0, &queue);
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -36,6 +180,22 @@
         cbai.commandPool = cmd_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
         ORO_VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; ORO_VK_CHECK(vkCreateFence(dev, &fci, nullptr, &sync_fence));
+
+        const char* dtype = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? "dGPU"
+                          : (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? "iGPU" : "GPU";
+        printf("[OROCHI VK] [%u/%u] %s (%s) | API %u.%u.%u | VRAM %.2f/%.2f GiB %s | ReBAR=%s | f16=%s | idp=%s | sg=%u (%u-%u) Wave32=%s%s | maxSSBO=%llu MiB\n",
+               sel_idx, nd, gpu_name.c_str(), dtype,
+               VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
+               (double)avail_vram_bytes / 1073741824.0, (double)raw_vram_bytes / 1073741824.0,
+               has_memory_budget ? "avail" : "raw",
+               has_rebar ? "ON" : "OFF",
+               has_shader_f16 ? "ON" : "OFF",
+               has_int_dot_4x8_signed ? "ON" : "OFF",
+               default_subgroup_size, min_subgroup_size, max_subgroup_size,
+               can_force_wave32 ? "forced" : (default_subgroup_size == 32u ? "native" : "NO"),
+               has_compute_full_subgroups ? "+full" : "",
+               (unsigned long long)(max_storage_buffer_range >> 20));
+        fflush(stdout);
         return true;
     }
 
@@ -56,6 +216,7 @@
         mai.allocationSize = req.size; mai.memoryTypeIndex = find_mem(req.memoryTypeBits, f);
         ORO_VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &b.mem));
         ORO_VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
+        b.alloc_size = req.size;
         if (b.is_device_local) vram_used_gib += (double)req.size / 1073741824.0;
         if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ORO_VK_CHECK(vkMapMemory(dev, b.mem, 0, sz, 0, &b.mapped));
         return b;
@@ -82,6 +243,9 @@
         mai.allocationSize = req.size; mai.memoryTypeIndex = mt;
         ORO_VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &b.mem));
         ORO_VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
+        b.alloc_size = req.size;
+        b.is_device_local = (mem_props.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        if (b.is_device_local) vram_used_gib += (double)req.size / 1073741824.0;
         ORO_VK_CHECK(vkMapMemory(dev, b.mem, 0, sz, 0, &b.mapped));
         return b;
     }
@@ -109,6 +273,9 @@
         mai.allocationSize = req.size; mai.memoryTypeIndex = mt;
         ORO_VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &b.mem));
         ORO_VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
+        b.alloc_size = req.size;
+        b.is_device_local = (mem_props.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        if (b.is_device_local) vram_used_gib += (double)req.size / 1073741824.0;
         ORO_VK_CHECK(vkMapMemory(dev, b.mem, 0, sz, 0, &b.mapped));
         return b;
     }
@@ -117,10 +284,11 @@
         if (b.mapped) { vkUnmapMemory(dev, b.mem); b.mapped = nullptr; }
         if (b.buf) { vkDestroyBuffer(dev, b.buf, nullptr); b.buf = VK_NULL_HANDLE; }
         if (b.mem) {
-            if (b.is_device_local) vram_used_gib -= (double)b.size / 1073741824.0;
+            if (b.is_device_local) vram_used_gib -= (double)(b.alloc_size ? b.alloc_size : b.size) / 1073741824.0;
             vkFreeMemory(dev, b.mem, nullptr); b.mem = VK_NULL_HANDLE;
         }
         b.size = 0;
+        b.alloc_size = 0;
     }
 
     void free_pipe(VkPipe& p) {
@@ -131,9 +299,13 @@
     }
 
     void upload_chunked(const VkBuf& dst, const void* src, size_t nbytes) {
+        if (nbytes == 0 || !src) return;
+        if ((VkDeviceSize)nbytes > dst.size) {
+            fprintf(stderr, "[OROCHI-VK ERR] upload_chunked overflow: %zu > %llu\n", nbytes, (unsigned long long)dst.size);
+            std::exit(1);
+        }
         const size_t CHUNK = 64ULL * 1024 * 1024;
-        VkBuf stg = make_buf(std::min(nbytes, CHUNK), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkBuf stg = make_host_pinned_buf(std::min(nbytes, CHUNK), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         const uint8_t* p = (const uint8_t*)src;
         for (size_t off = 0; off < nbytes; off += CHUNK) {
             size_t cur = std::min(CHUNK, nbytes - off);
@@ -152,7 +324,7 @@
         free_buf(stg);
     }
 
-    VkPipe make_pipe_mem(const unsigned char* spv, unsigned int spv_len, const std::vector<VkBuf>& bufs, uint32_t pc_sz) {
+    VkPipe make_pipe_mem(const unsigned char* spv, unsigned int spv_len, const std::vector<VkBuf>& bufs, uint32_t pc_sz, bool require_wave32 = false) {
         VkPipe p{};
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = spv_len; smci.pCode = (const uint32_t*)spv;
@@ -171,9 +343,23 @@
         plci.pushConstantRangeCount = pc_sz ? 1 : 0; plci.pPushConstantRanges = pc_sz ? &pcr : nullptr;
         ORO_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &p.layout));
 
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req_sg{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u
+        };
         VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpci.stage.module = sm; cpci.stage.pName = "main";
+        if (require_wave32) {
+            if (can_force_wave32) {
+                cpci.stage.pNext = &req_sg;
+                if (has_compute_full_subgroups)
+                    cpci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+            } else if (default_subgroup_size != 32u) {
+                fprintf(stderr, "[OROCHI-VK ERR] Pipeline requires Wave32 but GPU '%s' has subgroupSize=%u without subgroup size control!\n",
+                        gpu_name.c_str(), default_subgroup_size);
+                std::exit(1);
+            }
+        }
         cpci.layout = p.layout;
         ORO_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipe));
         vkDestroyShaderModule(dev, sm, nullptr);
@@ -198,6 +384,15 @@
     }
 
     inline void barrier() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+
+    inline void transfer_barrier() {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -266,24 +461,33 @@
         vram_used_gib = 0.0;
 
         double vram_gib = (double)total_vram_bytes / 1073741824.0;
+        double raw_gib  = (double)raw_vram_bytes / 1073741824.0;
         if (verbose) {
             printf("================================================================\n");
             printf("  OROCHI Vulkan 1.2 Hardware Probe (0%% CUDA · 0%% Python)\n");
             printf("================================================================\n");
             printf("  GPU Device        : %s\n", gpu_name.c_str());
-            printf("  Dedicated VRAM    : %.2f GiB\n", vram_gib);
+            printf("  VRAM (avail/raw)  : %.2f / %.2f GiB (%s, ReBAR=%s)\n",
+                   vram_gib, raw_gib, has_memory_budget ? "budget" : "heap", has_rebar ? "ON" : "OFF");
+            printf("  Subgroup / Wave32 : default=%u (%u-%u) | Wave32=%s%s\n",
+                   default_subgroup_size, min_subgroup_size, max_subgroup_size,
+                   can_force_wave32 ? "forced" : (default_subgroup_size == 32u ? "native" : "NO"),
+                   has_compute_full_subgroups ? "+full" : "");
             printf("  Real GDDR BW      : %.1f GB/s (measured live)\n", measured_bw_gbs);
-            printf("  MoE Precision     : 100%% Full 4-bit S4 (0%% 2-bit)\n");
-            printf("  71.9 GB 35B MoE   : %s\n",
+            printf("  Max Slab Cap      : %.2f GiB (maxSSBO=%.2f GiB)\n",
+                   (double)calc_max_slab_bytes() / 1073741824.0,
+                   (double)max_storage_buffer_range / 1073741824.0);
+            printf("  35B MoE (Q4)      : %s\n",
                    (vram_gib >= 7.5) ? "READY (Dual-Brain GPU+RAM)" : "Needs >= 8 GB VRAM");
-            printf("  55.6 GB 27B Dense : %s\n",
-                   (vram_gib >= 15.0) ? "READY (All-GPU)" : "READY (Dual-Brain GPU+RAM)");
-            printf("  <=14B Dense (28G) : %s\n",
+            printf("  27B-31B Dense(Q4) : %s\n",
+                   (vram_gib >= 14.5) ? "READY (Max 4-bit S4 + S3/PCIe overflow)" : "READY (Dual-Brain GPU+RAM)");
+            printf("  <=14B Dense (Q4)  : %s\n",
                    (vram_gib >= 7.5) ? "FITS 100% ON GPU (4-bit S4)" : "Dual-Brain GPU+RAM (4-bit S4)");
             printf("================================================================\n");
         } else {
-            printf("[OROCHI PROBE] %s | %.2f GiB VRAM | %.1f GB/s real GDDR BW | Vulkan 1.2 (0%% CUDA)\n",
-                   gpu_name.c_str(), vram_gib, measured_bw_gbs);
+            printf("[OROCHI PROBE] %s | %.2f/%.2f GiB VRAM | %.1f GB/s BW | Wave32=%s | Vulkan 1.2\n",
+                   gpu_name.c_str(), vram_gib, raw_gib, measured_bw_gbs,
+                   can_force_wave32 ? "forced" : "native");
         }
         fflush(stdout);
         return true;

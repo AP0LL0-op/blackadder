@@ -585,7 +585,7 @@
                 gpu_s2_up[li].off_sz = gpu_s2_up[li].off_q + qb;
 
                 gpu_s2_down[li] = {cur_s2, 0, H, kh2};
-                cur_s2 += s2_mat_bytes(H, kh2, qb, szb);
+                cur_s2 += gpu_s2_use_s3_d ? s3_mat_bytes(H, kh2, qb, szb) : s2_mat_bytes(H, kh2, qb, szb);
                 gpu_s2_down[li].off_sz = gpu_s2_down[li].off_q + qb;
             }
             int k_tail = rem - kh2;
@@ -677,11 +677,11 @@
                             pack_gpu_s2_f32_ols(frow.data(), H, uq_o + (size_t)j * w32_h, us_o + (size_t)j * sz_h, s2_use_fwht);
                         }
                     }
-                    // Tiled transpose-pack of W_down_s2 [H, kh2]
+                    // Tiled transpose-pack of W_down_s2/s3 [H, kh2]
                     dtile.resize((size_t)128 * (size_t)kh2);
                     uint32_t* dq_o = (uint32_t*)(gpu_s2_host.data() + md.off_q);
                     uint32_t* ds_o = (uint32_t*)(gpu_s2_host.data() + md.off_sz);
-                    size_t w32_k = (size_t)(kh2 >> 4);
+                    size_t w32_k = gpu_s2_use_s3_d ? (size_t)((kh2 >> 7) * 12) : (size_t)(kh2 >> 4);
                     size_t sz_k  = (size_t)(kh2 >> 7);
                     for (int b = 0; b < nb128; ++b) {
                         for (int r = 0; r < kh2; ++r) {
@@ -698,8 +698,12 @@
                         }
                         for (int lh = 0; lh < 128; ++lh) {
                             int h = b * 128 + lh;
-                            pack_gpu_s2_f32_ols(dtile.data() + (size_t)lh * (size_t)kh2, kh2,
-                                                dq_o + (size_t)h * w32_k, ds_o + (size_t)h * sz_k, s2_use_fwht);
+                            if (gpu_s2_use_s3_d)
+                                pack_gpu_s3_f32_ols(dtile.data() + (size_t)lh * (size_t)kh2, kh2,
+                                                    dq_o + (size_t)h * w32_k, ds_o + (size_t)h * sz_k, s2_use_fwht);
+                            else
+                                pack_gpu_s2_f32_ols(dtile.data() + (size_t)lh * (size_t)kh2, kh2,
+                                                    dq_o + (size_t)h * w32_k, ds_o + (size_t)h * sz_k, s2_use_fwht);
                         }
                     }
                 }

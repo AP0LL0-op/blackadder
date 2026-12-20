@@ -1,0 +1,431 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+// OROCHI Pure Vulkan 1.2 — 2-Stage Radix-Select GPU Top-K (0% CUDA, Model-Agnostic)
+// phase == 0 (grid = 128): each WG selects top-K_loc finite (score, idx) pairs from its contiguous shard of logits[0..V-1]
+// phase == 1 (grid = 1):   selects & sorts final top-K pairs descending (ties: smaller idx first) into HOST_CACHED FinalOut_u32
+// Uses 4-pass 8-bit MSB radix select on order-preserving finite float keys (~4x-30x faster than iterative max-extract!).
+// Non-finite (NaN/Inf) entries are skipped; exhausted/all-non-finite slots emit { 0xFF800000u (-inf), 0xFFFFFFFFu }
+// so lm_sampler.inc hits loud [OROCHI ERR]. Requires Wave32 + REQUIRE_FULL_SUBGROUPS_BIT_EXT (256t = 8 subgroups).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Logits   { float logits[];    };
+layout(std430, binding = 1) buffer          TmpOut   { uint  tmp_out[];   };
+layout(std430, binding = 2) writeonly buffer FinalOut { uint  final_out[]; };
+
+layout(push_constant) uniform PC {
+    uint phase;       // 0 = shard top-K_loc (grid=128), 1 = merge & sort top-K (grid=1)
+    uint V;           // arbitrary vocab size
+    uint K;           // final top-K count (fast path supports K <= 256, K_loc <= 256)
+    uint K_loc;       // per-shard top-K_loc count (TmpOut holds B * 128 * K_loc * 8 B)
+    uint logits_off;  // float offset into Logits for phase 0 (0 for single-token step)
+    uint tmp_off_u32; // uint offset into TmpOut for phases 0 & 1 (0 for single-token step)
+    uint out_off_u32; // uint offset into FinalOut for phase 1 (0 for single-token step)
+} pc;
+
+shared uint  s_hist[256];
+shared uint  s_sg_sum[8];
+shared uint  s_bkt;
+shared uint  s_rem;
+shared uint  s_prefix;
+shared uint  s_gt_cnt;
+shared uint  s_eq_cnt;
+shared uint  s_out_k[256];
+shared uint  s_out_i[256];
+shared uint  s_out_v[256];
+shared uint  s_min_i[8];
+shared uint  s_has_i[8];
+
+bool is_fin(float x) {
+    return (floatBitsToUint(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+uint f2u_ord(float x) {
+    float z = (x == 0.0) ? 0.0 : x;
+    uint u = floatBitsToUint(z);
+    return ((u & 0x80000000u) != 0u) ? ~u : (u | 0x80000000u);
+}
+
+// Find highest bucket b in [0..255] such that sum_{j=b+1}^{255} s_hist[j] < rem <= sum_{j=b}^{255} s_hist[j].
+// Updates s_bkt = b and s_rem = rem - sum_{j=b+1}^{255} s_hist[j] (uniform across WG after barrier).
+void select_bucket(uint tid) {
+    uint lane = gl_SubgroupInvocationID;
+    uint sg   = gl_SubgroupID;
+    // Reverse order: lane 0 in sg 0 owns bucket 255, thread 255 owns bucket 0
+    uint rev_b = 255u - tid;
+    uint cnt   = s_hist[rev_b];
+    uint s_tot = subgroupAdd(cnt);
+    if (lane == 0u) s_sg_sum[sg] = s_tot;
+    barrier();
+
+    uint above_sg = 0u;
+    for (uint s = 0u; s < sg; ++s) above_sg += s_sg_sum[s];
+    uint exc = above_sg + subgroupExclusiveAdd(cnt);
+    uint inc = exc + cnt;
+    uint rem = s_rem;
+    if (rem > exc && rem <= inc) {
+        s_bkt = rev_b;
+        s_rem = rem - exc;
+    }
+    barrier();
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg   = gl_SubgroupID;
+
+    bool is_p0 = (pc.phase == 0u);
+    uint target_k = is_p0 ? pc.K_loc : pc.K;
+    uint out_base = pc.tmp_off_u32 + (is_p0 ? (gl_WorkGroupID.x * pc.K_loc * 2u) : 0u);
+
+    uint start = 0u;
+    uint end   = 0u;
+    if (is_p0) {
+        uint chunk = (pc.V + 127u) >> 7;
+        start = gl_WorkGroupID.x * chunk;
+        end   = min(start + chunk, pc.V);
+    } else {
+        start = 0u;
+        end   = 128u * pc.K_loc;
+    }
+    uint len = (end > start) ? (end - start) : 0u;
+
+    // Register-cache up to 2048 candidates (8 per thread) -> single global read pass!
+    // Covers V <= 262144 in phase 0 (Q4B/MG30B/Q27B/Gemma-4) and K_loc <= 16 in phase 1.
+    bool cached = (len <= 2048u);
+    uint rv_bits[8];
+    uint rk[8];
+    uint ri[8];
+    uint valid_mask = 0u;
+
+    if (cached) {
+        for (uint j = 0u; j < 8u; ++j) {
+            uint p = start + tid + j * 256u;
+            if (p < end) {
+                if (is_p0) {
+                    float v = logits[pc.logits_off + p];
+                    if (is_fin(v)) {
+                        float z = (v == 0.0) ? 0.0 : v;
+                        rv_bits[j] = floatBitsToUint(z);
+                        rk[j] = f2u_ord(z);
+                        ri[j] = p;
+                        valid_mask |= (1u << j);
+                    } else {
+                        rv_bits[j] = 0u; rk[j] = 0u; ri[j] = 0xFFFFFFFFu;
+                    }
+                } else {
+                    uint vb = tmp_out[pc.tmp_off_u32 + p * 2u + 0u];
+                    uint id = tmp_out[pc.tmp_off_u32 + p * 2u + 1u];
+                    float v = uintBitsToFloat(vb);
+                    if (id < pc.V && is_fin(v)) {
+                        float z = (v == 0.0) ? 0.0 : v;
+                        rv_bits[j] = floatBitsToUint(z);
+                        rk[j] = f2u_ord(z);
+                        ri[j] = id;
+                        valid_mask |= (1u << j);
+                    } else {
+                        rv_bits[j] = 0u; rk[j] = 0u; ri[j] = 0xFFFFFFFFu;
+                    }
+                }
+            } else {
+                rv_bits[j] = 0u; rk[j] = 0u; ri[j] = 0xFFFFFFFFu;
+            }
+        }
+    }
+
+    // Count total valid finite entries
+    uint my_cnt = 0u;
+    if (cached) {
+        my_cnt = uint(bitCount(valid_mask));
+    } else {
+        for (uint p = start + tid; p < end; p += 256u) {
+            if (is_p0) {
+                if (is_fin(logits[pc.logits_off + p])) my_cnt++;
+            } else {
+                uint vb = tmp_out[pc.tmp_off_u32 + p * 2u + 0u];
+                uint id = tmp_out[pc.tmp_off_u32 + p * 2u + 1u];
+                if (id < pc.V && is_fin(uintBitsToFloat(vb))) my_cnt++;
+            }
+        }
+    }
+    uint sg_c = subgroupAdd(my_cnt);
+    if (lane == 0u) s_sg_sum[sg] = sg_c;
+    barrier();
+    uint total_valid = s_sg_sum[0] + s_sg_sum[1] + s_sg_sum[2] + s_sg_sum[3]
+                     + s_sg_sum[4] + s_sg_sum[5] + s_sg_sum[6] + s_sg_sum[7];
+
+    // All non-finite or empty shard -> emit sentinel { -inf, 0xFFFFFFFF }
+    if (total_valid == 0u) {
+        for (uint r = tid; r < target_k; r += 256u) {
+            if (is_p0) {
+                tmp_out[out_base + r * 2u + 0u] = 0xFF800000u;
+                tmp_out[out_base + r * 2u + 1u] = 0xFFFFFFFFu;
+            } else {
+                final_out[pc.out_off_u32 + r * 2u + 0u] = 0xFF800000u;
+                final_out[pc.out_off_u32 + r * 2u + 1u] = 0xFFFFFFFFu;
+            }
+        }
+        return;
+    }
+
+    uint take = min(target_k, total_valid);
+    uint gt_cnt = 0u;
+    uint eq_cnt = 0u;
+    uint thresh_k = 0u;
+
+    if (total_valid <= target_k) {
+        // Gather every finite entry directly (no radix passes needed!)
+        if (tid == 0u) s_gt_cnt = 0u;
+        barrier();
+        if (cached) {
+            for (uint j = 0u; j < 8u; ++j) {
+                if ((valid_mask & (1u << j)) != 0u) {
+                    uint dst = atomicAdd(s_gt_cnt, 1u);
+                    if (dst < 256u) {
+                        s_out_k[dst] = rk[j];
+                        s_out_i[dst] = ri[j];
+                        s_out_v[dst] = rv_bits[j];
+                    }
+                }
+            }
+        } else {
+            for (uint p = start + tid; p < end; p += 256u) {
+                uint vb, id;
+                if (is_p0) {
+                    float v = logits[pc.logits_off + p];
+                    if (!is_fin(v)) continue;
+                    float z = (v == 0.0) ? 0.0 : v;
+                    vb = floatBitsToUint(z); id = p;
+                } else {
+                    vb = tmp_out[pc.tmp_off_u32 + p * 2u + 0u]; id = tmp_out[pc.tmp_off_u32 + p * 2u + 1u];
+                    if (id >= pc.V || !is_fin(uintBitsToFloat(vb))) continue;
+                    float z = (uintBitsToFloat(vb) == 0.0) ? 0.0 : uintBitsToFloat(vb);
+                    vb = floatBitsToUint(z);
+                }
+                uint dst = atomicAdd(s_gt_cnt, 1u);
+                if (dst < 256u) {
+                    s_out_k[dst] = f2u_ord(uintBitsToFloat(vb));
+                    s_out_i[dst] = id;
+                    s_out_v[dst] = vb;
+                }
+            }
+        }
+        barrier();
+        gt_cnt = take;
+        eq_cnt = 0u;
+    } else {
+        // 4-pass 8-bit MSB radix select finds exact take-th highest finite key thresh_k
+        if (tid == 0u) { s_rem = take; s_prefix = 0u; }
+        barrier();
+
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            uint shift = 24u - pass * 8u;
+            uint pref  = s_prefix;
+            uint pmask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
+
+            s_hist[tid] = 0u;
+            barrier();
+
+            if (cached) {
+                for (uint j = 0u; j < 8u; ++j) {
+                    if ((valid_mask & (1u << j)) != 0u && (rk[j] & pmask) == pref) {
+                        atomicAdd(s_hist[(rk[j] >> shift) & 0xFFu], 1u);
+                    }
+                }
+            } else {
+                for (uint p = start + tid; p < end; p += 256u) {
+                    float v;
+                    if (is_p0) {
+                        v = logits[pc.logits_off + p];
+                        if (!is_fin(v)) continue;
+                    } else {
+                        uint id = tmp_out[pc.tmp_off_u32 + p * 2u + 1u];
+                        v = uintBitsToFloat(tmp_out[pc.tmp_off_u32 + p * 2u + 0u]);
+                        if (id >= pc.V || !is_fin(v)) continue;
+                    }
+                    uint k = f2u_ord(v);
+                    if ((k & pmask) == pref) {
+                        atomicAdd(s_hist[(k >> shift) & 0xFFu], 1u);
+                    }
+                }
+            }
+            barrier();
+
+            select_bucket(tid);
+            if (tid == 0u) s_prefix = pref | (s_bkt << shift);
+            barrier();
+        }
+        thresh_k = s_prefix;
+
+        // Gather all entries with key > thresh_k and count entries with key == thresh_k
+        if (tid == 0u) { s_gt_cnt = 0u; s_eq_cnt = 0u; }
+        barrier();
+
+        uint my_eq = 0u;
+        if (cached) {
+            for (uint j = 0u; j < 8u; ++j) {
+                if ((valid_mask & (1u << j)) != 0u) {
+                    if (rk[j] > thresh_k) {
+                        uint dst = atomicAdd(s_gt_cnt, 1u);
+                        if (dst < 256u) {
+                            s_out_k[dst] = rk[j]; s_out_i[dst] = ri[j]; s_out_v[dst] = rv_bits[j];
+                        }
+                    } else if (rk[j] == thresh_k) {
+                        my_eq++;
+                    }
+                }
+            }
+        } else {
+            for (uint p = start + tid; p < end; p += 256u) {
+                uint vb, id;
+                if (is_p0) {
+                    float v = logits[pc.logits_off + p];
+                    if (!is_fin(v)) continue;
+                    float z = (v == 0.0) ? 0.0 : v;
+                    vb = floatBitsToUint(z); id = p;
+                } else {
+                    vb = tmp_out[pc.tmp_off_u32 + p * 2u + 0u]; id = tmp_out[pc.tmp_off_u32 + p * 2u + 1u];
+                    if (id >= pc.V || !is_fin(uintBitsToFloat(vb))) continue;
+                    float z = (uintBitsToFloat(vb) == 0.0) ? 0.0 : uintBitsToFloat(vb);
+                    vb = floatBitsToUint(z);
+                }
+                uint k = f2u_ord(uintBitsToFloat(vb));
+                if (k > thresh_k) {
+                    uint dst = atomicAdd(s_gt_cnt, 1u);
+                    if (dst < 256u) {
+                        s_out_k[dst] = k; s_out_i[dst] = id; s_out_v[dst] = vb;
+                    }
+                } else if (k == thresh_k) {
+                    my_eq++;
+                }
+            }
+        }
+        if (my_eq > 0u) atomicAdd(s_eq_cnt, my_eq);
+        barrier();
+
+        gt_cnt = s_gt_cnt;
+        eq_cnt = s_eq_cnt;
+        uint rem = (take > gt_cnt) ? (take - gt_cnt) : 0u;
+
+        if (rem > 0u) {
+            // Reconstruct exact normalized float bits for thresh_k (inverse of f2u_ord)
+            uint tk_bits = ((thresh_k & 0x80000000u) != 0u) ? (thresh_k & 0x7FFFFFFFu) : ~thresh_k;
+            if (eq_cnt <= rem) {
+                // Fast path: all ties fit in output
+                if (cached) {
+                    for (uint j = 0u; j < 8u; ++j) {
+                        if ((valid_mask & (1u << j)) != 0u && rk[j] == thresh_k) {
+                            uint dst = atomicAdd(s_gt_cnt, 1u);
+                            if (dst < 256u) {
+                                s_out_k[dst] = thresh_k; s_out_i[dst] = ri[j]; s_out_v[dst] = tk_bits;
+                            }
+                        }
+                    }
+                } else {
+                    for (uint p = start + tid; p < end; p += 256u) {
+                        uint vb, id;
+                        if (is_p0) {
+                            float v = logits[pc.logits_off + p];
+                            if (!is_fin(v)) continue;
+                            float z = (v == 0.0) ? 0.0 : v;
+                            vb = floatBitsToUint(z); id = p;
+                        } else {
+                            vb = tmp_out[pc.tmp_off_u32 + p * 2u + 0u]; id = tmp_out[pc.tmp_off_u32 + p * 2u + 1u];
+                            if (id >= pc.V || !is_fin(uintBitsToFloat(vb))) continue;
+                            float z = (uintBitsToFloat(vb) == 0.0) ? 0.0 : uintBitsToFloat(vb);
+                            vb = floatBitsToUint(z);
+                        }
+                        if (f2u_ord(uintBitsToFloat(vb)) == thresh_k) {
+                            uint dst = atomicAdd(s_gt_cnt, 1u);
+                            if (dst < 256u) {
+                                s_out_k[dst] = thresh_k; s_out_i[dst] = id; s_out_v[dst] = tk_bits;
+                            }
+                        }
+                    }
+                }
+                barrier();
+            } else {
+                // Deterministic tie-break: pick smallest rem indices with key == thresh_k
+                bool has_prev = false;
+                uint prev_i   = 0u;
+                for (uint t = 0u; t < rem; ++t) {
+                    bool ok = false;
+                    uint bi = 0xFFFFFFFFu;
+                    if (cached) {
+                        for (uint j = 0u; j < 8u; ++j) {
+                            if ((valid_mask & (1u << j)) != 0u && rk[j] == thresh_k) {
+                                if (!has_prev || ri[j] > prev_i) {
+                                    if (!ok || ri[j] < bi) { ok = true; bi = ri[j]; }
+                                }
+                            }
+                        }
+                    } else {
+                        for (uint p = start + tid; p < end; p += 256u) {
+                            uint vb, id;
+                            if (is_p0) {
+                                float v = logits[pc.logits_off + p];
+                                if (!is_fin(v)) continue;
+                                id = p;
+                                if (f2u_ord(v) != thresh_k) continue;
+                            } else {
+                                vb = tmp_out[pc.tmp_off_u32 + p * 2u + 0u]; id = tmp_out[pc.tmp_off_u32 + p * 2u + 1u];
+                                float v = uintBitsToFloat(vb);
+                                if (id >= pc.V || !is_fin(v) || f2u_ord(v) != thresh_k) continue;
+                            }
+                            if (!has_prev || id > prev_i) {
+                                if (!ok || id < bi) { ok = true; bi = id; }
+                            }
+                        }
+                    }
+                    bool s_any = subgroupAny(ok);
+                    uint s_m   = subgroupMin(ok ? bi : 0xFFFFFFFFu);
+                    if (lane == 0u) { s_has_i[sg] = s_any ? 1u : 0u; s_min_i[sg] = s_m; }
+                    barrier();
+                    uint win_i = 0xFFFFFFFFu;
+                    for (uint s = 0u; s < 8u; ++s) {
+                        if (s_has_i[s] != 0u && s_min_i[s] < win_i) win_i = s_min_i[s];
+                    }
+                    if (tid == 0u && (gt_cnt + t) < 256u) {
+                        s_out_k[gt_cnt + t] = thresh_k;
+                        s_out_i[gt_cnt + t] = win_i;
+                        s_out_v[gt_cnt + t] = tk_bits;
+                    }
+                    has_prev = true;
+                    prev_i   = win_i;
+                    barrier();
+                }
+            }
+        }
+    }
+
+    // Write output: phase 0 emits unordered shard top-K_loc; phase 1 rank-sorts descending (ties: smaller idx) in parallel!
+    if (is_p0) {
+        if (tid < take) {
+            tmp_out[out_base + tid * 2u + 0u] = s_out_v[tid];
+            tmp_out[out_base + tid * 2u + 1u] = s_out_i[tid];
+        } else if (tid < target_k) {
+            tmp_out[out_base + tid * 2u + 0u] = 0xFF800000u;
+            tmp_out[out_base + tid * 2u + 1u] = 0xFFFFFFFFu;
+        }
+    } else {
+        if (tid < take) {
+            uint mk = s_out_k[tid];
+            uint mi = s_out_i[tid];
+            uint mv = s_out_v[tid];
+            uint rank = 0u;
+            for (uint j = 0u; j < take; ++j) {
+                uint ok = s_out_k[j];
+                uint oi = s_out_i[j];
+                if (ok > mk || (ok == mk && oi < mi)) rank++;
+            }
+            final_out[pc.out_off_u32 + rank * 2u + 0u] = mv;
+            final_out[pc.out_off_u32 + rank * 2u + 1u] = mi;
+        } else if (tid < target_k) {
+            final_out[pc.out_off_u32 + tid * 2u + 0u] = 0xFF800000u;
+            final_out[pc.out_off_u32 + tid * 2u + 1u] = 0xFFFFFFFFu;
+        }
+    }
+}

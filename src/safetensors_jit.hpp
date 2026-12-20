@@ -583,7 +583,8 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                                    int n_threads,
                                    bool use_cache,
                                    JitPackedModel& out,
-                                   double max_community_gb = 75.0) {
+                                   double max_community_gb = 75.0,
+                                   uint64_t max_slab_bytes = 3850ULL * 1024 * 1024) {
     auto t0 = std::chrono::steady_clock::now();
     if (!out.cfg.load(meta_dir)) return false;
 
@@ -664,8 +665,10 @@ static bool jit_compress_streaming(const std::string& meta_dir,
     int lin_vdim = C.lin_nv * C.lin_vd;
     int lin_c = lin_kdim * 2 + lin_vdim;
 
-    const uint64_t MAX_SLAB = 3850ULL * 1024 * 1024;
-    uint64_t gpu_avail = std::min<uint64_t>(4ULL * MAX_SLAB, vram_budget_bytes);
+    const uint64_t MAX_SLAB = max_slab_bytes;
+    uint64_t frag_slack = (vram_budget_bytes > MAX_SLAB) ? (512ULL * 1024 * 1024) : 0ULL;
+    uint64_t eff_budget = (vram_budget_bytes > frag_slack) ? (vram_budget_bytes - frag_slack) : vram_budget_bytes;
+    uint64_t gpu_avail = std::min<uint64_t>(4ULL * MAX_SLAB, eff_budget);
 
     uint64_t full_attn_s4 = 0, lin_s4 = 0;
     for (int li = 0; li < C.num_hidden_layers; ++li) {
@@ -743,6 +746,7 @@ static bool jit_compress_streaming(const std::string& meta_dir,
     out.gpu_mlp_layers = C.is_moe ? C.num_hidden_layers : n_gpu_dense_mlps;
 
     uint64_t cur0 = 0, cur1 = 0, cur2 = 0, cur3 = 0, curc = 0;
+    bool slab_overflow = false;
     auto alloc_gpu = [&](int M, int K) -> S4Matrix {
         S4Matrix m{}; m.M = M; m.K = K; m.fmt = FMT_S4;
         uint64_t qb = ((uint64_t)M * (K / 2) + 15ULL) & ~15ULL;
@@ -754,7 +758,12 @@ static bool jit_compress_streaming(const std::string& meta_dir,
             m.slab_id = 1; m.off_q = cur1; m.off_s = cur1 + qb; cur1 += tot;
         } else if (cur2 + tot <= MAX_SLAB) {
             m.slab_id = 2; m.off_q = cur2; m.off_s = cur2 + qb; cur2 += tot;
+        } else if (cur3 + tot <= MAX_SLAB) {
+            m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot;
         } else {
+            fprintf(stderr, "[OROCHI ERR] GPU slab 3 overflow: need %llu B (MAX_SLAB=%llu B, cur3=%llu B)\n",
+                    (unsigned long long)tot, (unsigned long long)MAX_SLAB, (unsigned long long)cur3);
+            slab_overflow = true;
             m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot;
         }
         return m;
@@ -951,6 +960,7 @@ static bool jit_compress_streaming(const std::string& meta_dir,
         }
     }
 
+    if (slab_overflow) return false;
     out.final_norm_off = alloc_misc(H);
     misc_targets[pfx + "norm.weight"] = out.final_norm_off;
 

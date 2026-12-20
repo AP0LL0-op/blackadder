@@ -71,6 +71,9 @@ struct Gemma4DraftEngine {
     CpuPool* pool = nullptr;
 
     bool active = false;
+    bool can_force_wave32 = false;
+    bool has_compute_full_subgroups = false;
+    uint32_t default_subgroup_size = 32u;
     int max_ctx = 2048;
     double vram_gib = 0.0;
 
@@ -103,20 +106,29 @@ struct Gemma4DraftEngine {
     Pipe p_attn;
     Pipe p_geglu_mlp, p_geglu_ple, p_add_xn, p_add_ple, p_scale_x, p_scale_ple;
 
-    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags req) const {
+    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags req, bool avoid_device_local = false) const {
+        if (avoid_device_local) {
+            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+                VkMemoryPropertyFlags pf = mp.memoryTypes[i].propertyFlags;
+                if ((bits & (1u << i)) && ((pf & req) == req) && ((pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0))
+                    return i;
+            }
+        }
         for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
             if ((bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & req) == req)) return i;
         fprintf(stderr, "[OROCHI DRAFT ERR] No Vulkan mem type 0x%x\n", req); std::exit(1);
     }
 
-    Buf make_buf(VkDeviceSize sz, VkBufferUsageFlags u, VkMemoryPropertyFlags f) {
-        Buf b{}; b.size = sz; b.dl = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+    Buf make_buf(VkDeviceSize sz, VkBufferUsageFlags u, VkMemoryPropertyFlags f, bool avoid_dl = false) {
+        Buf b{}; b.size = sz;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = sz; bci.usage = u; bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (vkCreateBuffer(dev, &bci, nullptr, &b.buf) != VK_SUCCESS) { fprintf(stderr, "[DRAFT] vkCreateBuffer failed\n"); std::exit(1); }
         VkMemoryRequirements req{}; vkGetBufferMemoryRequirements(dev, b.buf, &req);
+        uint32_t mt = find_mem(req.memoryTypeBits, f, avoid_dl);
+        b.dl = (mp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mai.allocationSize = req.size; mai.memoryTypeIndex = find_mem(req.memoryTypeBits, f);
+        mai.allocationSize = req.size; mai.memoryTypeIndex = mt;
         if (vkAllocateMemory(dev, &mai, nullptr, &b.mem) != VK_SUCCESS) { fprintf(stderr, "[DRAFT] vkAllocateMemory failed (%.2f MiB)\n", req.size/1048576.0); std::exit(1); }
         vkBindBufferMemory(dev, b.buf, b.mem, 0);
         if (b.dl) vram_gib += (double)req.size / 1073741824.0;
@@ -134,7 +146,7 @@ struct Gemma4DraftEngine {
     void upload(const Buf& dst, const void* src, size_t nbytes) {
         const size_t CHUNK = 64ULL * 1024 * 1024;
         Buf stg = make_buf(std::min(nbytes, CHUNK), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
         const uint8_t* p = (const uint8_t*)src;
         for (size_t off = 0; off < nbytes; off += CHUNK) {
             size_t cur = std::min(CHUNK, nbytes - off);
@@ -153,7 +165,7 @@ struct Gemma4DraftEngine {
         free_buf(stg);
     }
 
-    Pipe make_pipe(const unsigned char* spv, unsigned int spv_len, const std::vector<Buf>& bufs, uint32_t pc_sz) {
+    Pipe make_pipe(const unsigned char* spv, unsigned int spv_len, const std::vector<Buf>& bufs, uint32_t pc_sz, bool require_wave32 = false) {
         Pipe p{};
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = spv_len; smci.pCode = (const uint32_t*)spv;
@@ -170,8 +182,22 @@ struct Gemma4DraftEngine {
         plci.setLayoutCount = 1; plci.pSetLayouts = &p.dsl;
         plci.pushConstantRangeCount = pc_sz ? 1u : 0u; plci.pPushConstantRanges = pc_sz ? &pcr : nullptr;
         vkCreatePipelineLayout(dev, &plci, nullptr, &p.layout);
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req_sg{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u
+        };
         VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
+        if (require_wave32) {
+            if (can_force_wave32) {
+                cpci.stage.pNext = &req_sg;
+                if (has_compute_full_subgroups)
+                    cpci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+            } else if (default_subgroup_size != 32u) {
+                fprintf(stderr, "[OROCHI DRAFT ERR] Pipeline requires Wave32 but GPU has subgroupSize=%u without subgroup size control!\n",
+                        default_subgroup_size);
+                std::exit(1);
+            }
+        }
         cpci.layout = p.layout;
         vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipe);
         vkDestroyShaderModule(dev, sm, nullptr);
@@ -209,8 +235,12 @@ struct Gemma4DraftEngine {
     struct TInfo { uint64_t off = 0, len = 0; int rows = 0, cols = 0; };
 
     bool load(const std::string& dir, VkDevice d, VkQueue q, VkCommandBuffer cb, VkFence f,
-              const VkPhysicalDeviceMemoryProperties& mprops, CpuPool* tp, int ctx_len) {
+              const VkPhysicalDeviceMemoryProperties& mprops, CpuPool* tp, int ctx_len,
+              bool force_wave32 = false, bool full_subgroups = false, uint32_t default_sg = 32u) {
         dev = d; queue = q; cmd = cb; fence = f; mp = mprops; pool = tp; max_ctx = ctx_len;
+        can_force_wave32 = force_wave32;
+        has_compute_full_subgroups = full_subgroups;
+        default_subgroup_size = default_sg;
         std::string st_path = dir + "/model.safetensors";
         std::unordered_map<std::string, TensorInfo> raw_map;
         if (!parse_safetensors_header(st_path, raw_map)) return false;
@@ -404,25 +434,25 @@ struct Gemma4DraftEngine {
         b_ple_g    = make_buf(PLE * 4, S, DL);
         b_ple_h    = make_buf(PLE * 4, S, DL);
         b_attn_split = make_buf(16 * N_Q * (512 + 2) * 4, S, DL);
-        b_io       = make_buf((H + L * PLE) * 4, S, HV);
-        b_rb       = make_buf(H * 4, S, HV | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        b_io       = make_buf((H + L * PLE) * 4, S, HV, true);
+        b_rb       = make_buf(H * 4, S, HV | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
 
-        // Build pipelines reusing OROCHI's exact Vulkan 1.2 SPIR-V kernels!
-        p_ple_proj  = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_x, b_ple_all}, 32);
-        p_q         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_q}, 32);
-        p_k         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_k}, 32);
-        p_v         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_v}, 32);
-        p_o         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_aout, b_sub}, 32);
-        p_g         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_gate}, 32);
-        p_u         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_up}, 32);
-        p_d         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_h, b_sub}, 32);
-        p_ple_g     = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_x, b_ple_g}, 32);
-        p_ple_p     = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_ple_h, b_sub}, 32);
-        p_rms_x     = make_pipe(rmsnorm_spv, rmsnorm_spv_len, {b_x, b_misc, b_xn}, 16);
-        p_rms_sub   = make_pipe(rmsnorm_spv, rmsnorm_spv_len, {b_sub, b_misc, b_xn}, 16);
-        p_rms_ple   = make_pipe(rmsnorm_spv, rmsnorm_spv_len, {b_ple_all, b_misc, b_ple_norm}, 16);
+        // Build pipelines reusing OROCHI's exact Vulkan 1.2 SPIR-V kernels (Wave32 where required!)
+        p_ple_proj  = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_x, b_ple_all}, 32, true);
+        p_q         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_q}, 32, true);
+        p_k         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_k}, 32, true);
+        p_v         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_v}, 32, true);
+        p_o         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_aout, b_sub}, 32, true);
+        p_g         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_gate}, 32, true);
+        p_u         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_xn, b_up}, 32, true);
+        p_d         = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_h, b_sub}, 32, true);
+        p_ple_g     = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_x, b_ple_g}, 32, true);
+        p_ple_p     = make_pipe(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_slab, b_slab, b_ple_h, b_sub}, 32, true);
+        p_rms_x     = make_pipe(rmsnorm_spv, rmsnorm_spv_len, {b_x, b_misc, b_xn}, 16, false);
+        p_rms_sub   = make_pipe(rmsnorm_spv, rmsnorm_spv_len, {b_sub, b_misc, b_xn}, 16, false);
+        p_rms_ple   = make_pipe(rmsnorm_spv, rmsnorm_spv_len, {b_ple_all, b_misc, b_ple_norm}, 16, false);
         p_attn      = make_pipe(attn_gqa_step_spv, attn_gqa_step_spv_len,
-                                {b_q, b_k, b_v, b_misc, b_qrot, b_kcache, b_vcache, b_aout, b_attn_split}, 76);
+                                {b_q, b_k, b_v, b_misc, b_qrot, b_kcache, b_vcache, b_aout, b_attn_split}, 92, true);
         p_geglu_mlp = make_pipe(vec_ops_spv, vec_ops_spv_len, {b_gate, b_up, b_h}, 16);
         p_geglu_ple = make_pipe(vec_ops_spv, vec_ops_spv_len, {b_ple_g, b_ple_cur, b_ple_h}, 16);
         p_add_xn    = make_pipe(vec_ops_spv, vec_ops_spv_len, {b_xn, b_xn, b_x}, 16);
@@ -466,7 +496,7 @@ struct Gemma4DraftEngine {
         struct AttnPC {
             uint32_t ph, kv_base, pos, max_slots, nq, nkv, D, rd, flags, qn, kn, qb, kb, vb;
             float eps, theta, asc;
-            uint32_t n_splits, win_len;
+            uint32_t n_splits, win_len, write_slot, hot_len, recall_base, recall_len;
         };
         auto emit_m = [&](const Pipe& p, const Mat& m, float sc = 1.0f) {
             GemvPC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2), 0u, 0u, (uint32_t)m.M, (uint32_t)m.K, 0u, sc};
@@ -508,7 +538,8 @@ struct Gemma4DraftEngine {
             float theta = Ly.is_full ? 1000000.0f : 10000.0f;
             AttnPC apc{0u, kv_base_u32[Ly.kv_src], (uint32_t)pos, kv_max_slots[Ly.kv_src],
                        (uint32_t)N_Q, (uint32_t)N_KV, (uint32_t)Ly.hd, rd, flags,
-                       Ly.q_ln, Ly.k_ln, 0u, 0u, 0u, RMS_EPS, theta, 1.0f, n_splits, win_len};
+                       Ly.q_ln, Ly.k_ln, 0u, 0u, 0u, RMS_EPS, theta, 1.0f, n_splits, win_len,
+                       (uint32_t)pos, (uint32_t)pos + 1u, 0u, 0u};
             // Shared layers ONLY run Q norm + RoPE (wg = N_Q), skipping K/V cache write!
             disp(p_attn, &apc, sizeof(apc), Ly.is_shared ? (uint32_t)N_Q : (uint32_t)(N_Q + N_KV));
             bar();

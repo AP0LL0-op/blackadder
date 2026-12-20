@@ -1,0 +1,174 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// OROCHI Pure Vulkan 1.2 — Fused 4-bit S4 Gate+Up+Activation GEMV (0% CUDA, Model-Agnostic)
+// 8 rows/WG (2 warps x 4 rows/warp, sequential gate then up reusing x0..x7: halves x_v4 reads & eliminates intermediate b_g/b_u traffic!)
+// act_mode: 0 = SiLU(g)*u (SwiGLU), 4 = gelu_tanh(g)*u (GeGLU, matches vec_ops.comp mode 4)
+// Requires Wave32 + REQUIRE_FULL_SUBGROUPS_BIT_EXT; Dispatch: ((M + 7) / 8, 1, 1)
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer SlabGU4  { uvec4 g_u4[]; };
+layout(std430, binding = 1) readonly buffer SlabGS16 { uint  g_s16[]; };
+layout(std430, binding = 2) readonly buffer SlabUU4  { uvec4 u_u4[]; };
+layout(std430, binding = 3) readonly buffer SlabUS16 { uint  u_s16[]; };
+layout(std430, binding = 4) readonly buffer InX      { vec4  x_v4[]; };
+layout(std430, binding = 5) writeonly buffer OutH    { float h_out[]; };
+
+layout(push_constant) uniform PC {
+    uint gq_u4;    // gate byte_offset_qs / 16
+    uint gs_u32;   // gate byte_offset_scales / 4
+    uint uq_u4;    // up   byte_offset_qs / 16
+    uint us_u32;   // up   byte_offset_scales / 4
+    uint M;
+    uint K;        // multiple of 32
+    uint act_mode; // 0 = SiLU, 4 = GeGLU
+} pc;
+
+float dot8_raw(uint w, vec4 x0, vec4 x1) {
+    const uint MAGIC = 0x64006400u;
+    vec2 a = unpackHalf2x16(( w         & 0x000F000Fu) | MAGIC);
+    vec2 b = unpackHalf2x16(((w >>  4u) & 0x000F000Fu) | MAGIC);
+    vec2 c = unpackHalf2x16(((w >>  8u) & 0x000F000Fu) | MAGIC);
+    vec2 d = unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | MAGIC);
+    return fma(a.x, x0.x, fma(a.y, x0.y, fma(b.x, x0.z, fma(b.y, x0.w,
+           fma(c.x, x1.x, fma(c.y, x1.y, fma(d.x, x1.z, d.y * x1.w)))))));
+}
+
+float apply_act(float g, float u, uint mode) {
+    if (mode == 4u) {
+        float gelu;
+        if (g > 10.0) gelu = g;
+        else if (g < -10.0) gelu = 0.0;
+        else {
+            float t = clamp(0.7978845608028654 * (g + 0.044715 * g * g * g), -20.0, 20.0);
+            gelu = 0.5 * g * (1.0 + tanh(t));
+        }
+        return gelu * u;
+    }
+    return (g / (1.0 + exp(-g))) * u;
+}
+
+void main() {
+    uint lane  = gl_SubgroupInvocationID;
+    uint wid_g = gl_WorkGroupID.x * 2u + gl_SubgroupID;
+    uint row0  = wid_g * 4u;
+
+    uint num_groups = pc.K >> 5;
+    uint num_sw     = ((pc.K >> 7) + 1u) >> 1;
+
+    uint gqb0 = pc.gq_u4  + row0 * num_groups;
+    uint gsb0 = pc.gs_u32 + row0 * num_sw;
+    uint uqb0 = pc.uq_u4  + row0 * num_groups;
+    uint usb0 = pc.us_u32 + row0 * num_sw;
+
+    float ag0 = 0.0, ag1 = 0.0, ag2 = 0.0, ag3 = 0.0;
+    float au0 = 0.0, au1 = 0.0, au2 = 0.0, au3 = 0.0;
+    bool ok0 = (row0 + 0u < pc.M);
+    bool ok1 = (row0 + 1u < pc.M);
+    bool ok2 = (row0 + 2u < pc.M);
+    bool ok3 = (row0 + 3u < pc.M);
+
+    bool is_p64 = (num_groups >= 64u) && ((num_groups & 63u) == 0u);
+    uint mask_w = (num_groups >= 256u) ? 7u : ((num_groups >= 128u) ? 3u : 1u);
+    uint p_off  = is_p64 ? ((wid_g & mask_w) * 32u) : 0u;
+
+    for (uint g0 = lane; g0 < num_groups; g0 += 32u) {
+        uint g = g0 + p_off;
+        if (is_p64 && g >= num_groups) g -= num_groups;
+
+        uint xb = g << 3;
+        vec4 x0 = x_v4[xb + 0u]; vec4 x1 = x_v4[xb + 1u];
+        vec4 x2 = x_v4[xb + 2u]; vec4 x3 = x_v4[xb + 3u];
+        vec4 x4 = x_v4[xb + 4u]; vec4 x5 = x_v4[xb + 5u];
+        vec4 x6 = x_v4[xb + 6u]; vec4 x7 = x_v4[xb + 7u];
+        vec4 xs4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float xbias = -1032.0 * ((xs4.x + xs4.y) + (xs4.z + xs4.w));
+
+        uint sw   = g >> 3u;
+        bool s_hi = (g & 4u) != 0u;
+
+        // Sequential gate then up keeps VGPR pressure low (80 VGPRs, 0 spills) while reusing x0..x7
+        {
+            uvec4 q0 = ok0 ? g_u4[gqb0 + g]                     : uvec4(0u);
+            uvec4 q1 = ok1 ? g_u4[gqb0 + num_groups + g]        : uvec4(0u);
+            uvec4 q2 = ok2 ? g_u4[gqb0 + 2u * num_groups + g]   : uvec4(0u);
+            uvec4 q3 = ok3 ? g_u4[gqb0 + 3u * num_groups + g]   : uvec4(0u);
+            uint s0  = ok0 ? g_s16[gsb0 + sw]                   : 0u;
+            uint s1  = ok1 ? g_s16[gsb0 + num_sw + sw]          : 0u;
+            uint s2  = ok2 ? g_s16[gsb0 + 2u * num_sw + sw]     : 0u;
+            uint s3  = ok3 ? g_s16[gsb0 + 3u * num_sw + sw]     : 0u;
+
+            if (ok0) {
+                float d0 = dot8_raw(q0.x, x0, x1) + dot8_raw(q0.y, x2, x3)
+                         + dot8_raw(q0.z, x4, x5) + dot8_raw(q0.w, x6, x7) + xbias;
+                vec2 sp = unpackHalf2x16(s0);
+                ag0 = fma(d0, s_hi ? sp.y : sp.x, ag0);
+            }
+            if (ok1) {
+                float d1 = dot8_raw(q1.x, x0, x1) + dot8_raw(q1.y, x2, x3)
+                         + dot8_raw(q1.z, x4, x5) + dot8_raw(q1.w, x6, x7) + xbias;
+                vec2 sp = unpackHalf2x16(s1);
+                ag1 = fma(d1, s_hi ? sp.y : sp.x, ag1);
+            }
+            if (ok2) {
+                float d2 = dot8_raw(q2.x, x0, x1) + dot8_raw(q2.y, x2, x3)
+                         + dot8_raw(q2.z, x4, x5) + dot8_raw(q2.w, x6, x7) + xbias;
+                vec2 sp = unpackHalf2x16(s2);
+                ag2 = fma(d2, s_hi ? sp.y : sp.x, ag2);
+            }
+            if (ok3) {
+                float d3 = dot8_raw(q3.x, x0, x1) + dot8_raw(q3.y, x2, x3)
+                         + dot8_raw(q3.z, x4, x5) + dot8_raw(q3.w, x6, x7) + xbias;
+                vec2 sp = unpackHalf2x16(s3);
+                ag3 = fma(d3, s_hi ? sp.y : sp.x, ag3);
+            }
+        }
+        {
+            uvec4 q0 = ok0 ? u_u4[uqb0 + g]                     : uvec4(0u);
+            uvec4 q1 = ok1 ? u_u4[uqb0 + num_groups + g]        : uvec4(0u);
+            uvec4 q2 = ok2 ? u_u4[uqb0 + 2u * num_groups + g]   : uvec4(0u);
+            uvec4 q3 = ok3 ? u_u4[uqb0 + 3u * num_groups + g]   : uvec4(0u);
+            uint s0  = ok0 ? u_s16[usb0 + sw]                   : 0u;
+            uint s1  = ok1 ? u_s16[usb0 + num_sw + sw]          : 0u;
+            uint s2  = ok2 ? u_s16[usb0 + 2u * num_sw + sw]     : 0u;
+            uint s3  = ok3 ? u_s16[usb0 + 3u * num_sw + sw]     : 0u;
+
+            if (ok0) {
+                float d0 = dot8_raw(q0.x, x0, x1) + dot8_raw(q0.y, x2, x3)
+                         + dot8_raw(q0.z, x4, x5) + dot8_raw(q0.w, x6, x7) + xbias;
+                vec2 sp = unpackHalf2x16(s0);
+                au0 = fma(d0, s_hi ? sp.y : sp.x, au0);
+            }
+            if (ok1) {
+                float d1 = dot8_raw(q1.x, x0, x1) + dot8_raw(q1.y, x2, x3)
+                         + dot8_raw(q1.z, x4, x5) + dot8_raw(q1.w, x6, x7) + xbias;
+                vec2 sp = unpackHalf2x16(s1);
+                au1 = fma(d1, s_hi ? sp.y : sp.x, au1);
+            }
+            if (ok2) {
+                float d2 = dot8_raw(q2.x, x0, x1) + dot8_raw(q2.y, x2, x3)
+                         + dot8_raw(q2.z, x4, x5) + dot8_raw(q2.w, x6, x7) + xbias;
+                vec2 sp = unpackHalf2x16(s2);
+                au2 = fma(d2, s_hi ? sp.y : sp.x, au2);
+            }
+            if (ok3) {
+                float d3 = dot8_raw(q3.x, x0, x1) + dot8_raw(q3.y, x2, x3)
+                         + dot8_raw(q3.z, x4, x5) + dot8_raw(q3.w, x6, x7) + xbias;
+                vec2 sp = unpackHalf2x16(s3);
+                au3 = fma(d3, s_hi ? sp.y : sp.x, au3);
+            }
+        }
+    }
+
+    ag0 = subgroupAdd(ag0); au0 = subgroupAdd(au0);
+    ag1 = subgroupAdd(ag1); au1 = subgroupAdd(au1);
+    ag2 = subgroupAdd(ag2); au2 = subgroupAdd(au2);
+    ag3 = subgroupAdd(ag3); au3 = subgroupAdd(au3);
+    if (lane == 0u) {
+        if (ok0) h_out[row0 + 0u] = apply_act(ag0, au0, pc.act_mode);
+        if (ok1) h_out[row0 + 1u] = apply_act(ag1, au1, pc.act_mode);
+        if (ok2) h_out[row0 + 2u] = apply_act(ag2, au2, pc.act_mode);
+        if (ok3) h_out[row0 + 3u] = apply_act(ag3, au3, pc.act_mode);
+    }
+}

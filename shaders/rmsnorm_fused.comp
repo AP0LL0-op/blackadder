@@ -1,0 +1,206 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// OROCHI Pure Vulkan 1.2 — Vectorized Fused RMSNorm + Residual Add (Wave32/Wave64 agnostic)
+// Dispatch: (B, 1, 1) x 256 threads
+//   mode 0: xn = rms(x, w_next, eps_next)
+//   mode 1: x = (x + sub) * layer_scalar; xn = rms(x, w_next, eps_next)
+//   mode 2: x = (x + rms(sub, w_post, eps_post)) * layer_scalar; xn = rms(x, w_next, eps_next)
+//   mode 3: x = (x + rms(sub, w_post, eps_post)) * layer_scalar
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer          XBuf   { vec4  x4[];   };
+layout(std430, binding = 1) readonly buffer SubBuf { vec4  sub4[]; };
+layout(std430, binding = 2) readonly buffer Misc   { float w[];    };
+layout(std430, binding = 3) writeonly buffer OutXN { vec4  xn4[];  };
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  H;
+    uint  w_post_off;
+    uint  w_next_off;
+    float eps_post;
+    float eps_next;
+    float layer_scalar;
+    uint  opw;
+} pc;
+
+shared float s_sg[16];
+
+float wg_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg[i];
+    barrier();
+    return tot;
+}
+
+float load_w1(uint off) {
+    float wt = w[off];
+    return (pc.opw != 0u) ? (1.0 + wt) : wt;
+}
+
+vec4 load_w4(uint off) {
+    vec4 wt = vec4(w[off], w[off + 1u], w[off + 2u], w[off + 3u]);
+    return (pc.opw != 0u) ? (vec4(1.0) + wt) : wt;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint N   = pc.H;
+
+    // Fast path: 16-byte aligned vec4 loads/stores with register caching (zero repeat global reads for H <= 8192!)
+    if ((N & 3u) == 0u) {
+        uint n4    = N >> 2u;
+        uint base4 = gl_WorkGroupID.x * n4;
+
+        if (n4 <= 2048u) {
+            vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0), r3 = vec4(0.0);
+            vec4 r4 = vec4(0.0), r5 = vec4(0.0), r6 = vec4(0.0), r7 = vec4(0.0);
+            float ss = 0.0;
+
+            uint i0 = tid,         i1 = tid + 256u,  i2 = tid + 512u,  i3 = tid + 768u;
+            uint i4 = tid + 1024u, i5 = tid + 1280u, i6 = tid + 1536u, i7 = tid + 1792u;
+
+            if (pc.mode == 0u) {
+                if (i0 < n4) { r0 = x4[base4 + i0]; ss += dot(r0, r0); }
+                if (i1 < n4) { r1 = x4[base4 + i1]; ss += dot(r1, r1); }
+                if (i2 < n4) { r2 = x4[base4 + i2]; ss += dot(r2, r2); }
+                if (i3 < n4) { r3 = x4[base4 + i3]; ss += dot(r3, r3); }
+                if (i4 < n4) { r4 = x4[base4 + i4]; ss += dot(r4, r4); }
+                if (i5 < n4) { r5 = x4[base4 + i5]; ss += dot(r5, r5); }
+                if (i6 < n4) { r6 = x4[base4 + i6]; ss += dot(r6, r6); }
+                if (i7 < n4) { r7 = x4[base4 + i7]; ss += dot(r7, r7); }
+                float inv = inversesqrt(wg_sum(ss) / float(N) + pc.eps_next);
+                if (i0 < n4) xn4[base4 + i0] = r0 * inv * load_w4(pc.w_next_off + (i0 << 2u));
+                if (i1 < n4) xn4[base4 + i1] = r1 * inv * load_w4(pc.w_next_off + (i1 << 2u));
+                if (i2 < n4) xn4[base4 + i2] = r2 * inv * load_w4(pc.w_next_off + (i2 << 2u));
+                if (i3 < n4) xn4[base4 + i3] = r3 * inv * load_w4(pc.w_next_off + (i3 << 2u));
+                if (i4 < n4) xn4[base4 + i4] = r4 * inv * load_w4(pc.w_next_off + (i4 << 2u));
+                if (i5 < n4) xn4[base4 + i5] = r5 * inv * load_w4(pc.w_next_off + (i5 << 2u));
+                if (i6 < n4) xn4[base4 + i6] = r6 * inv * load_w4(pc.w_next_off + (i6 << 2u));
+                if (i7 < n4) xn4[base4 + i7] = r7 * inv * load_w4(pc.w_next_off + (i7 << 2u));
+                return;
+            }
+
+            if (pc.mode == 1u) {
+                float sc = pc.layer_scalar;
+                if (i0 < n4) { r0 = (x4[base4 + i0] + sub4[base4 + i0]) * sc; x4[base4 + i0] = r0; ss += dot(r0, r0); }
+                if (i1 < n4) { r1 = (x4[base4 + i1] + sub4[base4 + i1]) * sc; x4[base4 + i1] = r1; ss += dot(r1, r1); }
+                if (i2 < n4) { r2 = (x4[base4 + i2] + sub4[base4 + i2]) * sc; x4[base4 + i2] = r2; ss += dot(r2, r2); }
+                if (i3 < n4) { r3 = (x4[base4 + i3] + sub4[base4 + i3]) * sc; x4[base4 + i3] = r3; ss += dot(r3, r3); }
+                if (i4 < n4) { r4 = (x4[base4 + i4] + sub4[base4 + i4]) * sc; x4[base4 + i4] = r4; ss += dot(r4, r4); }
+                if (i5 < n4) { r5 = (x4[base4 + i5] + sub4[base4 + i5]) * sc; x4[base4 + i5] = r5; ss += dot(r5, r5); }
+                if (i6 < n4) { r6 = (x4[base4 + i6] + sub4[base4 + i6]) * sc; x4[base4 + i6] = r6; ss += dot(r6, r6); }
+                if (i7 < n4) { r7 = (x4[base4 + i7] + sub4[base4 + i7]) * sc; x4[base4 + i7] = r7; ss += dot(r7, r7); }
+                float inv = inversesqrt(wg_sum(ss) / float(N) + pc.eps_next);
+                if (i0 < n4) xn4[base4 + i0] = r0 * inv * load_w4(pc.w_next_off + (i0 << 2u));
+                if (i1 < n4) xn4[base4 + i1] = r1 * inv * load_w4(pc.w_next_off + (i1 << 2u));
+                if (i2 < n4) xn4[base4 + i2] = r2 * inv * load_w4(pc.w_next_off + (i2 << 2u));
+                if (i3 < n4) xn4[base4 + i3] = r3 * inv * load_w4(pc.w_next_off + (i3 << 2u));
+                if (i4 < n4) xn4[base4 + i4] = r4 * inv * load_w4(pc.w_next_off + (i4 << 2u));
+                if (i5 < n4) xn4[base4 + i5] = r5 * inv * load_w4(pc.w_next_off + (i5 << 2u));
+                if (i6 < n4) xn4[base4 + i6] = r6 * inv * load_w4(pc.w_next_off + (i6 << 2u));
+                if (i7 < n4) xn4[base4 + i7] = r7 * inv * load_w4(pc.w_next_off + (i7 << 2u));
+                return;
+            }
+
+            // mode == 2 (post_norm_add_pre_norm) or mode == 3 (post_norm_add)
+            {
+                if (i0 < n4) { r0 = sub4[base4 + i0]; ss += dot(r0, r0); }
+                if (i1 < n4) { r1 = sub4[base4 + i1]; ss += dot(r1, r1); }
+                if (i2 < n4) { r2 = sub4[base4 + i2]; ss += dot(r2, r2); }
+                if (i3 < n4) { r3 = sub4[base4 + i3]; ss += dot(r3, r3); }
+                if (i4 < n4) { r4 = sub4[base4 + i4]; ss += dot(r4, r4); }
+                if (i5 < n4) { r5 = sub4[base4 + i5]; ss += dot(r5, r5); }
+                if (i6 < n4) { r6 = sub4[base4 + i6]; ss += dot(r6, r6); }
+                if (i7 < n4) { r7 = sub4[base4 + i7]; ss += dot(r7, r7); }
+                float inv1 = inversesqrt(wg_sum(ss) / float(N) + pc.eps_post);
+                float sc   = pc.layer_scalar;
+                float ss2  = 0.0;
+                if (i0 < n4) { r0 = (x4[base4 + i0] + r0 * inv1 * load_w4(pc.w_post_off + (i0 << 2u))) * sc; x4[base4 + i0] = r0; ss2 += dot(r0, r0); }
+                if (i1 < n4) { r1 = (x4[base4 + i1] + r1 * inv1 * load_w4(pc.w_post_off + (i1 << 2u))) * sc; x4[base4 + i1] = r1; ss2 += dot(r1, r1); }
+                if (i2 < n4) { r2 = (x4[base4 + i2] + r2 * inv1 * load_w4(pc.w_post_off + (i2 << 2u))) * sc; x4[base4 + i2] = r2; ss2 += dot(r2, r2); }
+                if (i3 < n4) { r3 = (x4[base4 + i3] + r3 * inv1 * load_w4(pc.w_post_off + (i3 << 2u))) * sc; x4[base4 + i3] = r3; ss2 += dot(r3, r3); }
+                if (i4 < n4) { r4 = (x4[base4 + i4] + r4 * inv1 * load_w4(pc.w_post_off + (i4 << 2u))) * sc; x4[base4 + i4] = r4; ss2 += dot(r4, r4); }
+                if (i5 < n4) { r5 = (x4[base4 + i5] + r5 * inv1 * load_w4(pc.w_post_off + (i5 << 2u))) * sc; x4[base4 + i5] = r5; ss2 += dot(r5, r5); }
+                if (i6 < n4) { r6 = (x4[base4 + i6] + r6 * inv1 * load_w4(pc.w_post_off + (i6 << 2u))) * sc; x4[base4 + i6] = r6; ss2 += dot(r6, r6); }
+                if (i7 < n4) { r7 = (x4[base4 + i7] + r7 * inv1 * load_w4(pc.w_post_off + (i7 << 2u))) * sc; x4[base4 + i7] = r7; ss2 += dot(r7, r7); }
+                if (pc.mode == 3u) return;
+                float inv2 = inversesqrt(wg_sum(ss2) / float(N) + pc.eps_next);
+                if (i0 < n4) xn4[base4 + i0] = r0 * inv2 * load_w4(pc.w_next_off + (i0 << 2u));
+                if (i1 < n4) xn4[base4 + i1] = r1 * inv2 * load_w4(pc.w_next_off + (i1 << 2u));
+                if (i2 < n4) xn4[base4 + i2] = r2 * inv2 * load_w4(pc.w_next_off + (i2 << 2u));
+                if (i3 < n4) xn4[base4 + i3] = r3 * inv2 * load_w4(pc.w_next_off + (i3 << 2u));
+                if (i4 < n4) xn4[base4 + i4] = r4 * inv2 * load_w4(pc.w_next_off + (i4 << 2u));
+                if (i5 < n4) xn4[base4 + i5] = r5 * inv2 * load_w4(pc.w_next_off + (i5 << 2u));
+                if (i6 < n4) xn4[base4 + i6] = r6 * inv2 * load_w4(pc.w_next_off + (i6 << 2u));
+                if (i7 < n4) xn4[base4 + i7] = r7 * inv2 * load_w4(pc.w_next_off + (i7 << 2u));
+                return;
+            }
+        }
+
+        // Streaming vec4 fallback for H > 8192
+        float ss = 0.0;
+        if (pc.mode == 0u) {
+            for (uint i = tid; i < n4; i += 256u) { vec4 v = x4[base4 + i]; ss += dot(v, v); }
+            float inv = inversesqrt(wg_sum(ss) / float(N) + pc.eps_next);
+            for (uint i = tid; i < n4; i += 256u) xn4[base4 + i] = x4[base4 + i] * inv * load_w4(pc.w_next_off + (i << 2u));
+        } else if (pc.mode == 1u) {
+            float sc = pc.layer_scalar;
+            for (uint i = tid; i < n4; i += 256u) { vec4 v = (x4[base4 + i] + sub4[base4 + i]) * sc; x4[base4 + i] = v; ss += dot(v, v); }
+            float inv = inversesqrt(wg_sum(ss) / float(N) + pc.eps_next);
+            for (uint i = tid; i < n4; i += 256u) xn4[base4 + i] = x4[base4 + i] * inv * load_w4(pc.w_next_off + (i << 2u));
+        } else {
+            for (uint i = tid; i < n4; i += 256u) { vec4 v = sub4[base4 + i]; ss += dot(v, v); }
+            float inv1 = inversesqrt(wg_sum(ss) / float(N) + pc.eps_post);
+            float sc = pc.layer_scalar;
+            float ss2 = 0.0;
+            for (uint i = tid; i < n4; i += 256u) {
+                vec4 v = (x4[base4 + i] + sub4[base4 + i] * inv1 * load_w4(pc.w_post_off + (i << 2u))) * sc;
+                x4[base4 + i] = v;
+                ss2 += dot(v, v);
+            }
+            if (pc.mode == 3u) return;
+            float inv2 = inversesqrt(wg_sum(ss2) / float(N) + pc.eps_next);
+            for (uint i = tid; i < n4; i += 256u) xn4[base4 + i] = x4[base4 + i] * inv2 * load_w4(pc.w_next_off + (i << 2u));
+        }
+        return;
+    }
+
+    // Scalar fallback for non-multiple-of-4 H
+    uint base = gl_WorkGroupID.x * N;
+    float ss = 0.0;
+    if (pc.mode == 0u) {
+        for (uint i = tid; i < N; i += 256u) { uint gi = base + i; float v = x4[gi >> 2u][gi & 3u]; ss = fma(v, v, ss); }
+        float inv = inversesqrt(wg_sum(ss) / float(N) + pc.eps_next);
+        for (uint i = tid; i < N; i += 256u) { uint gi = base + i; xn4[gi >> 2u][gi & 3u] = x4[gi >> 2u][gi & 3u] * inv * load_w1(pc.w_next_off + i); }
+    } else if (pc.mode == 1u) {
+        float sc = pc.layer_scalar;
+        for (uint i = tid; i < N; i += 256u) {
+            uint gi = base + i;
+            float v = (x4[gi >> 2u][gi & 3u] + sub4[gi >> 2u][gi & 3u]) * sc;
+            x4[gi >> 2u][gi & 3u] = v;
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(wg_sum(ss) / float(N) + pc.eps_next);
+        for (uint i = tid; i < N; i += 256u) { uint gi = base + i; xn4[gi >> 2u][gi & 3u] = x4[gi >> 2u][gi & 3u] * inv * load_w1(pc.w_next_off + i); }
+    } else {
+        for (uint i = tid; i < N; i += 256u) { uint gi = base + i; float v = sub4[gi >> 2u][gi & 3u]; ss = fma(v, v, ss); }
+        float inv1 = inversesqrt(wg_sum(ss) / float(N) + pc.eps_post);
+        float sc = pc.layer_scalar;
+        float ss2 = 0.0;
+        for (uint i = tid; i < N; i += 256u) {
+            uint gi = base + i;
+            float v = (x4[gi >> 2u][gi & 3u] + sub4[gi >> 2u][gi & 3u] * inv1 * load_w1(pc.w_post_off + i)) * sc;
+            x4[gi >> 2u][gi & 3u] = v;
+            ss2 = fma(v, v, ss2);
+        }
+        if (pc.mode == 3u) return;
+        float inv2 = inversesqrt(wg_sum(ss2) / float(N) + pc.eps_next);
+        for (uint i = tid; i < N; i += 256u) { uint gi = base + i; xn4[gi >> 2u][gi & 3u] = x4[gi >> 2u][gi & 3u] * inv2 * load_w1(pc.w_next_off + i); }
+    }
+}

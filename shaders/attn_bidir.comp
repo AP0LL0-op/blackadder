@@ -1,4 +1,5 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // OROCHI Pure Vulkan 1.2 — Exact FP32 Bidirectional GQA Attention + YaRN RoPE + Llama-4 Scale
@@ -31,13 +32,14 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float s_v[256];
-shared float s_red[4];
+shared float s_red[8];
 
 float wg_sum_128(float v) {
     float sg = subgroupAdd(v);
     if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
     barrier();
-    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_red[i];
     barrier();
     return tot;
 }
@@ -62,7 +64,7 @@ void main() {
         int pos = pos_seg[t];
         float l4 = 1.0;
         if (is_q && pc.llama4_beta > 0.0 && pc.orig_max_pos > 0u) {
-            l4 = 1.0 + pc.llama4_beta * log(1.0 + floor(float(pos) / float(pc.orig_max_pos)));
+            l4 = 1.0 + pc.llama4_beta * log(1.0 + floor(max(0.0, float(pos)) / float(pc.orig_max_pos)));
         }
         uint half_r = pc.rot_dim >> 1u;
 

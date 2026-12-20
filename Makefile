@@ -1,11 +1,12 @@
 CXX ?= g++
-CXXFLAGS ?= -O3 -std=c++17 -march=x86-64-v3 -mavx2 -mfma -mf16c -pthread -Wall -Wextra -Wno-missing-field-initializers
+ARCH_FLAGS ?= -march=x86-64-v3 -mavx2 -mfma -mf16c
+CXXFLAGS ?= -O3 -std=c++17 $(ARCH_FLAGS) -pthread -Wall -Wextra -Wno-missing-field-initializers
 LDFLAGS ?= -lvulkan -lpthread
 
 BUILD := build
-SPVS := $(BUILD)/gemv_s4_off.spv $(BUILD)/gemv_s2_off.spv $(BUILD)/gemm_s2_batch.spv $(BUILD)/gemv_s3_off.spv $(BUILD)/fwht128_vec.spv $(BUILD)/gemm_s4_batch.spv $(BUILD)/gemm_s4_tiled.spv $(BUILD)/gemv_s4_trans_off.spv \
-        $(BUILD)/bw_probe.spv $(BUILD)/router_fp32.spv \
-        $(BUILD)/rmsnorm.spv $(BUILD)/attn_gqa_step.spv $(BUILD)/attn_gqa_prefill.spv $(BUILD)/attn_bidir.spv $(BUILD)/vec_ops.spv \
+SPVS := $(BUILD)/gemv_s4_off.spv $(BUILD)/gemv_s4_gu_act.spv $(BUILD)/gemv_s2_off.spv $(BUILD)/gemm_s2_batch.spv $(BUILD)/gemv_s3_off.spv $(BUILD)/fwht128_vec.spv $(BUILD)/gemm_s4_batch.spv $(BUILD)/gemm_s4_tiled.spv $(BUILD)/quant_x_i8.spv $(BUILD)/gemm_s4_idp.spv $(BUILD)/gemv_s4_trans_off.spv \
+        $(BUILD)/bw_probe.spv $(BUILD)/router_fp32.spv $(BUILD)/lm_topk.spv \
+        $(BUILD)/rmsnorm.spv $(BUILD)/rmsnorm_fused.spv $(BUILD)/attn_gqa_step.spv $(BUILD)/attn_gqa_prefill.spv $(BUILD)/attn_bidir.spv $(BUILD)/vec_ops.spv \
         $(BUILD)/deltanet_off.spv $(BUILD)/deltanet_batch.spv $(BUILD)/conv1d_batch.spv $(BUILD)/conv1d_silu.spv $(BUILD)/simhash_1b_gate.spv
 
 all: $(BUILD)/orochi

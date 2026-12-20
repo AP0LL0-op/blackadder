@@ -35,10 +35,39 @@ public:
     VkInstance instance{}; VkPhysicalDevice phys{}; VkDevice dev{}; VkQueue queue{};
     uint32_t qfamily = 0; VkCommandPool cmd_pool{}; VkCommandBuffer cmd{}; VkFence sync_fence = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props{};
+    int requested_gpu_idx = -1;
     std::string gpu_name;
     uint64_t total_vram_bytes = 0;
+    uint64_t raw_vram_bytes = 0;
+    uint64_t avail_vram_bytes = 0;
+    bool has_memory_budget = false;
+    bool has_subgroup_size_control = false;
+    bool can_force_wave32 = false;
+    bool has_compute_full_subgroups = false;
+    bool has_shader_f16 = false;
+    bool has_ext_idp = false;
+    bool has_int_dot_4x8_signed = false;
+    bool has_rebar = false;
+    uint32_t default_subgroup_size = 0;
+    uint32_t min_subgroup_size = 0;
+    uint32_t max_subgroup_size = 0;
+    uint32_t max_wg_subgroups = 0;
+    VkShaderStageFlags req_subgroup_stages = 0;
+    uint64_t max_storage_buffer_range = 0;
+    uint64_t max_memory_alloc_size = 0;
+    uint64_t max_buffer_size = 0;
     double measured_bw_gbs = 0.0;
     double vram_used_gib = 0.0;
+
+    uint64_t calc_max_slab_bytes() const {
+        uint64_t cap = 3900ULL * 1048576ULL;
+        uint64_t rng = (max_storage_buffer_range > 0) ? max_storage_buffer_range : (4ULL << 30);
+        uint64_t mem = (max_memory_alloc_size > 0)    ? max_memory_alloc_size    : rng;
+        uint64_t lim = std::min(rng, mem);
+        if (lim > (128ULL << 20)) cap = std::min<uint64_t>(cap, lim - (64ULL << 20));
+        else cap = std::min<uint64_t>(cap, lim / 2ULL);
+        return cap;
+    }
 
     // GPU buffers (4-bit S4 + 3-Tier GPU 2-bit OLS!)
     VkBuf b_slab0, b_slab1, b_slab2, b_slab3, b_slab_s2, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;
@@ -54,12 +83,13 @@ public:
 
     // Full 4-bit S4 pipelines (4 GPU slabs 0..3 -> up to 15.04 GiB VRAM for 12GB/16GB GPUs!)
     VkPipe p_sl_q[4], p_sl_k[4], p_sl_v[4], p_sl_o[4], p_sl_g[4], p_sl_u[4], p_sl_d[4], p_sl_dt[4], p_sl_qkv[4], p_sl_z[4];
+    VkPipe p_sl_gu_act[4][4]{};
     VkPipe p_s0_q, p_s0_k, p_s0_v, p_s0_o, p_s0_g, p_s0_u, p_s0_d, p_s0_dt, p_s0_qkv, p_s0_z;
     VkPipe p_s1_q, p_s1_k, p_s1_v, p_s1_o, p_s1_g, p_s1_u, p_s1_d, p_s1_dt, p_s1_qkv, p_s1_z;
     // MoE pipelines (router + batched GPU hot experts across 4 slabs)
     VkPipe p_router, p_sl_eg[4], p_sl_eu[4], p_sl_ed[4], p_s0_eg, p_s0_eu, p_s0_ed, p_s1_eg, p_s1_eu, p_s1_ed, p_eswiglu, p_ered;
     // Core ops
-    VkPipe p_rmsnorm, p_rmsnorm_sub, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
+    VkPipe p_rmsnorm, p_rmsnorm_sub, p_rmsnorm_f, p_rmsnorm_fb, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;
     // Bidirectional Decision-Model Engine (lazy-allocated only when forward_bidir_hidden() is used!)
     int bidir_cap_t = 0, bidir_mlp_cap = 0;
@@ -69,10 +99,15 @@ public:
     VkBuf b_bd_mxn, b_bd_msub, b_bd_gate, b_bd_up, b_bd_h;
     VkBuf b_bd_freq, b_bd_pos, b_bd_io;
     VkPipe p_bd_rms, p_bd_attn, p_bd_swiglu, p_bd_add;
-    VkPipe p_bd0_q, p_bd0_k, p_bd0_v, p_bd0_o, p_bd0_g, p_bd0_u, p_bd0_d;
-    VkPipe p_bd1_q, p_bd1_k, p_bd1_v, p_bd1_o, p_bd1_g, p_bd1_u, p_bd1_d;
+    VkPipe p_bd_q[4], p_bd_k[4], p_bd_v[4], p_bd_o[4], p_bd_g[4], p_bd_u[4], p_bd_d[4];
     // True Parallel Batched 4-bit S4 GEMM pipelines (4 GPU slabs 0..3!)
     VkPipe p_bl_q[4], p_bl_k[4], p_bl_v[4], p_bl_o[4], p_bl_g[4], p_bl_u[4], p_bl_d[4], p_bl_qkv[4], p_bl_z[4];
+    VkPipe p_bl_t_q[4]{}, p_bl_t_k[4]{}, p_bl_t_v[4]{}, p_bl_t_o[4]{}, p_bl_t_g[4]{}, p_bl_t_u[4]{}, p_bl_t_d[4]{}, p_bl_t_qkv[4]{}, p_bl_t_z[4]{};
+    VkPipe p_bl_i_q[4]{}, p_bl_i_k[4]{}, p_bl_i_v[4]{}, p_bl_i_o[4]{}, p_bl_i_g[4]{}, p_bl_i_u[4]{}, p_bl_i_d[4]{}, p_bl_i_qkv[4]{}, p_bl_i_z[4]{};
+    VkPipe p_qx_xn{}, p_qx_aout{}, p_qx_h{};
+    VkBuf  b_xq_b{}, b_xs_b{};
+    bool tiled_gemm_active = false;
+    bool idp_gemm_active = false;
     VkPipe p_b0_q, p_b0_k, p_b0_v, p_b0_o, p_b0_g, p_b0_u, p_b0_d, p_b0_qkv, p_b0_z;
     VkPipe p_b1_q, p_b1_k, p_b1_v, p_b1_o, p_b1_g, p_b1_u, p_b1_d, p_b1_qkv, p_b1_z;
     VkPipe p_swiglu_b, p_add_sub_b, p_add_xn_b, p_rmsnorm_b, p_rmsnorm_sub_b, p_scale_xb, p_conv1d_b, p_deltanet_b;
@@ -89,6 +124,7 @@ public:
     bool use_gpu_s2 = true;     // 3-Tier GPU-First: 4-bit Attn + 4-bit Hot + 2/3-bit GPU Warm/Cold + Hybrid CPU Tail (100% neurons!)
     bool gpu_s2_active = false;
     bool gpu_s2_use_s3_gu = false; // 3.25-bpw Asymmetric 3-bit OLS for GPU W_gate & W_up (4x lower MSE on GeGLU/tight-VRAM models!)
+    bool gpu_s2_use_s3_d  = false; // 3.25-bpw Asymmetric 3-bit OLS for GPU W_down (eliminates 2-bit downgrade on 16 GiB GPUs!)
     bool cpu_s2_up_s4 = false;     // Use exact 4-bit S4 W_up from model.cpu_slab on CPU Tier-3 tail (0% 2-bit W_up noise!)
     bool s2_use_fwht = true;    // FWHT-128 Hadamard rotation before Lloyd-Max OLS (2-3x lower MSE, 0 extra VRAM!)
     bool s2_use_full_fwht = false; // Optional Full-H 2-stage Orthogonal Hadamard (OROCHI_S2_FULL_FWHT=1)
@@ -99,9 +135,20 @@ public:
     int max_hot_kh = 0;
     bool all_gpu_batch_active = false;
     bool gpu_lm_active = false;
-    VkBuf b_lm_s4, b_lm_out, b_lm_rb;
-    VkPipe p_lm_s4;
+    bool lm_full_rerank = false;
+    VkBuf b_lm_s4, b_lm_out, b_lm_rb, b_lm_topk_tmp, b_lm_topk_rb;
+    VkBuf b_lm_out_b{};
+    VkPipe p_lm_s4, p_lm_topk, p_lm_s4_b{}, p_lm_topk_b{};
     S4Matrix lm_s4_mat{};
+
+    // Lossless N-gram Prompt-Lookup Self-Speculative Decoding (--spec / OROCHI_NGRAM_SPEC=1)
+    static constexpr int MAX_NGRAM_B = 8;
+    bool ngram_spec_enabled = false;
+    bool ngram_spec_saving  = false;
+    int  ngram_cooldown     = 0;
+    int  ngram_zero_streak  = 0;
+    uint64_t ngram_cycles = 0, ngram_draft_tot = 0, ngram_acc_tot = 0, ngram_step_fallbacks = 0;
+    VkBuf b_xn_lin_save{}, b_qkv_lin_save{}, b_z_lin_save{};
 
     // Zero-Copy PCIe Gen4/5 Host-Pinned 4-bit S4 Cold Verifier (0% extra VRAM! 25.6 GB/s PCIe || CPU!)
     static constexpr int MAX_PCIE_SLABS = 4;
@@ -125,6 +172,7 @@ public:
     std::vector<std::pair<float, int>> cpu_cold_rank;
     std::vector<std::vector<float>> tl_out; // [nt][H] L1-resident thread-private W_down_T accumulators
     static constexpr int MAX_SPEC_B = 16;
+    static constexpr int MAX_PREFILL_B = 64;
     int spec_k = 0;           // 0 = Single-Pass 4-bit GPU + 2-bit Exact-Gate Cold (~15 tok/s!); set OROCHI_SPEC_K=5 for batched verify
     float s2_1tok_gate_thr = -0.10f; // Exact 2-bit W_gate firing threshold for B=1 single-pass (OROCHI_S2_1TOK_THR)
     int spec_draft_k = 384;   // Fast Dual-Brain draft K_COLD (verified 100% exact 17,408/17,408 in 4-bit S4!)

@@ -1,10 +1,11 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Ultra-Fast 1KB Packed-Snorm4x8 LUT + 8-Row X-Reuse Pure Vulkan 1.2 4D-256 VQ4 GEMV (0% CUDA!)
 // Packs 256x vec4 codebook into 1 KB shared uint[256] (4x fewer shared-memory reads -> kills SMEM bottleneck!)
 // 4 warps (128 threads) x 8 rows/warp = 32 output rows/workgroup!
-// Dispatch: ((M + 31) / 32, 1, 1) x 128 threads
+// Dispatch: ((M + 31) / 32, 1, 1) x 128 threads (requires Wave32 + REQUIRE_FULL_SUBGROUPS_BIT)
 layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer QSlab  { uint q_u32[]; };     // 1 uint32 = 4 codes = 16 weights

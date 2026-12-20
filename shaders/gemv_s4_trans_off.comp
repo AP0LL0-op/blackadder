@@ -1,5 +1,4 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : require
 
 // OROCHI Pure Vulkan 1.2 — Coalesced Neuron-Major 4-bit S4 Transposed GEMV (0% CUDA)
 // Workgroup: local_size_x = 4 (4 consecutive 32-weight S4 blocks = 64B), local_size_y = 16 (parallel k split)
@@ -20,7 +19,7 @@ layout(push_constant) uniform PC {
     float scale_out;
 } pc;
 
-shared float s_red[16][128]; // 16 k-workers x 128 output floats = 8 KB SMEM
+shared float s_red[16][129]; // 16 k-workers x 128 output floats (+1 pad to cut LDS bank conflicts)
 
 void main() {
     uint bx  = gl_LocalInvocationID.x; // 0..3

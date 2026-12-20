@@ -3,8 +3,10 @@
         auto fp = [&](VkPipe& p) { if (p.pipe) free_pipe(p); };
         auto fb = [&](VkBuf& b)  { if (b.buf)  free_buf(b);  };
         fp(p_bd_rms); fp(p_bd_attn); fp(p_bd_swiglu); fp(p_bd_add);
-        fp(p_bd0_q); fp(p_bd0_k); fp(p_bd0_v); fp(p_bd0_o); fp(p_bd0_g); fp(p_bd0_u); fp(p_bd0_d);
-        fp(p_bd1_q); fp(p_bd1_k); fp(p_bd1_v); fp(p_bd1_o); fp(p_bd1_g); fp(p_bd1_u); fp(p_bd1_d);
+        for (int s = 0; s < 4; ++s) {
+            fp(p_bd_q[s]); fp(p_bd_k[s]); fp(p_bd_v[s]); fp(p_bd_o[s]);
+            fp(p_bd_g[s]); fp(p_bd_u[s]); fp(p_bd_d[s]);
+        }
         fb(b_bd_x); fb(b_bd_xn); fb(b_bd_q); fb(b_bd_k); fb(b_bd_v); fb(b_bd_aout); fb(b_bd_sub);
         fb(b_bd_mxn); fb(b_bd_msub); fb(b_bd_gate); fb(b_bd_up); fb(b_bd_h);
         fb(b_bd_freq); fb(b_bd_pos); fb(b_bd_io);
@@ -29,7 +31,6 @@
 
         const VkBufferUsageFlags S = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         const VkMemoryPropertyFlags DL = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        const VkMemoryPropertyFlags HV = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
         b_bd_x    = make_buf((size_t)cap_t * H * 4, S, DL);
         b_bd_xn   = make_buf((size_t)cap_t * H * 4, S, DL);
@@ -46,8 +47,8 @@
 
         int half_r = std::max(1, C.rot_dim / 2);
         b_bd_freq = make_buf((size_t)half_r * 4, S, DL);
-        b_bd_pos  = make_buf((size_t)cap_t * 2 * 4, S, HV);
-        b_bd_io   = make_buf((size_t)cap_t * H * 4, S, HV);
+        b_bd_pos  = make_host_pinned_buf((size_t)cap_t * 2 * 4, S);
+        b_bd_io   = make_host_pinned_buf((size_t)cap_t * H * 4, S);
 
         // Compute exact YaRN or standard RoPE inv_freq in float64 (100% parity with HF transformers!)
         std::vector<float> inv_freq(half_r);
@@ -88,21 +89,16 @@
         p_bd_swiglu = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_bd_gate, b_bd_up, b_bd_h}, 16);
         p_bd_add    = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_bd_sub, b_bd_sub, b_bd_x}, 16);
 
-        p_bd0_q = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab0, b_slab0, b_bd_xn,   b_bd_q},    32);
-        p_bd0_k = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab0, b_slab0, b_bd_xn,   b_bd_k},    32);
-        p_bd0_v = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab0, b_slab0, b_bd_xn,   b_bd_v},    32);
-        p_bd0_o = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab0, b_slab0, b_bd_aout, b_bd_sub},  32);
-        p_bd0_g = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab0, b_slab0, b_bd_mxn,  b_bd_gate}, 32);
-        p_bd0_u = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab0, b_slab0, b_bd_mxn,  b_bd_up},   32);
-        p_bd0_d = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab0, b_slab0, b_bd_h,    b_bd_msub}, 32);
-
-        p_bd1_q = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab1, b_slab1, b_bd_xn,   b_bd_q},    32);
-        p_bd1_k = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab1, b_slab1, b_bd_xn,   b_bd_k},    32);
-        p_bd1_v = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab1, b_slab1, b_bd_xn,   b_bd_v},    32);
-        p_bd1_o = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab1, b_slab1, b_bd_aout, b_bd_sub},  32);
-        p_bd1_g = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab1, b_slab1, b_bd_mxn,  b_bd_gate}, 32);
-        p_bd1_u = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab1, b_slab1, b_bd_mxn,  b_bd_up},   32);
-        p_bd1_d = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {b_slab1, b_slab1, b_bd_h,    b_bd_msub}, 32);
+        VkBuf slabs4[4] = {b_slab0, b_slab1, b_slab2, b_slab3};
+        for (int s = 0; s < 4; ++s) {
+            p_bd_q[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_xn,   b_bd_q},    32);
+            p_bd_k[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_xn,   b_bd_k},    32);
+            p_bd_v[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_xn,   b_bd_v},    32);
+            p_bd_o[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_aout, b_bd_sub},  32);
+            p_bd_g[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_mxn,  b_bd_gate}, 32);
+            p_bd_u[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_mxn,  b_bd_up},   32);
+            p_bd_d[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_h,    b_bd_msub}, 32);
+        }
 
         double ws_gib = (double)(b_bd_x.size + b_bd_xn.size + b_bd_q.size + b_bd_k.size + b_bd_v.size +
                                  b_bd_aout.size + b_bd_sub.size + b_bd_mxn.size + b_bd_msub.size +
@@ -152,10 +148,10 @@
             uint32_t pad;
         };
 
-        auto emit_gemm = [&](const VkPipe& b0, const VkPipe& b1, const S4Matrix& m, uint32_t x_str, uint32_t y_str, uint32_t B_cur) {
+        auto emit_gemm = [&](const VkPipe* pipes, const S4Matrix& m, uint32_t x_str, uint32_t y_str, uint32_t B_cur) {
             GemmBatchPC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2),
                            x_str >> 2, y_str, (uint32_t)m.M, (uint32_t)m.K, B_cur, 1.0f};
-            dispatch2d((m.slab_id == 1) ? b1 : b0, &pc, sizeof(pc), ((uint32_t)m.M + 127u) / 128u, (B_cur + 63u) / 64u);
+            dispatch2d(pipes[m.slab_id & 3], &pc, sizeof(pc), ((uint32_t)m.M + 127u) / 128u, (B_cur + 63u) / 64u);
         };
 
         uint32_t opw = C.one_plus_w_norm ? 1u : 0u;
@@ -165,7 +161,7 @@
         begin_cmd();
         VkBufferCopy c_in{0, 0, (VkDeviceSize)T * H * 4};
         vkCmdCopyBuffer(cmd, b_bd_io.buf, b_bd_x.buf, 1, &c_in);
-        barrier();
+        transfer_barrier();
 
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
@@ -176,9 +172,9 @@
             barrier();
 
             // Batched Q, K, V projections
-            emit_gemm(p_bd0_q, p_bd1_q, L.wq, (uint32_t)H, (uint32_t)q_dim, (uint32_t)T);
-            emit_gemm(p_bd0_k, p_bd1_k, L.wk, (uint32_t)H, (uint32_t)kv_dim, (uint32_t)T);
-            emit_gemm(p_bd0_v, p_bd1_v, L.wv, (uint32_t)H, (uint32_t)kv_dim, (uint32_t)T);
+            emit_gemm(p_bd_q, L.wq, (uint32_t)H, (uint32_t)q_dim, (uint32_t)T);
+            emit_gemm(p_bd_k, L.wk, (uint32_t)H, (uint32_t)kv_dim, (uint32_t)T);
+            emit_gemm(p_bd_v, L.wv, (uint32_t)H, (uint32_t)kv_dim, (uint32_t)T);
             barrier();
 
             // Phase 0: YaRN RoPE + Llama-4 Q-scaling
@@ -194,7 +190,7 @@
             barrier();
 
             // O projection + Residual Add
-            emit_gemm(p_bd0_o, p_bd1_o, L.wo, (uint32_t)q_dim, (uint32_t)H, (uint32_t)T);
+            emit_gemm(p_bd_o, L.wo, (uint32_t)q_dim, (uint32_t)H, (uint32_t)T);
             barrier();
             dispatch(p_bd_add, &v_add, sizeof(v_add), ((uint32_t)(T * H) + 255u) / 256u);
             barrier();
@@ -202,25 +198,25 @@
             // Post-Attention RMSNorm
             RmsPC r2{L.post_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
             dispatch(p_bd_rms, &r2, sizeof(r2), (uint32_t)T);
-            barrier();
+            transfer_barrier();
 
             // Batched SwiGLU MLP (chunked at bidir_mlp_cap so peak VRAM stays tiny even at T=4096!)
             for (int t0 = 0; t0 < T; t0 += bidir_mlp_cap) {
                 int tc = std::min(bidir_mlp_cap, T - t0);
                 VkBufferCopy c_mx{(VkDeviceSize)t0 * H * 4, 0, (VkDeviceSize)tc * H * 4};
                 vkCmdCopyBuffer(cmd, b_bd_xn.buf, b_bd_mxn.buf, 1, &c_mx);
-                barrier();
-                emit_gemm(p_bd0_g, p_bd1_g, L.wgate, (uint32_t)H, (uint32_t)I, (uint32_t)tc);
-                emit_gemm(p_bd0_u, p_bd1_u, L.wup,   (uint32_t)H, (uint32_t)I, (uint32_t)tc);
+                transfer_barrier();
+                emit_gemm(p_bd_g, L.wgate, (uint32_t)H, (uint32_t)I, (uint32_t)tc);
+                emit_gemm(p_bd_u, L.wup,   (uint32_t)H, (uint32_t)I, (uint32_t)tc);
                 barrier();
                 VecPC vsw{0, (uint32_t)(tc * I), 1.0f, 0};
                 dispatch(p_bd_swiglu, &vsw, sizeof(vsw), ((uint32_t)(tc * I) + 255u) / 256u);
                 barrier();
-                emit_gemm(p_bd0_d, p_bd1_d, L.wdown, (uint32_t)I, (uint32_t)H, (uint32_t)tc);
-                barrier();
+                emit_gemm(p_bd_d, L.wdown, (uint32_t)I, (uint32_t)H, (uint32_t)tc);
+                transfer_barrier();
                 VkBufferCopy c_mo{0, (VkDeviceSize)t0 * H * 4, (VkDeviceSize)tc * H * 4};
                 vkCmdCopyBuffer(cmd, b_bd_msub.buf, b_bd_sub.buf, 1, &c_mo);
-                barrier();
+                transfer_barrier();
             }
             dispatch(p_bd_add, &v_add, sizeof(v_add), ((uint32_t)(T * H) + 255u) / 256u);
             barrier();
@@ -229,7 +225,7 @@
         // Final RMSNorm -> read back ONLY the readout rows!
         RmsPC rf{model.final_norm_off, (uint32_t)H, C.rms_norm_eps, opw};
         dispatch(p_bd_rms, &rf, sizeof(rf), (uint32_t)T);
-        barrier();
+        transfer_barrier();
         for (size_t ri = 0; ri < readout_indices.size(); ++ri) {
             int idx = readout_indices[ri];
             VkBufferCopy c_ro{(VkDeviceSize)idx * H * 4, (VkDeviceSize)ri * H * 4, (VkDeviceSize)H * 4};

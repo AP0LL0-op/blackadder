@@ -10,18 +10,25 @@
         begin_cmd();
         RmsPC rf{model.final_norm_off, (uint32_t)H, C.rms_norm_eps, opw};
         dispatch(p_rmsnorm, &rf, sizeof(rf), 1);
-        barrier();
+        transfer_barrier();
         VkBufferCopy c_fn{0, 0, (VkDeviceSize)H * 4};
         vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_fn);
         submit_and_wait();
         const float* x = (const float*)b_rb.mapped;
+        for (int i = 0; i < H; ++i) {
+            if (!std::isfinite(x[i])) {
+                fprintf(stderr, "[OROCHI ERR] eval_step_nll pos=%d: non-finite hidden state x[%d]=%f!\n", pos, i, x[i]);
+                std::exit(1);
+            }
+        }
         const uint16_t* lmp = model.lm_bf16_ptr();
         std::vector<float> logits(V);
         pool.run([&](int tid, int nt) {
             int v0 = (tid * V) / nt, v1 = ((tid + 1) * V) / nt;
             for (int v = v0; v < v1; ++v) {
                 const uint16_t* row = lmp + (size_t)v * H;
-                if (runtime_has_avx512f()) logits[v] = bf16_dot_avx512(row, x, H);
+                float lv;
+                if (runtime_has_avx512f()) lv = bf16_dot_avx512(row, x, H);
                 else {
                     __m256 acc = _mm256_setzero_ps();
                     for (int c = 0; c < H; c += 8) {
@@ -29,14 +36,33 @@
                         __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16);
                         acc = _mm256_fmadd_ps(_mm256_castsi256_ps(u32), _mm256_loadu_ps(x + c), acc);
                     }
-                    logits[v] = hsum256(acc);
+                    lv = hsum256(acc);
                 }
+                if (C.logit_scale != 1.0f) {
+                    lv *= C.logit_scale;
+                }
+                if (C.final_logit_softcapping > 0.0f) {
+                    lv = C.final_logit_softcapping * std::tanh(lv / C.final_logit_softcapping);
+                }
+                logits[v] = lv;
             }
         });
-        float ml = -1e30f; int best_v = 0;
-        for (int v = 0; v < V; ++v) { if (logits[v] > ml) { ml = logits[v]; best_v = v; } }
+        float ml = -1e30f; int best_v = 0; bool any_fin = false;
+        for (int v = 0; v < V; ++v) {
+            if (std::isfinite(logits[v]) && (!any_fin || logits[v] > ml)) { ml = logits[v]; best_v = v; any_fin = true; }
+        }
+        if (!any_fin) {
+            fprintf(stderr, "[OROCHI ERR] eval_step_nll pos=%d: all %d logits are NaN/Inf!\n", pos, V);
+            std::exit(1);
+        }
+        if (!std::isfinite(logits[target_tok])) {
+            fprintf(stderr, "[OROCHI ERR] eval_step_nll pos=%d: non-finite target logit (tok=%d)!\n", pos, target_tok);
+            std::exit(1);
+        }
         double sum_e = 0.0;
-        for (int v = 0; v < V; ++v) sum_e += std::exp((double)(logits[v] - ml));
+        for (int v = 0; v < V; ++v) {
+            if (std::isfinite(logits[v])) sum_e += std::exp((double)(logits[v] - ml));
+        }
         float nll = (float)(ml + std::log(sum_e) - (double)logits[target_tok]);
         if (std::getenv("OROCHI_CHECK_LM")) {
             float ot = samp_temp, orp = samp_rep_pen, opp = samp_pres_pen;
@@ -101,7 +127,7 @@
         }
 
         // Rebuild layer weights in-place on 7 CPU threads (layer-local temp buffers -> tiny RAM, 0% double-quant!)
-        auto slab_ptr = [&](int sid) -> uint8_t* { return (sid == 1) ? model.gpu_slab1.data() : model.gpu_slab0.data(); };
+        auto slab_ptr = [&](int sid) -> uint8_t* { return model.gpu_slab_ptr(sid); };
         size_t w32_per_row = (size_t)(H >> 5);
         uint32_t tot_sh_u4 = simhash_off_u4.back() + (uint32_t)simhash_pool_l.back() * (uint32_t)(H >> 7);
         std::vector<uint32_t> new_sh((size_t)tot_sh_u4 * 4ULL, 0u);
@@ -262,6 +288,8 @@
         // Upload recycled slabs + 100% Full-Cold SimHash straight to existing GPU buffers (0 VkBuffer realloc!)
         upload_chunked(b_slab0, model.gpu_slab0.data(), model.gpu_slab0.size());
         if (model.gpu_slab1.size() > 256) upload_chunked(b_slab1, model.gpu_slab1.data(), model.gpu_slab1.size());
+        if (model.gpu_slab2.size() > 256) upload_chunked(b_slab2, model.gpu_slab2.data(), model.gpu_slab2.size());
+        if (model.gpu_slab3.size() > 256) upload_chunked(b_slab3, model.gpu_slab3.data(), model.gpu_slab3.size());
         if (has_simhash_gpu) upload_chunked(b_simhash, new_sh.data(), new_sh.size() * 4ULL);
         if (use_cold_s3) build_cold_s3();
         if (use_cold_s2) build_cold_s2(spec_k == 0 && s2_cand_k > 0);
@@ -279,6 +307,8 @@
         recent_toks.clear();
         kv_tok_ids.clear();
         kv_vault.reset();
+        ngram_cooldown = 0;
+        ngram_zero_streak = 0;
         for (auto& v : stp_trace) std::fill(v.begin(), v.end(), 0.0f);
         if (model.cfg.has_deltanet) {
             begin_cmd();
@@ -323,7 +353,7 @@
                 begin_cmd();
                 VkBufferCopy c_evict{gpu_off, eb, eb};
                 vkCmdCopyBuffer(cmd, slab, b_exp_stg.buf, 1, &c_evict);
-                barrier();
+                transfer_barrier();
                 VkBufferCopy c_prom{0, gpu_off, eb};
                 vkCmdCopyBuffer(cmd, b_exp_stg.buf, slab, 1, &c_prom);
                 submit_and_wait();

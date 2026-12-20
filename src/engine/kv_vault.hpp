@@ -60,7 +60,7 @@ public:
     uint32_t page_size     = 16u;   // Surgical 16-token pages (32 distinct recall locations in 512 slots!)
     uint32_t recall_top_k  = 32u;   // Top-K pages recalled per KV head (32 * 16 = 512 tokens)
     uint32_t recall_stride = 4u;    // Refresh Vault Top-K every N decode tokens after initial burst
-    uint32_t fresh_refresh_toks = 32u; // Always refresh every token for first 32 decode tokens (covers full answers/keys)
+    uint32_t fresh_refresh_toks = 4u; // Refresh every token for first 4 decode tokens (cuts 1M Vault recall overhead)
     uint32_t v_bits        = 4u;    // 4 = lossless 4-bit S4 Values (default), 2 = ultra-compact 2-bit Values
     bool debug_recall      = false;
     bool prof_recall       = false;
@@ -123,6 +123,8 @@ public:
         }
     }
 
+    static constexpr uint32_t SWA_RING_PAD = 64u; // matches DenseVulkanEngine::MAX_PREFILL_B (prevents B>1 prefill/spec overwrite)
+
     static uint64_t estimate_vram_bytes(const ModelConfig& C, uint32_t hot_cap_slots) {
         uint64_t tot_u32 = 0;
         for (int li = 0; li < C.num_hidden_layers; ++li) {
@@ -130,7 +132,7 @@ public:
             uint32_t d = (uint32_t)C.layer_head_dim(li);
             uint32_t nkv = (uint32_t)C.layer_n_kv(li);
             uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
-                           ? (uint32_t)C.sliding_window
+                           ? ((uint32_t)C.sliding_window + SWA_RING_PAD)
                            : hot_cap_slots;
             tot_u32 += (uint64_t)nkv * (uint64_t)slots * (uint64_t)s4_head_stride(d);
         }
@@ -452,8 +454,8 @@ public:
     //   - Zero Stage-1 bounding-box drops: scores EVERY vaulted token across all pages!
     //   - Parallelized across all (h, p) pairs so all 8+ CPU threads run at 100% utilization!
     //   - Stages ONLY heads whose Top-K changed (per-head dirty-skip) via pure memcpy!
-    uint32_t select_and_stage_recall(CpuPool& pool, int li, const float* q_rot, uint32_t n_q, uint32_t& changed_mask) {
-        changed_mask = 0u;
+    uint32_t select_and_stage_recall(CpuPool& pool, int li, const float* q_rot, uint32_t n_q, uint64_t& changed_mask) {
+        changed_mask = 0ULL;
         int vi = (li >= 0 && li < (int)layer_to_vault.size()) ? layer_to_vault[li] : -1;
         if (vi < 0) return 0u;
         auto& vl = layers[vi];
@@ -477,7 +479,7 @@ public:
                 std::vector<int> picked(np);
                 for (uint32_t p = 0; p < np; ++p) picked[p] = (int)p;
                 if (vl.last_recalled[h] == picked && recalled_len == out_toks) continue;
-                changed_mask |= (1u << h);
+                if (h < 64u) changed_mask |= (1ULL << h);
                 vl.last_recalled[h] = std::move(picked);
                 uint32_t* dst_hk = stg_k + (size_t)h * out_toks * s4s;
                 uint32_t* dst_hv = stg_v + (size_t)h * out_toks * s4s;
@@ -553,7 +555,7 @@ public:
 
             if (vl.last_recalled[h] == picked && recalled_len == out_toks) continue;
 
-            changed_mask |= (1u << h);
+            if (h < 64u) changed_mask |= (1ULL << h);
             vl.last_recalled[h] = picked;
             uint32_t* dst_hk = stg_k + (size_t)h * out_toks * s4s;
             uint32_t* dst_hv = stg_v + (size_t)h * out_toks * s4s;
@@ -576,7 +578,7 @@ public:
             printf("[KV-VAULT DBG L%d tok=%u] np=%u top_score=%.2f top6_pos=[", li, fresh_decode_tokens, np, debug_top_score_h0);
             for (size_t i = 0; i < debug_picked_h0.size(); ++i)
                 printf("%s%u", i ? "," : "", vl.pages[debug_picked_h0[i]].pos_start);
-            printf("] chg=0x%x\n", changed_mask);
+            printf("] chg=0x%llx\n", (unsigned long long)changed_mask);
             fflush(stdout);
         }
         return out_toks;

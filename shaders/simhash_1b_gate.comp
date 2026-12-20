@@ -1,11 +1,12 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // OROCHI Pure Vulkan 1.2 — 4-Neuron Register-Blocked IEEE-754 Sign-Flip 1-bit SimHash Router (0% CUDA)
 // Each 32-lane warp computes 4 cold neurons simultaneously, loading x_u4 ONCE into registers (4x fewer x loads + 4x ILP)!
-// Workgroup: local_size_x = 32 (1 warp), local_size_y = 4 (4 warps x 4 neurons = 16 neurons/WG!)
+// Workgroup: local_size_x = 128 (4 x 32-lane Wave32 subgroups x 4 neurons = 16 neurons/WG!)
 // Dispatch: ((kc + 15) / 16, 1, 1)
-layout(local_size_x = 32, local_size_y = 4) in;
+layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer BitsU4 { uvec4 bits_u4[]; };
 layout(std430, binding = 1) readonly buffer InXU4  { uvec4 x_u4[]; };
@@ -31,8 +32,8 @@ void acc32_x4(uint w0, uint w1, uint w2, uint w3, uint xb,
 }
 
 void main() {
-    uint tx = gl_LocalInvocationID.x; // 0..31
-    uint ty = gl_LocalInvocationID.y; // 0..3
+    uint tx = gl_SubgroupInvocationID; // 0..31 (requires Wave32)
+    uint ty = gl_SubgroupID;           // 0..3
     uint j0 = (gl_WorkGroupID.x * 4u + ty) * 4u;
 
     vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);

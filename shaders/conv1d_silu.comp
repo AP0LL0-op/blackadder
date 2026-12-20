@@ -1,5 +1,4 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Pure Vulkan 1.2 Fused Causal Depthwise Conv1d (K=4) + SiLU + DeltaNet g/beta prep
 // Dispatch: ((C + 255) / 256, 1, 1) where C = 8192 for Qwen3.5-35B-A3B

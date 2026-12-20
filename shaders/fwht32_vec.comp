@@ -16,8 +16,8 @@ shared float s[32];
 void main() {
     uint base = gl_WorkGroupID.x * 32u;
     uint tid  = gl_LocalInvocationID.x;
-    if (base + tid >= pc.N) return;
-    s[tid] = x_in[base + tid];
+    uint idx  = base + tid;
+    s[tid] = (idx < pc.N) ? x_in[idx] : 0.0;
     barrier();
 
     for (uint stride = 1u; stride < 32u; stride <<= 1u) {
@@ -28,5 +28,5 @@ void main() {
         s[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
         barrier();
     }
-    x_out[base + tid] = s[tid] * 0.1767766953; // 1 / sqrt(32)
+    if (idx < pc.N) x_out[idx] = s[tid] * 0.1767766953; // 1 / sqrt(32)
 }

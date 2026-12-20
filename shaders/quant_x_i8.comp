@@ -1,0 +1,69 @@
+#version 450
+
+// OROCHI Pure Vulkan 1.2 — Symmetric Per-K32 Block Activation Quantizer for dotPacked4x8EXT (0% CUDA, Model-Agnostic)
+// mode == 0: 1-byte signed int8 Q8_K32 packed in (0,2,1,3) byte order matching SWAR S4 nibble unpack (OutQ: B*(K/4) ints, OutS: B*(K/32) floats)
+// mode == 1: 2-byte signed Q15_K32 (hi at [0 .. B*(K/4)-1], lo at [B*(K/4) .. 2*B*(K/4)-1]; 15-bit per K=32 block for extreme outliers)
+// Subgroup-agnostic (0 LDS, 0 barriers); Dispatch: ((B * (K >> 5) + 255) / 256, 1, 1)
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InX  { vec4  x_v4[]; };
+layout(std430, binding = 1) writeonly buffer OutQ { int   x_q[];  };
+layout(std430, binding = 2) writeonly buffer OutS { float x_sc[]; };
+
+layout(push_constant) uniform PC {
+    uint x_str_v4; // per-token input stride in vec4 (float_stride / 4)
+    uint K;        // multiple of 32
+    uint B;        // batch tokens
+    uint mode;     // 0 = Q8_K32 (1 byte/elem), 1 = Q15_K32 (hi+lo int8/elem)
+} pc;
+
+int p4(ivec4 q) {
+    return (q.x & 0xFF) | ((q.y & 0xFF) << 8) | ((q.z & 0xFF) << 16) | ((q.w & 0xFF) << 24);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint ng  = pc.K >> 5;
+    if (ng == 0u) return;
+    uint tot = pc.B * ng;
+    if (gid >= tot) return;
+
+    uint tok = gid / ng;
+    uint g   = gid - tok * ng;
+    uint xb  = tok * pc.x_str_v4 + (g << 3u);
+
+    vec4 v0 = x_v4[xb + 0u]; vec4 v1 = x_v4[xb + 1u];
+    vec4 v2 = x_v4[xb + 2u]; vec4 v3 = x_v4[xb + 3u];
+    vec4 v4 = x_v4[xb + 4u]; vec4 v5 = x_v4[xb + 5u];
+    vec4 v6 = x_v4[xb + 6u]; vec4 v7 = x_v4[xb + 7u];
+
+    vec4 m4 = max(max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3))),
+                  max(max(abs(v4), abs(v5)), max(abs(v6), abs(v7))));
+    float mx = max(max(m4.x, m4.y), max(m4.z, m4.w));
+
+    uint ob = gid << 3u;
+    if (pc.mode == 0u) {
+        float inv = (mx > 1e-30) ? (127.0 / mx) : 0.0;
+        x_sc[gid] = (mx > 1e-30) ? (mx / 127.0) : 0.0;
+        x_q[ob + 0u] = p4(ivec4(roundEven(v0.xzyw * inv)));
+        x_q[ob + 1u] = p4(ivec4(roundEven(v1.xzyw * inv)));
+        x_q[ob + 2u] = p4(ivec4(roundEven(v2.xzyw * inv)));
+        x_q[ob + 3u] = p4(ivec4(roundEven(v3.xzyw * inv)));
+        x_q[ob + 4u] = p4(ivec4(roundEven(v4.xzyw * inv)));
+        x_q[ob + 5u] = p4(ivec4(roundEven(v5.xzyw * inv)));
+        x_q[ob + 6u] = p4(ivec4(roundEven(v6.xzyw * inv)));
+        x_q[ob + 7u] = p4(ivec4(roundEven(v7.xzyw * inv)));
+    } else {
+        uint lo_base = tot << 3u;
+        float inv = (mx > 1e-30) ? (32512.0 / mx) : 0.0;
+        x_sc[gid] = (mx > 1e-30) ? (mx / 32512.0) : 0.0;
+        #define Q15(J, V) { \
+            ivec4 q = ivec4(roundEven((V).xzyw * inv)); \
+            ivec4 h = (q + 128) >> 8; \
+            x_q[ob + (J)] = p4(h); \
+            x_q[lo_base + ob + (J)] = p4(q - (h << 8)); \
+        }
+        Q15(0u, v0) Q15(1u, v1) Q15(2u, v2) Q15(3u, v3)
+        Q15(4u, v4) Q15(5u, v5) Q15(6u, v6) Q15(7u, v7)
+    }
+}

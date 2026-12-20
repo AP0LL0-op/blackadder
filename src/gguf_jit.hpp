@@ -9,6 +9,7 @@
 #include "safetensors_jit.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -50,7 +51,7 @@ static inline int ggml_block_size(uint32_t t) {
     switch (t) {
         case GGML_F32: case GGML_F16: case GGML_BF16: return 1;
         case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1:
-        case GGML_Q8_0: case GGML_Q8_1: case GGML_IQ4_NL: return 32;
+        case GGML_Q8_0: case GGML_IQ4_NL: return 32;
         case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K:
         case GGML_Q5_K: case GGML_Q6_K: case GGML_IQ4_XS: return 256;
         default: return 0;
@@ -67,7 +68,6 @@ static inline size_t ggml_type_bytes(uint32_t t) {
         case GGML_Q5_0:   return 22;
         case GGML_Q5_1:   return 24;
         case GGML_Q8_0:   return 34;
-        case GGML_Q8_1:   return 36;
         case GGML_Q2_K:   return 84;
         case GGML_Q3_K:   return 110;
         case GGML_Q4_K:   return 144;
@@ -635,7 +635,7 @@ static bool load_tokenizer_from_gguf(const std::string& spec, BpeTokenizer& tok)
     }
     tok = BpeTokenizer();
     std::string tmodel = idx.get_s("tokenizer.ggml.model", "gpt2");
-    if (tmodel == "llama" || tmodel == "spm") tok.use_metaspace = true;
+    if (tmodel == "llama" || tmodel == "spm" || tmodel.find("gemma") != std::string::npos) tok.use_metaspace = true;
 
     int V = (int)idx.tok_tokens.size();
     tok.id_to_tok.resize(V);
@@ -754,6 +754,19 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
         for (int li = 0; li < C.num_hidden_layers && li < (int)itsw->second.size(); ++li)
             C.layer_is_sliding[li] = (itsw->second[li] != 0) ? 1 : 0;
     }
+    if (auto itkv = idx.kv_iarr.find(ap + "attention.head_count_kv"); itkv != idx.kv_iarr.end() && !itkv->second.empty()) {
+        int kv_slide = 0, kv_glob = 0;
+        for (int li = 0; li < C.num_hidden_layers && li < (int)itkv->second.size(); ++li) {
+            int kv_l = (int)itkv->second[li];
+            if (C.is_sliding_layer(li)) { if (kv_slide <= 0) kv_slide = kv_l; }
+            else                        { if (kv_glob  <= 0) kv_glob  = kv_l; }
+        }
+        if (kv_slide > 0) C.num_key_value_heads = kv_slide;
+        if (kv_glob  > 0) {
+            if (kv_slide > 0 && kv_glob != kv_slide) C.num_global_key_value_heads = kv_glob;
+            else if (kv_slide <= 0) C.num_key_value_heads = kv_glob;
+        }
+    }
     C.final_logit_softcapping = (float)idx.get_f(ap + "final_logit_softcapping", 0.0);
     C.logit_scale             = (float)idx.get_f(ap + "logit_scale", 1.0);
     C.default_temp            = (float)idx.get_f("general.sampling.temp", 0.0);
@@ -791,10 +804,74 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
             C.intermediate_size = std::max(C.moe_intermediate_size, C.shared_expert_intermediate_size);
     }
 
-    // Architecture-specific flags (Gemma GeGLU, Muse Glimmer, thinking support)
+    // Architecture-specific flags (Gemma 2/3/4 GeGLU, Muse Glimmer, thinking support)
     if (arch.find("gemma") != std::string::npos) {
         C.use_gelu = true;
         C.embed_scale = std::sqrt((float)C.hidden_size);
+    }
+    if (arch == "gemma4") {
+        int shared_kv = (int)idx.get_i(ap + "attention.shared_kv_layers", 0);
+        int ple_dim   = (int)idx.get_i(ap + "embedding_length_per_layer_input", 0);
+        if (shared_kv > 0 || ple_dim > 0 || idx.has_tensor("per_layer_token_embd.weight")) {
+            fprintf(stderr,
+                    "[OROCHI GGUF ERR] Unsupported gemma4 GGUF variant (shared_kv_layers=%d, ple_dim=%d): "
+                    "PLE / shared-KV GGUFs (e.g. Gemma-4 E2B/E4B) are not yet supported in gguf_jit.\n",
+                    shared_kv, ple_dim);
+            return false;
+        }
+        int key_len     = (int)idx.get_i(ap + "attention.key_length", C.head_dim);
+        int key_len_swa = (int)idx.get_i(ap + "attention.key_length_swa", 0);
+        if (key_len_swa > 0) {
+            C.head_dim = key_len_swa;
+            C.global_head_dim = (key_len > 0) ? key_len : key_len_swa;
+        } else {
+            C.head_dim = key_len;
+        }
+        double fb_global = idx.get_f(ap + "rope.freq_base", 1000000.0);
+        double fb_swa    = idx.get_f(ap + "rope.freq_base_swa", 0.0);
+        if (fb_swa > 0.0) {
+            C.rope_theta = (float)fb_swa;
+            C.global_rope_theta = (float)fb_global;
+        }
+        int rd_swa = (int)idx.get_i(ap + "rope.dimension_count_swa", C.head_dim);
+        C.rot_dim = (rd_swa > 0 && rd_swa <= C.head_dim) ? rd_swa : C.head_dim;
+        C.partial_rotary_factor = (C.head_dim > 0) ? ((float)C.rot_dim / (float)C.head_dim) : 1.0f;
+        int g_d = (C.global_head_dim > 0) ? C.global_head_dim : C.head_dim;
+        // Infer proportional partial RoPE from rope_freqs.weight (finite 1.0 entries vs ~1e30 disabled pairs)
+        int g_rd = (int)idx.get_i(ap + "rope.dimension_count", g_d);
+        if (auto itrf = idx.tensors.find("rope_freqs.weight"); itrf != idx.tensors.end()) {
+            const auto& rt = itrf->second;
+            int n_rf = (int)rt.dims[0];
+            if (n_rf > 0 && rt.type == GGML_F32 && rt.file_idx >= 0 && rt.file_idx < (int)idx.files.size()) {
+                FILE* rf = std::fopen(idx.files[rt.file_idx].c_str(), "rb");
+                if (rf) {
+                    std::vector<float> rfv((size_t)n_rf, 0.0f);
+                    fseek64(rf, rt.abs_offset);
+                    if (read_exact(rf, rfv.data(), (size_t)n_rf * 4ULL)) {
+                        int n_lead = 0;
+                        while (n_lead < n_rf && std::isfinite(rfv[n_lead]) && std::fabs(rfv[n_lead]) < 1e10f) ++n_lead;
+                        if (n_lead > 0 && n_lead * 2 <= g_d) {
+                            g_rd = n_lead * 2;
+                            if (g_rd < g_d) C.global_rope_proportional = true;
+                        }
+                    }
+                    std::fclose(rf);
+                }
+            }
+        }
+        C.global_partial_rotary_factor = (g_d > 0) ? ((float)g_rd / (float)g_d) : 1.0f;
+        if (C.global_rope_theta <= 0.0f) C.global_rope_theta = (float)fb_global;
+        C.one_plus_w_norm = false;
+        C.has_v_norm = true;
+        C.attn_scale_override = 1.0f;
+        C.has_layer_scalar = idx.has_tensor("blk.0.layer_output_scale.weight");
+        C.attention_k_eq_v = false;
+        for (int li = 0; li < C.num_hidden_layers; ++li) {
+            if (!C.is_sliding_layer(li) && !idx.has_tensor("blk." + std::to_string(li) + ".attn_v.weight")) {
+                C.attention_k_eq_v = true;
+                break;
+            }
+        }
     }
     if (arch == "muse-glimmer") {
         C.embed_rms_norm = true;
@@ -828,7 +905,8 @@ static bool load_config_from_gguf(const std::string& spec, ModelConfig& C) {
 }
 
 static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
-                          int n_threads, bool use_cache, JitPackedModel& out) {
+                          int n_threads, bool use_cache, JitPackedModel& out,
+                          uint64_t max_slab_bytes = 3850ULL * 1024 * 1024) {
     auto t0 = std::chrono::steady_clock::now();
     GgufIndex idx;
     if (!open_gguf_index(spec, false, idx)) return false;
@@ -836,7 +914,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     out.raw_model_bytes = idx.total_file_bytes;
 
     // Cache file right next to the primary GGUF file -> instant <3s reloads!
-    std::string cache_path = idx.files[0] + ".orochi_s4.v9." +
+    std::string cache_path = idx.files[0] + ".orochi_s4.v10." +
                              std::to_string(vram_budget_bytes / (1024ULL * 1024ULL)) + "M.cache";
     if (use_cache && try_load_oro_cache(cache_path, vram_budget_bytes, out)) {
         out.loaded_from_cache = true;
@@ -860,8 +938,10 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         return (((uint64_t)M * (K / 2) + 15ULL) & ~15ULL) + s4_scale_bytes(M, K);
     };
 
-    const uint64_t MAX_SLAB = 3850ULL * 1024 * 1024;
-    uint64_t gpu_avail = std::min<uint64_t>(4ULL * MAX_SLAB, vram_budget_bytes);
+    const uint64_t MAX_SLAB = max_slab_bytes;
+    uint64_t frag_slack = (vram_budget_bytes > MAX_SLAB) ? (512ULL * 1024 * 1024) : 0ULL;
+    uint64_t eff_budget = (vram_budget_bytes > frag_slack) ? (vram_budget_bytes - frag_slack) : vram_budget_bytes;
+    uint64_t gpu_avail = std::min<uint64_t>(4ULL * MAX_SLAB, eff_budget);
 
     uint64_t full_attn_s4 = 0, lin_s4 = 0;
     for (int li = 0; li < C.num_hidden_layers; ++li) {
@@ -873,7 +953,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             int lqdim = C.num_attention_heads * lhd;
             int lqout = C.has_q_gate ? (lqdim * 2) : lqdim;
             int lkvdim = lnkv * lhd;
-            full_attn_s4 += s4_bytes(lqout, H) + s4_bytes(lkvdim, H) * 2ULL + s4_bytes(H, lqdim);
+            full_attn_s4 += s4_bytes(lqout, H) + s4_bytes(lkvdim, H) * (C.layer_k_eq_v(li) ? 1ULL : 2ULL) + s4_bytes(H, lqdim);
         }
     }
     uint64_t one_mlp_s4 = s4_bytes(I, H) * 2 + s4_bytes(H, I);
@@ -933,6 +1013,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     out.gpu_mlp_layers = C.is_moe ? C.num_hidden_layers : n_gpu_dense_mlps;
 
     uint64_t cur0 = 0, cur1 = 0, cur2 = 0, cur3 = 0, curc = 0;
+    bool slab_overflow = false;
     auto alloc_gpu = [&](int M, int K) -> S4Matrix {
         S4Matrix m{}; m.M = M; m.K = K; m.fmt = FMT_S4;
         uint64_t qb = ((uint64_t)M * (K / 2) + 15ULL) & ~15ULL;
@@ -941,7 +1022,13 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         if (cur0 + tot <= MAX_SLAB)      { m.slab_id = 0; m.off_q = cur0; m.off_s = cur0 + qb; cur0 += tot; }
         else if (cur1 + tot <= MAX_SLAB) { m.slab_id = 1; m.off_q = cur1; m.off_s = cur1 + qb; cur1 += tot; }
         else if (cur2 + tot <= MAX_SLAB) { m.slab_id = 2; m.off_q = cur2; m.off_s = cur2 + qb; cur2 += tot; }
-        else                             { m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot; }
+        else if (cur3 + tot <= MAX_SLAB) { m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot; }
+        else {
+            fprintf(stderr, "[OROCHI GGUF ERR] GPU slab 3 overflow: need %llu B (MAX_SLAB=%llu B, cur3=%llu B)\n",
+                    (unsigned long long)tot, (unsigned long long)MAX_SLAB, (unsigned long long)cur3);
+            slab_overflow = true;
+            m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot;
+        }
         return m;
     };
     auto alloc_cpu = [&](int M, int K) -> S4Matrix {
@@ -967,7 +1054,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     std::unordered_map<std::string, uint32_t>     misc_targets;
     std::unordered_map<std::string, int>          misc_rope_unperm;
     std::unordered_set<std::string>               ssm_a_names;
-    std::unordered_map<std::string, int> exp_gate_l, exp_up_l, exp_down_l;
+    std::unordered_map<std::string, int> exp_gate_l, exp_up_l, exp_down_l, layer_scalar_l;
     std::string arch_s = idx.get_s("general.architecture", "");
     bool gguf_rope_norm = (arch_s == "llama" || arch_s == "muse-glimmer" || arch_s == "deepseek2" || arch_s == "cohere2");
 
@@ -998,7 +1085,10 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         auto& L = out.layers[li];
         L.is_lin = C.is_linear_layer(li);
         L.is_sliding = C.is_sliding_layer(li);
+        L.layer_scalar = 1.0f;
         std::string bp = "blk." + std::to_string(li) + ".";
+        if (idx.has_tensor(bp + "layer_output_scale.weight"))
+            layer_scalar_l[bp + "layer_output_scale.weight"] = li;
 
         L.in_ln_off = alloc_misc(H);
         misc_targets[bp + "attn_norm.weight"] = L.in_ln_off;
@@ -1034,10 +1124,11 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             int lkvdim = lnkv * lhd;
             int lrd    = gguf_rope_norm ? C.layer_rot_dim(li) : 0;
             bool split_q_gate = C.has_q_gate && idx.has_tensor(bp + "attn_gate.weight");
-            L.head_dim = lhd; L.n_kv = lnkv; L.k_eq_v = false;
+            bool lkev = !idx.has_tensor(bp + "attn_v.weight");
+            L.head_dim = lhd; L.n_kv = lnkv; L.k_eq_v = lkev;
             L.wq = alloc_gpu(lqout, H);
             L.wk = alloc_gpu(lkvdim, H);
-            L.wv = alloc_gpu(lkvdim, H); mat_targets[bp + "attn_v.weight"]      = &L.wv;
+            if (!lkev) { L.wv = alloc_gpu(lkvdim, H); mat_targets[bp + "attn_v.weight"] = &L.wv; }
             L.wo = alloc_gpu(H, lqdim);  mat_targets[bp + "attn_output.weight"] = &L.wo;
             if (split_q_gate) {
                 remap_targets[bp + "attn_q.weight"]    = RemapTarget{&L.wq, C.num_attention_heads, lhd, lhd * 2, 0,   lrd};
@@ -1151,6 +1242,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         }
     }
 
+    if (slab_overflow) return false;
     out.final_norm_off = alloc_misc(H);
     misc_targets["output_norm.weight"] = out.final_norm_off;
 
@@ -1183,10 +1275,20 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     };
 
     int nt = std::max(1, n_threads);
+    std::atomic<bool> dequant_err{false};
+    auto check_ggml_type = [&](const GgufTensor& gt) -> bool {
+        if (ggml_block_size(gt.type) <= 0 || ggml_type_bytes(gt.type) == 0) {
+            fprintf(stderr, "[OROCHI GGUF ERR] Unsupported GGML tensor type %u for '%s'\n", gt.type, gt.name.c_str());
+            dequant_err.store(true);
+            return false;
+        }
+        return true;
+    };
 
     // Helper: dequantize a contiguous range of rows [r0, r1) from file and JIT-pack into OROCHI S4
     auto repack_s4_rows = [&](const GgufTensor& gt, int M, int K, uint8_t* q_dst_b, uint8_t* s_dst_b,
                               int64_t src_row_base, std::vector<float>* sal_out) {
+        if (!check_ggml_type(gt)) return;
         size_t rb = ggml_row_bytes(gt.type, K);
         size_t s_str = s4_row_s16_stride(K);
         int ng128 = K >> 7;
@@ -1195,14 +1297,18 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         int workers = (M >= 64) ? nt : 1;
         auto run_chunk = [&](int t) {
             FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
-            if (!f) return;
+            if (!f) { dequant_err.store(true); return; }
             std::vector<uint8_t> raw_row(rb);
             std::vector<float> row_f(K);
             int r0 = (t * M) / workers, r1 = ((t + 1) * M) / workers;
             fseek64(f, gt.abs_offset + (uint64_t)(src_row_base + r0) * rb);
             for (int r = r0; r < r1; ++r) {
-                read_exact(f, raw_row.data(), rb);
-                dequant_ggml_row(raw_row.data(), gt.type, K, row_f.data());
+                if (!read_exact(f, raw_row.data(), rb) ||
+                    !dequant_ggml_row(raw_row.data(), gt.type, K, row_f.data())) {
+                    fprintf(stderr, "[OROCHI GGUF ERR] Dequant/read failed for '%s' (type=%u)\n", gt.name.c_str(), gt.type);
+                    dequant_err.store(true);
+                    break;
+                }
                 if (sal_out) {
                     double ss = 0.0;
                     for (int c = 0; c < K; ++c) ss += (double)row_f[c] * row_f[c];
@@ -1244,6 +1350,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             uint8_t* slab = out.gpu_slab_ptr(m->slab_id);
             repack_s4_rows(gt, m->M, m->K, slab + m->off_q, slab + m->off_s, 0, nullptr);
         } else if (auto itr = remap_targets.find(name); itr != remap_targets.end()) {
+            if (!check_ggml_type(gt)) return false;
             const RemapTarget& rt = itr->second;
             S4Matrix* m = rt.m;
             uint8_t* slab = out.gpu_slab_ptr(m->slab_id);
@@ -1257,14 +1364,16 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             int workers = (total_src_rows >= 64) ? nt : 1;
             auto run_remap = [&](int t) {
                 FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
-                if (!f) return;
+                if (!f) { dequant_err.store(true); return; }
                 std::vector<uint8_t> raw_row(rb);
                 std::vector<float> row_f(K);
                 int r0 = (t * total_src_rows) / workers, r1 = ((t + 1) * total_src_rows) / workers;
                 fseek64(f, gt.abs_offset + (uint64_t)r0 * rb);
                 for (int sr = r0; sr < r1; ++sr) {
-                    read_exact(f, raw_row.data(), rb);
-                    dequant_ggml_row(raw_row.data(), gt.type, K, row_f.data());
+                    if (!read_exact(f, raw_row.data(), rb) ||
+                        !dequant_ggml_row(raw_row.data(), gt.type, K, row_f.data())) {
+                        dequant_err.store(true); break;
+                    }
                     int h = sr / rt.D;
                     int d = sr % rt.D;
                     int dd = d;
@@ -1286,13 +1395,30 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                 for (int t = 0; t < workers; ++t) ths.emplace_back(run_remap, t);
                 for (auto& th : ths) th.join();
             }
+        } else if (auto itls = layer_scalar_l.find(name); itls != layer_scalar_l.end()) {
+            if (!check_ggml_type(gt)) return false;
+            FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
+            if (!f) {
+                dequant_err.store(true);
+            } else {
+                size_t rb = ggml_row_bytes(gt.type, 1);
+                std::vector<uint8_t> raw(rb);
+                float sv = 1.0f;
+                fseek64(f, gt.abs_offset);
+                if (!read_exact(f, raw.data(), rb) || !dequant_ggml_row(raw.data(), gt.type, 1, &sv))
+                    dequant_err.store(true);
+                else if (std::isfinite(sv))
+                    out.layers[itls->second].layer_scalar = sv;
+                std::fclose(f);
+            }
         } else if (auto itg = exp_gate_l.find(name); itg != exp_gate_l.end()) {
+            if (!check_ggml_type(gt)) return false;
             int li = itg->second;
             std::vector<std::thread> ths;
             for (int t = 0; t < nt; ++t) {
                 ths.emplace_back([&, t, li]() {
                     FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
-                    if (!f) return;
+                    if (!f) { dequant_err.store(true); return; }
                     size_t rb = ggml_row_bytes(gt.type, H);
                     size_t s_str = s4_row_s16_stride(H);
                     int ng128 = H >> 7;
@@ -1300,13 +1426,15 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                     std::vector<float> row_f(H);
                     int e0 = (t * C.num_experts) / nt, e1 = ((t + 1) * C.num_experts) / nt;
                     fseek64(f, gt.abs_offset + (uint64_t)e0 * (uint64_t)MI * rb);
-                    for (int e = e0; e < e1; ++e) {
+                    for (int e = e0; e < e1 && !dequant_err.load(); ++e) {
                         uint8_t* bp = expert_base_ptr(li, e);
                         uint32_t* qd = (uint32_t*)(bp + out.exp_off_gq);
                         uint16_t* sd = (uint16_t*)(bp + out.exp_off_gs);
                         for (int r = 0; r < MI; ++r) {
-                            read_exact(f, raw_row.data(), rb);
-                            dequant_ggml_row(raw_row.data(), gt.type, H, row_f.data());
+                            if (!read_exact(f, raw_row.data(), rb) ||
+                                !dequant_ggml_row(raw_row.data(), gt.type, H, row_f.data())) {
+                                dequant_err.store(true); break;
+                            }
                             uint32_t* rq = qd + (size_t)r * (H / 8);
                             uint16_t* rs = sd + (size_t)r * s_str;
                             for (int g = 0; g < ng128; ++g)
@@ -1318,12 +1446,13 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             }
             for (auto& th : ths) th.join();
         } else if (auto itu = exp_up_l.find(name); itu != exp_up_l.end()) {
+            if (!check_ggml_type(gt)) return false;
             int li = itu->second;
             std::vector<std::thread> ths;
             for (int t = 0; t < nt; ++t) {
                 ths.emplace_back([&, t, li]() {
                     FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
-                    if (!f) return;
+                    if (!f) { dequant_err.store(true); return; }
                     size_t rb = ggml_row_bytes(gt.type, H);
                     size_t s_str = s4_row_s16_stride(H);
                     int ng128 = H >> 7;
@@ -1331,13 +1460,15 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                     std::vector<float> row_f(H);
                     int e0 = (t * C.num_experts) / nt, e1 = ((t + 1) * C.num_experts) / nt;
                     fseek64(f, gt.abs_offset + (uint64_t)e0 * (uint64_t)MI * rb);
-                    for (int e = e0; e < e1; ++e) {
+                    for (int e = e0; e < e1 && !dequant_err.load(); ++e) {
                         uint8_t* bp = expert_base_ptr(li, e);
                         uint32_t* qd = (uint32_t*)(bp + out.exp_off_uq);
                         uint16_t* sd = (uint16_t*)(bp + out.exp_off_us);
                         for (int r = 0; r < MI; ++r) {
-                            read_exact(f, raw_row.data(), rb);
-                            dequant_ggml_row(raw_row.data(), gt.type, H, row_f.data());
+                            if (!read_exact(f, raw_row.data(), rb) ||
+                                !dequant_ggml_row(raw_row.data(), gt.type, H, row_f.data())) {
+                                dequant_err.store(true); break;
+                            }
                             uint32_t* rq = qd + (size_t)r * (H / 8);
                             uint16_t* rs = sd + (size_t)r * s_str;
                             for (int g = 0; g < ng128; ++g)
@@ -1349,12 +1480,13 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             }
             for (auto& th : ths) th.join();
         } else if (auto itd = exp_down_l.find(name); itd != exp_down_l.end()) {
+            if (!check_ggml_type(gt)) return false;
             int li = itd->second;
             std::vector<std::thread> ths;
             for (int t = 0; t < nt; ++t) {
                 ths.emplace_back([&, t, li]() {
                     FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
-                    if (!f) return;
+                    if (!f) { dequant_err.store(true); return; }
                     size_t rb = ggml_row_bytes(gt.type, MI);
                     size_t s_str = s4_row_s16_stride(MI);
                     int ng128 = MI >> 7;
@@ -1362,13 +1494,15 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                     std::vector<float> row_f(MI);
                     int e0 = (t * C.num_experts) / nt, e1 = ((t + 1) * C.num_experts) / nt;
                     fseek64(f, gt.abs_offset + (uint64_t)e0 * (uint64_t)H * rb);
-                    for (int e = e0; e < e1; ++e) {
+                    for (int e = e0; e < e1 && !dequant_err.load(); ++e) {
                         uint8_t* bp = expert_base_ptr(li, e);
                         uint32_t* qd = (uint32_t*)(bp + out.exp_off_dq);
                         uint16_t* sd = (uint16_t*)(bp + out.exp_off_ds);
                         for (int r = 0; r < H; ++r) {
-                            read_exact(f, raw_row.data(), rb);
-                            dequant_ggml_row(raw_row.data(), gt.type, MI, row_f.data());
+                            if (!read_exact(f, raw_row.data(), rb) ||
+                                !dequant_ggml_row(raw_row.data(), gt.type, MI, row_f.data())) {
+                                dequant_err.store(true); break;
+                            }
                             uint32_t* rq = qd + (size_t)r * (MI / 8);
                             uint16_t* rs = sd + (size_t)r * s_str;
                             for (int g = 0; g < ng128; ++g)
@@ -1388,6 +1522,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             const S4Matrix& m = cpu_dup[li];
             repack_s4_rows(gt, I, H, tmp_dense_slab.data() + m.off_q, tmp_dense_slab.data() + m.off_s, 0, &un_sal[li]);
         } else if (auto itdd = dense_hot_down_l.find(name); itdd != dense_hot_down_l.end()) {
+            if (!check_ggml_type(gt)) return false;
             // Dequantize [H, I] rows into float buffer and transpose -> neuron-major [I, H] S4!
             int li = itdd->second;
             const S4Matrix& m = cpu_ddownT[li];
@@ -1398,13 +1533,15 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                 for (int t = 0; t < nt; ++t) {
                     ths.emplace_back([&, t]() {
                         FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
-                        if (!f) return;
+                        if (!f) { dequant_err.store(true); return; }
                         std::vector<uint8_t> raw_row(rb);
                         int r0 = (t * H) / nt, r1 = ((t + 1) * H) / nt;
                         fseek64(f, gt.abs_offset + (uint64_t)r0 * rb);
                         for (int r = r0; r < r1; ++r) {
-                            read_exact(f, raw_row.data(), rb);
-                            dequant_ggml_row(raw_row.data(), gt.type, I, mat_f.data() + (size_t)r * I);
+                            if (!read_exact(f, raw_row.data(), rb) ||
+                                !dequant_ggml_row(raw_row.data(), gt.type, I, mat_f.data() + (size_t)r * I)) {
+                                dequant_err.store(true); break;
+                            }
                         }
                         std::fclose(f);
                     });
@@ -1436,18 +1573,23 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             }
             for (auto& th : ths) th.join();
         } else if (auto itm = misc_targets.find(name); itm != misc_targets.end()) {
+            if (!check_ggml_type(gt)) return false;
             int64_t K = (int64_t)gt.dims[0];
             int64_t rows = 1;
             for (int d = 1; d < gt.ndims; ++d) rows *= (int64_t)gt.dims[d];
             size_t rb = ggml_row_bytes(gt.type, K);
             FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
-            if (f) {
+            if (!f) {
+                dequant_err.store(true);
+            } else {
                 fseek64(f, gt.abs_offset);
                 std::vector<uint8_t> raw_row(rb);
                 float* dst = out.misc_f32.data() + itm->second;
                 for (int64_t r = 0; r < rows; ++r) {
-                    read_exact(f, raw_row.data(), rb);
-                    dequant_ggml_row(raw_row.data(), gt.type, (int)K, dst + r * K);
+                    if (!read_exact(f, raw_row.data(), rb) ||
+                        !dequant_ggml_row(raw_row.data(), gt.type, (int)K, dst + r * K)) {
+                        dequant_err.store(true); break;
+                    }
                 }
                 std::fclose(f);
                 // GGUF stores DeltaNet ssm_a = -exp(A_log); convert back to A_log for OROCHI kernel!
@@ -1474,6 +1616,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                 }
             }
         } else if (name == "token_embd.weight" || name == "output.weight") {
+            if (!check_ggml_type(gt)) return false;
             auto& dst_bf16 = (name == "token_embd.weight") ? out.embed_bf16 : out.lm_bf16;
             int V = C.vocab_size;
             dst_bf16.resize((size_t)V * H);
@@ -1482,14 +1625,16 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             for (int t = 0; t < nt; ++t) {
                 ths.emplace_back([&, t]() {
                     FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
-                    if (!f) return;
+                    if (!f) { dequant_err.store(true); return; }
                     std::vector<uint8_t> raw_row(rb);
                     std::vector<float> row_f(H);
                     int v0 = (t * V) / nt, v1 = ((t + 1) * V) / nt;
                     fseek64(f, gt.abs_offset + (uint64_t)v0 * rb);
                     for (int v = v0; v < v1; ++v) {
-                        read_exact(f, raw_row.data(), rb);
-                        dequant_ggml_row(raw_row.data(), gt.type, H, row_f.data());
+                        if (!read_exact(f, raw_row.data(), rb) ||
+                            !dequant_ggml_row(raw_row.data(), gt.type, H, row_f.data())) {
+                            dequant_err.store(true); break;
+                        }
                         uint16_t* dp = dst_bf16.data() + (size_t)v * H;
                         for (int c = 0; c < H; ++c) dp[c] = f32_to_bf16(row_f[c]);
                     }
@@ -1497,6 +1642,10 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                 });
             }
             for (auto& th : ths) th.join();
+        }
+        if (dequant_err.load()) {
+            fprintf(stderr, "[OROCHI GGUF ERR] Aborting JIT load due to unsupported type or read/dequant failure on '%s'.\n", name.c_str());
+            return false;
         }
 
         done_cnt++;

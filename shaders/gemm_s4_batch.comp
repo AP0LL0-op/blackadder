@@ -1,10 +1,11 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 // OROCHI Pure Vulkan 1.2 — 1-Pass B=16 128-bit uvec4 + 0-Bank-Conflict LDS.128 Batched 4-bit S4 GEMM (0% CUDA!)
 // Reads weight slab ONCE for up to 16 tokens! 4 rows/warp x 4 warps/WG = 16 rows/WG, 16 KB SMEM!
-// Dispatch: ((M+15)/16, (B+15)/16, 1) x (32, 4, 1)
-layout(local_size_x = 32, local_size_y = 4) in;
+// Dispatch: ((M+15)/16, (B+15)/16, 1) x 128 (requires Wave32 + REQUIRE_FULL_SUBGROUPS_BIT)
+layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer SlabU4  { uvec4 w_u4[]; };
 layout(std430, binding = 1) readonly buffer SlabS16 { uint  w_s16[]; };
@@ -35,8 +36,8 @@ void unpack8_scaled(uint w, float sc, out vec4 w0, out vec4 w1) {
 }
 
 void main() {
-    uint lane  = gl_LocalInvocationID.x; // 0..31
-    uint wid   = gl_LocalInvocationID.y; // 0..3
+    uint lane  = gl_SubgroupInvocationID; // 0..31
+    uint wid   = gl_SubgroupID;           // 0..3
     uint sub_r = lane >> 3u;             // 0..3
     uint sub_k = lane & 7u;              // 0..7
     uint row   = gl_WorkGroupID.x * 16u + wid * 4u + sub_r;
@@ -208,7 +209,6 @@ void main() {
         }
     }
 
-    if (!active_r) return;
     #define REDUCE8(A) \
         A += subgroupShuffleXor(A, 4u); \
         A += subgroupShuffleXor(A, 2u); \
@@ -222,7 +222,7 @@ void main() {
         REDUCE8(a12) REDUCE8(a13) REDUCE8(a14) REDUCE8(a15)
     }
 
-    if (sub_k == 0u) {
+    if (active_r && sub_k == 0u) {
         if (nb >  0u) y_out[(b0 +  0u) * pc.y_str_f32 + row] = a0;
         if (nb >  1u) y_out[(b0 +  1u) * pc.y_str_f32 + row] = a1;
         if (nb >  2u) y_out[(b0 +  2u) * pc.y_str_f32 + row] = a2;

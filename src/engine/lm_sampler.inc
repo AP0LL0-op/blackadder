@@ -1,7 +1,43 @@
 // lm_sampler.inc — Two-stage LM head projection and top-k/top-p/min-p token sampling
+    int cpu_lm_sample_gpu_topk(const float* x, const uint32_t* topk_pairs_u32, int n_cand) {
+        const auto& C = model.cfg;
+        int H = C.hidden_size, V = C.vocab_size;
+        for (int i = 0; i < H; ++i) {
+            if (!std::isfinite(x[i])) {
+                fprintf(stderr, "[OROCHI ERR] Non-finite hidden state x[%d]=%f at cpu_lm_sample_gpu_topk entry!\n", i, x[i]);
+                std::exit(1);
+            }
+        }
+        std::vector<std::pair<float, int>> top;
+        top.reserve((size_t)n_cand + C.eos_token_ids.size());
+        for (int i = 0; i < n_cand; ++i) {
+            float sc; uint32_t id;
+            std::memcpy(&sc, topk_pairs_u32 + (size_t)i * 2u, 4);
+            id = topk_pairs_u32[(size_t)i * 2u + 1u];
+            if (id < (uint32_t)V && std::isfinite(sc)) top.push_back({sc, (int)id});
+        }
+        if (top.empty()) {
+            fprintf(stderr, "[OROCHI ERR] GPU lm_topk returned zero finite candidates!\n");
+            std::exit(1);
+        }
+        for (int eid : C.eos_token_ids) {
+            if (eid < 0 || eid >= V) continue;
+            bool seen = false;
+            for (const auto& pr : top) if (pr.second == eid) { seen = true; break; }
+            if (!seen) top.push_back({0.0f, eid});
+        }
+        return finish_lm_rerank_and_sample(x, top);
+    }
+
     int cpu_lm_sample(const float* x, const float* precomputed_scores = nullptr) {
         const auto& C = model.cfg;
         int H = C.hidden_size, V = C.vocab_size;
+        for (int i = 0; i < H; ++i) {
+            if (!std::isfinite(x[i])) {
+                fprintf(stderr, "[OROCHI ERR] Non-finite hidden state x[%d]=%f at cpu_lm_sample entry!\n", i, x[i]);
+                std::exit(1);
+            }
+        }
         const float* sc_buf = precomputed_scores;
         if (!sc_buf) {
             int max_c = std::min(H, in_spec_draft ? 384 : ((V > 200000) ? ((H > 5120) ? 1536 : 1024) : 640));
@@ -62,6 +98,7 @@
                 int ve = std::min(V, vb + BLK);
                 for (int v = vb; v < ve; ++v) {
                     float sc = sc_buf[v];
+                    if (!std::isfinite(sc)) continue;
                     if ((int)lt.size() < K_LOC) {
                         lt.push_back({sc, v});
                         if ((int)lt.size() == K_LOC) { std::make_heap(lt.begin(), lt.end(), std::greater<>()); mv = lt.front().first; }
@@ -94,6 +131,16 @@
             }
             for (int eid : C.eos_token_ids) ensure_pin(eid);
         }
+        if (top.empty()) {
+            fprintf(stderr, "[OROCHI ERR] All LM stage-1 scores are non-finite (NaN/Inf)!\n");
+            std::exit(1);
+        }
+        return finish_lm_rerank_and_sample(x, top);
+    }
+
+    int finish_lm_rerank_and_sample(const float* x, std::vector<std::pair<float, int>>& top) {
+        const auto& C = model.cfg;
+        int H = C.hidden_size;
         const uint16_t* lmp = model.lm_bf16_ptr();
         std::vector<float> exact_sc(top.size());
         pool.run([&](int tid, int nt) {
@@ -191,12 +238,25 @@
             }
         }
         int chosen = top[0].second;
+        bool has_finite = false;
+        for (size_t i = 0; i < top.size(); ++i) {
+            if (std::isfinite(exact_sc[i])) { has_finite = true; break; }
+        }
+        if (!has_finite) {
+            fprintf(stderr, "[OROCHI ERR] Non-finite (NaN/Inf) logits across all %zu reranked candidates — refusing silent token-0 (<pad>) fallback!\n",
+                    top.size());
+            std::exit(1);
+        }
         if (samp_temp <= 1e-4f) {
             float bs = -1e30f;
-            for (size_t i = 0; i < top.size(); ++i) if (exact_sc[i] > bs) { bs = exact_sc[i]; chosen = top[i].second; }
+            for (size_t i = 0; i < top.size(); ++i)
+                if (std::isfinite(exact_sc[i]) && exact_sc[i] > bs) { bs = exact_sc[i]; chosen = top[i].second; }
         } else {
-            std::vector<std::pair<float, int>> cand(top.size());
-            for (size_t i = 0; i < top.size(); ++i) cand[i] = {exact_sc[i], top[i].second};
+            std::vector<std::pair<float, int>> cand;
+            cand.reserve(top.size());
+            for (size_t i = 0; i < top.size(); ++i) {
+                if (std::isfinite(exact_sc[i])) cand.push_back({exact_sc[i], top[i].second});
+            }
             int klim = std::min<int>((int)cand.size(), std::max(1, samp_top_k));
             std::partial_sort(cand.begin(), cand.begin() + klim, cand.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
             float ml = cand[0].first, invt = 1.0f / samp_temp, sp = 0.0f;

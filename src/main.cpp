@@ -106,23 +106,31 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #else
-    if (!std::getenv("VK_ICD_FILENAMES") && file_exists("/etc/vulkan/icd.d/nvidia_icd.json")) {
+    if (std::getenv("OROCHI_PREFER_NVIDIA") && !std::getenv("VK_ICD_FILENAMES") &&
+        file_exists("/etc/vulkan/icd.d/nvidia_icd.json")) {
         setenv("VK_ICD_FILENAMES", "/etc/vulkan/icd.d/nvidia_icd.json", 0);
     }
 #endif
 
+    int cli_gpu_idx = -1;
+    if (const char* eg = std::getenv("OROCHI_GPU")) cli_gpu_idx = std::atoi(eg);
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--gpu") cli_gpu_idx = std::atoi(argv[i + 1]);
+    }
+
     if (argc >= 2 && std::string(argv[1]) == "probe") {
         DenseVulkanEngine eng;
+        eng.requested_gpu_idx = cli_gpu_idx;
         return eng.probe_gpu(true) ? 0 : 1;
     }
 
     if (argc < 3 || (std::string(argv[1]) != "run" && std::string(argv[1]) != "decide")) {
         printf("OROCHI Native v0.2.3 (Pure C++17 + Vulkan 1.2 · Open Source AGPL-3.0 · 0%% CUDA · 0%% Python)\n");
         printf("Usage:\n");
-        printf("  %s probe\n", argv[0]);
-        printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0]\n", argv[0]);
-        printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--ctx 6144]\n", argv[0]);
-        printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1]\n", argv[0]);
+        printf("  %s probe [--gpu <idx>]\n", argv[0]);
+        printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--gpu <idx>]\n", argv[0]);
+        printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--ctx 6144] [--gpu <idx>]\n", argv[0]);
+        printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
         return 0;
     }
 
@@ -133,6 +141,7 @@ int main(int argc, char** argv) {
     int threads = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
     float temp = 0.0f;
     bool use_cache = true;
+    bool ngram_spec = (std::getenv("OROCHI_NGRAM_SPEC") != nullptr && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0);
 
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
@@ -144,6 +153,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens" && i + 1 < argc) max_tok = std::atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) temp = std::strtof(argv[++i], nullptr);
+        else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
+        else if (a == "--spec") ngram_spec = true;
         else if (a == "--no-cache") use_cache = false;
     }
 
@@ -159,6 +170,8 @@ int main(int argc, char** argv) {
     }
 
     DenseVulkanEngine eng;
+    eng.requested_gpu_idx = cli_gpu_idx;
+    eng.ngram_spec_enabled = ngram_spec;
     if (!eng.load_model(model_dir, hf_repo, ctx, threads, use_cache)) return 1;
     for (const char* eos_tok : {"<turn|>", "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "<|eot|>", "<|end_of_text|>"}) {
         if (int eid = tok.token_to_id(eos_tok); eid >= 0) {
@@ -267,15 +280,29 @@ int main(int argc, char** argv) {
     auto tp0 = std::chrono::steady_clock::now();
     int nxt = 0;
     if ((eng.dual_brain_active && eng.spec_k > 0) || eng.all_gpu_batch_active) {
-        int BMAX = orochi::DenseVulkanEngine::MAX_SPEC_B;
+        int BMAX = eng.all_gpu_batch_active ? orochi::DenseVulkanEngine::MAX_PREFILL_B : orochi::DenseVulkanEngine::MAX_SPEC_B;
         int n_pf = (int)ids.size() - 1;
-        int dummy[orochi::DenseVulkanEngine::MAX_SPEC_B];
-        for (int off = 0; off < n_pf; off += BMAX) {
-            int bc = std::min(BMAX, n_pf - off);
+        int batch_end = eng.kv_vault.active ? std::max(0, n_pf - 64) : n_pf;
+        int dummy[orochi::DenseVulkanEngine::MAX_PREFILL_B];
+        for (int off = 0; off < batch_end; off += BMAX) {
+            int bc = std::min(BMAX, batch_end - off);
             eng.verify_batch(ids.data() + off, bc, off, true, dummy);
         }
+        if (eng.kv_vault.active && eng.kv_vault.has_vault_pages()) {
+            for (int off = batch_end; off < n_pf; ++off) eng.step(ids[off], off, true);
+            eng.kv_vault.fresh_decode_tokens = 0u;
+            eng.kv_vault.decode_ticks_since_recall = 0u;
+        } else {
+            for (int off = batch_end; off < n_pf; off += BMAX) {
+                int bc = std::min(BMAX, n_pf - off);
+                eng.verify_batch(ids.data() + off, bc, off, true, dummy);
+            }
+        }
         int last_id = ids.back();
-        eng.verify_batch(&last_id, 1, (int)ids.size() - 1, false, &nxt);
+        if (eng.dual_brain_active && eng.spec_k > 0 && !eng.kv_vault.active)
+            eng.verify_batch(&last_id, 1, (int)ids.size() - 1, false, &nxt);
+        else
+            nxt = eng.step(last_id, (int)ids.size() - 1, false);
     } else {
         for (size_t i = 0; i + 1 < ids.size(); ++i) eng.step(ids[i], (int)i, true);
         nxt = eng.step(ids.back(), (int)ids.size() - 1, false);
@@ -308,6 +335,30 @@ int main(int argc, char** argv) {
             }
             nxt = emitted.back();
         }
+    } else if (eng.ngram_spec_enabled && eng.all_gpu_batch_active && eng.samp_temp <= 1e-4f) {
+        std::vector<int> emitted;
+        int pos_cur = (int)ids.size();
+        bool stop_hit = false;
+        while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && !stop_hit) {
+            if (is_eos(eng.model.cfg, nxt)) break;
+            std::string piece = tok.decode_token(nxt);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+            n_gen++;
+            if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) break;
+            eng.step_ngram_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
+            pos_cur += (int)emitted.size();
+            for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
+                int t_em = emitted[ei];
+                if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
+                std::string ep = tok.decode_token(t_em);
+                std::fwrite(ep.data(), 1, ep.size(), stdout);
+                std::fflush(stdout);
+                n_gen++;
+                if (n_gen >= max_tok) { stop_hit = true; break; }
+            }
+            nxt = emitted.back();
+        }
     } else {
         for (int k = 0; k < max_tok && (int)(ids.size() + k) < eng.max_ctx - 1; ++k) {
             if (is_eos(eng.model.cfg, nxt)) break;
@@ -319,6 +370,14 @@ int main(int argc, char** argv) {
         }
     }
     double dt_dec = std::max(1e-6, std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count());
+    if (eng.ngram_spec_enabled && eng.ngram_cycles > 0) {
+        printf("\n[NGRAM SPEC] cycles=%llu | acc=%llu/%llu (%.1f%%) | avg_tok/cyc=%.2f | step_fallbacks=%llu",
+               (unsigned long long)eng.ngram_cycles,
+               (unsigned long long)eng.ngram_acc_tot, (unsigned long long)eng.ngram_draft_tot,
+               eng.ngram_draft_tot ? 100.0 * (double)eng.ngram_acc_tot / (double)eng.ngram_draft_tot : 0.0,
+               (double)(eng.ngram_cycles + eng.ngram_acc_tot) / (double)eng.ngram_cycles,
+               (unsigned long long)eng.ngram_step_fallbacks);
+    }
     printf("\n\n[OROCHI BENCH] %s: %.2fs | Prefill: %zu tok @ %.1f tok/s | Decode: %d tok in %.2fs = %.2f tok/s (%.2f ms/tok) | VRAM: %.2f GiB | 0%% CUDA | 0%% Python\n",
            eng.model.loaded_from_cache ? "Cache Boot" : "JIT Compress",
            eng.model.jit_compress_sec, ids.size(), (double)ids.size() / std::max(1e-6, dt_pf),

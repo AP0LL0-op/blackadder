@@ -44,6 +44,7 @@ void main() {
         else if (g < -10.0) gelu = 0.0;
         else {
             float u = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+            u = clamp(u, -20.0, 20.0);
             gelu = 0.5 * g * (1.0 + tanh(u));
         }
         o[i] = gelu * b[i];
