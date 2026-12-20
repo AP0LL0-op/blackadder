@@ -1,0 +1,98 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// OROCHI Pure Vulkan 1.2 — 128-bit Coalesced 4-Row/Warp Planar 8-bit S8 GEMV (Wave32)
+// Exact Q8_0-class precision: signed int8[M, K] row-major + 1 FP16 scale per 32 weights.
+// 0% Float16 capability required; exact same 32 B PC & (M+7)/8 host grid as gemv_s4_off.comp.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer SlabI8  { uvec4 w_u4[]; };
+layout(std430, binding = 1) readonly buffer SlabS16 { uint  w_s16[]; };
+layout(std430, binding = 2) readonly buffer InX     { vec4  x_v4[];  };
+layout(std430, binding = 3) buffer          OutY    { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off_u4;   // byte_offset_qs / 16
+    uint s_off_f32;  // byte_offset_scales / 4 (packed 2x FP16 per uint, 1 FP16 per 32 weights)
+    uint x_off_v4;   // float_offset / 4
+    uint y_off_f32;  // float offset in y_out
+    uint M;
+    uint K;          // multiple of 32
+    uint add_mode;   // 0 = store, 1 = add
+    float scale_out;
+} pc;
+
+float dot4_i8(uint w, vec4 x) {
+    return fma(float(bitfieldExtract(int(w),  0, 8)), x.x,
+           fma(float(bitfieldExtract(int(w),  8, 8)), x.y,
+           fma(float(bitfieldExtract(int(w), 16, 8)), x.z,
+               float(bitfieldExtract(int(w), 24, 8)) * x.w)));
+}
+
+float dot16_i8(uvec4 q, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    return (dot4_i8(q.x, x0) + dot4_i8(q.y, x1)) + (dot4_i8(q.z, x2) + dot4_i8(q.w, x3));
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint row0 = (gl_WorkGroupID.x * 2u + gl_SubgroupID) * 4u;
+    uint row1 = row0 + 1u;
+    uint row2 = row0 + 2u;
+    uint row3 = row0 + 3u;
+
+    uint num_g16 = pc.K >> 4u;
+    uint num_sw  = ((pc.K >> 5u) + 1u) >> 1u;
+    uint qb0 = pc.q_off_u4  + row0 * num_g16;
+    uint sb0 = pc.s_off_f32 + row0 * num_sw;
+    uint qb1 = qb0 + num_g16; uint sb1 = sb0 + num_sw;
+    uint qb2 = qb1 + num_g16; uint sb2 = sb1 + num_sw;
+    uint qb3 = qb2 + num_g16; uint sb3 = sb2 + num_sw;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    bool ok0 = (row0 < pc.M), ok1 = (row1 < pc.M), ok2 = (row2 < pc.M), ok3 = (row3 < pc.M);
+
+    bool p64 = (num_g16 >= 64u) && ((num_g16 & 63u) == 0u);
+    uint mask_w = (num_g16 >= 256u) ? 7u : ((num_g16 >= 128u) ? 3u : 1u);
+    uint p_off  = p64 ? ((gl_WorkGroupID.x & mask_w) * 32u) : 0u;
+
+    for (uint g0 = lane; g0 < num_g16; g0 += 32u) {
+        uint g = g0 + p_off;
+        if (p64 && g >= num_g16) g -= num_g16;
+
+        uint xb = pc.x_off_v4 + (g << 2u);
+        vec4 x0 = x_v4[xb + 0u];
+        vec4 x1 = x_v4[xb + 1u];
+        vec4 x2 = x_v4[xb + 2u];
+        vec4 x3 = x_v4[xb + 3u];
+
+        uint s_idx = g >> 1u;
+        uint s_w   = s_idx >> 1u;
+        bool s_hi  = (s_idx & 1u) != 0u;
+
+        uvec4 q0 = ok0 ? w_u4[qb0 + g] : uvec4(0u);
+        uvec4 q1 = ok1 ? w_u4[qb1 + g] : uvec4(0u);
+        uvec4 q2 = ok2 ? w_u4[qb2 + g] : uvec4(0u);
+        uvec4 q3 = ok3 ? w_u4[qb3 + g] : uvec4(0u);
+        uint sw0 = ok0 ? w_s16[sb0 + s_w] : 0u;
+        uint sw1 = ok1 ? w_s16[sb1 + s_w] : 0u;
+        uint sw2 = ok2 ? w_s16[sb2 + s_w] : 0u;
+        uint sw3 = ok3 ? w_s16[sb3 + s_w] : 0u;
+
+        if (ok0) { vec2 sp0 = unpackHalf2x16(sw0); acc0 = fma(dot16_i8(q0, x0, x1, x2, x3), s_hi ? sp0.y : sp0.x, acc0); }
+        if (ok1) { vec2 sp1 = unpackHalf2x16(sw1); acc1 = fma(dot16_i8(q1, x0, x1, x2, x3), s_hi ? sp1.y : sp1.x, acc1); }
+        if (ok2) { vec2 sp2 = unpackHalf2x16(sw2); acc2 = fma(dot16_i8(q2, x0, x1, x2, x3), s_hi ? sp2.y : sp2.x, acc2); }
+        if (ok3) { vec2 sp3 = unpackHalf2x16(sw3); acc3 = fma(dot16_i8(q3, x0, x1, x2, x3), s_hi ? sp3.y : sp3.x, acc3); }
+    }
+
+    acc0 = subgroupAdd(acc0) * pc.scale_out;
+    acc1 = subgroupAdd(acc1) * pc.scale_out;
+    acc2 = subgroupAdd(acc2) * pc.scale_out;
+    acc3 = subgroupAdd(acc3) * pc.scale_out;
+    if (lane == 0u) {
+        if (ok0) { if (pc.add_mode != 0u) y_out[pc.y_off_f32 + row0] += acc0; else y_out[pc.y_off_f32 + row0] = acc0; }
+        if (ok1) { if (pc.add_mode != 0u) y_out[pc.y_off_f32 + row1] += acc1; else y_out[pc.y_off_f32 + row1] = acc1; }
+        if (ok2) { if (pc.add_mode != 0u) y_out[pc.y_off_f32 + row2] += acc2; else y_out[pc.y_off_f32 + row2] = acc2; }
+        if (ok3) { if (pc.add_mode != 0u) y_out[pc.y_off_f32 + row3] += acc3; else y_out[pc.y_off_f32 + row3] = acc3; }
+    }
+}

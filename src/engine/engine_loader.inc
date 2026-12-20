@@ -1082,6 +1082,17 @@
             model.gpu_slab2.clear();
             model.gpu_slab3.clear();
         }
+        s8_active = (model.s8_slab.size() > 0);
+        if (s8_active) {
+            b_slab_s8 = make_buf(model.s8_slab.size(), S, DL);
+            upload_chunked(b_slab_s8, model.s8_slab.data(), model.s8_slab.size());
+            printf("[OROCHI S8] Planar 8-bit S8 backbone slab uploaded: %.2f MiB VRAM (lossless Q8_0 precision!)\n",
+                   (double)model.s8_slab.size() / 1048576.0);
+            fflush(stdout);
+            model.s8_slab.clear();
+        } else {
+            b_slab_s8 = make_buf(256, S, DL);
+        }
 
         b_misc = make_buf(std::max<size_t>(256, model.misc_f32.size() * 4), S, DL);
         b_simhash = make_buf(std::max<size_t>(256, simhash_host.size() * 4), S, DL);
@@ -1716,6 +1727,53 @@
             fflush(stdout);
         }
 
+        if (s8_active) {
+            p_s8_q   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_q},    32, true);
+            p_s8_k   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_k},    32, true);
+            p_s8_v   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_v},    32, true);
+            p_s8_o   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_aout, b_sub},  32, true);
+            p_s8_g   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_gate}, 32, true);
+            p_s8_u   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_up},   32, true);
+            p_s8_d   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_h,    b_sub},  32, true);
+            p_s8_qkv = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_qkv},  32, true);
+            p_s8_z   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_z},    32, true);
+            if (C.has_hc) {
+                p_s8_hc_dn = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_hc_xn,     b_hc_lo_inj}, 32, true);
+                p_s8_hc_up = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_hc_lo_inj, b_hc_gate},   32, true);
+            }
+            if (C.has_ple) {
+                p_s8_ple_k = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_ple_emb, b_ple_k}, 32, true);
+                p_s8_ple_v = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_ple_emb, b_ple_v}, 32, true);
+            }
+            if (C.has_sparse_indexer && C.indexer_compress_ratio > 0) {
+                p_s8_idx_q = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn, b_idx_q}, 32, true);
+                p_s8_idx_k = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn, b_idx_k}, 32, true);
+            }
+            if (dual_brain_active || all_gpu_batch_active || C.is_moe) {
+                p_bs8_q   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_q_b},    32, true);
+                p_bs8_k   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_k_b},    32, true);
+                p_bs8_v   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_v_b},    32, true);
+                p_bs8_o   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_aout_b, b_sub_b},  32, true);
+                p_bs8_g   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_gate_b}, 32, true);
+                p_bs8_u   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_up_b},   32, true);
+                p_bs8_d   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_h_b,    b_sub_b},  32, true);
+                p_bs8_qkv = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_qkv_b},  32, true);
+                p_bs8_z   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_z_b},    32, true);
+                if (C.has_hc) {
+                    p_bs8_hc_dn = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_hc_xn_b,     b_hc_lo_inj_b}, 32, true);
+                    p_bs8_hc_up = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_hc_lo_inj_b, b_hc_gate_b},   32, true);
+                }
+                if (C.has_ple) {
+                    p_bs8_ple_k = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_ple_emb_b, b_ple_k_b}, 32, true);
+                    p_bs8_ple_v = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_ple_emb_b, b_ple_v_b}, 32, true);
+                }
+                if (C.has_sparse_indexer && C.indexer_compress_ratio > 0) {
+                    p_bs8_idx_q = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b, b_idx_q_b}, 32, true);
+                    p_bs8_idx_k = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b, b_idx_k_b}, 32, true);
+                }
+            }
+        }
+
         int max_h_dim = std::max(I, moe_tk * moe_mi);
         cpu_x.resize(H); cpu_x_rot.resize(H); cpu_h.resize(max_h_dim); cpu_sub.resize(H);
         cpu_cold_g.resize(I); cpu_cold_sg.resize(I); cpu_act_h.resize(I);
@@ -1913,14 +1971,14 @@
         barrier();
         const auto& md = model.output_hc_down;
         GemvS4PC gd{(uint32_t)(md.off_q >> 4), (uint32_t)(md.off_s >> 2), 0u, 0u, (uint32_t)md.M, (uint32_t)md.K, 0u, inv_nhc};
-        dispatch(p_hc_dn[md.slab_id & 3], &gd, sizeof(gd), ((uint32_t)md.M + 7u) / 8u);
+        dispatch((md.fmt == FMT_S8 && p_s8_hc_dn.pipe) ? p_s8_hc_dn : p_hc_dn[md.slab_id & 3], &gd, sizeof(gd), ((uint32_t)md.M + 7u) / 8u);
         barrier();
         HcPC h1{1u, 1u, H, (uint32_t)C.n_hc, R, R, model.output_hc_norm_off, C.rms_norm_eps, inv_nhc};
         dispatch(p_hc_ops_attn, &h1, sizeof(h1), (R + 255u) / 256u);
         barrier();
         const auto& mu = model.output_hc_up;
         GemvS4PC gu{(uint32_t)(mu.off_q >> 4), (uint32_t)(mu.off_s >> 2), 0u, 0u, (uint32_t)mu.M, (uint32_t)mu.K, 0u, 1.0f};
-        dispatch(p_hc_up[mu.slab_id & 3], &gu, sizeof(gu), ((uint32_t)mu.M + 7u) / 8u);
+        dispatch((mu.fmt == FMT_S8 && p_s8_hc_up.pipe) ? p_s8_hc_up : p_hc_up[mu.slab_id & 3], &gu, sizeof(gu), ((uint32_t)mu.M + 7u) / 8u);
         barrier();
         HcPC h2{2u, 1u, H, (uint32_t)C.n_hc, R, R, model.output_hc_norm_off, C.rms_norm_eps, inv_nhc};
         dispatch(p_hc_ops_attn, &h2, sizeof(h2), (H + 255u) / 256u);

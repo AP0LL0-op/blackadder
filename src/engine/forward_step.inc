@@ -78,6 +78,11 @@
             GemvS4PC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2), 0, 0, (uint32_t)m.M, (uint32_t)m.K, 0, 1.0f};
             dispatch(sl[m.slab_id & 3], &pc, sizeof(pc), ((uint32_t)m.M + 7u) / 8u);
         };
+        auto emit_w = [&](const VkPipe* sl, const VkPipe& s8p, const S4Matrix& m) {
+            GemvS4PC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2), 0, 0, (uint32_t)m.M, (uint32_t)m.K, 0, 1.0f};
+            const VkPipe& pp = (m.fmt == FMT_S8 && s8p.pipe) ? s8p : sl[m.slab_id & 3];
+            dispatch(pp, &pc, sizeof(pc), ((uint32_t)m.M + 7u) / 8u);
+        };
         struct HcPC  { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
         struct PlePC { uint32_t mode, B, H, n_hc, pos0, kern, dil, nk, nq, nc, cw; float eps; uint32_t save; };
         struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
@@ -88,13 +93,13 @@
             dispatch2d(p_hc_ops_attn, &h0, sizeof(h0), (uint32_t)C.n_hc, 1u);
             barrier();
             GemvS4PC gd{(uint32_t)(m_dn.off_q >> 4), (uint32_t)(m_dn.off_s >> 2), 0u, 0u, (uint32_t)m_dn.M, (uint32_t)m_dn.K, 0u, inv_nhc};
-            dispatch(p_hc_dn[m_dn.slab_id & 3], &gd, sizeof(gd), ((uint32_t)m_dn.M + 7u) / 8u);
+            dispatch((m_dn.fmt == FMT_S8 && p_s8_hc_dn.pipe) ? p_s8_hc_dn : p_hc_dn[m_dn.slab_id & 3], &gd, sizeof(gd), ((uint32_t)m_dn.M + 7u) / 8u);
             barrier();
             HcPC h1{1u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
             dispatch(p_hc_ops_attn, &h1, sizeof(h1), ((uint32_t)C.hc_low_rank + 255u) / 256u);
             barrier();
             GemvS4PC gu{(uint32_t)(m_up.off_q >> 4), (uint32_t)(m_up.off_s >> 2), 0u, 0u, (uint32_t)m_up.M, (uint32_t)m_up.K, 0u, 1.0f};
-            dispatch(p_hc_up[m_up.slab_id & 3], &gu, sizeof(gu), ((uint32_t)m_up.M + 7u) / 8u);
+            dispatch((m_up.fmt == FMT_S8 && p_s8_hc_up.pipe) ? p_s8_hc_up : p_hc_up[m_up.slab_id & 3], &gu, sizeof(gu), ((uint32_t)m_up.M + 7u) / 8u);
             barrier();
             HcPC h2{2u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
             dispatch(p_hc_ops_attn, &h2, sizeof(h2), ((uint32_t)H + 255u) / 256u);
@@ -152,8 +157,8 @@
                     dump_gpu("L1_pre_ple_hc", b_hc_x, (size_t)C.hc_width());
                     dump_gpu("L1_ple_emb", b_ple_emb, (size_t)C.ple_num_heads * (size_t)C.ple_dim);
                 }
-                emit_s4(p_ple_k, L.ple_key);
-                emit_s4(p_ple_v, L.ple_value);
+                emit_w(p_ple_k, p_s8_ple_k, L.ple_key);
+                emit_w(p_ple_v, p_s8_ple_v, L.ple_value);
                 barrier();
                 if (do_dump) {
                     dump_gpu("L1_ple_k", b_ple_k, (size_t)C.hc_width());
@@ -187,8 +192,8 @@
             xn_ready = false;
 
             if (L.is_lin) {
-                emit_s4(p_sl_qkv, L.wqkv);
-                emit_s4(p_sl_z,   L.wz);
+                emit_w(p_sl_qkv, p_s8_qkv, L.wqkv);
+                emit_w(p_sl_z,   p_s8_z,   L.wz);
                 barrier();
                 struct ConvPC { uint32_t w, st, C; } cpc{
                     L.conv1d_off, (uint32_t)(L.lin_idx * lin_c * C.lin_conv), lin_c
@@ -210,10 +215,10 @@
                     std::snprintf(t, sizeof(t), "L%d_dn_aout", li);
                     dump_gpu(t, b_aout, (size_t)(C.lin_nv * C.lin_vd));
                 }
-                emit_s4(p_sl_o, L.wout);
+                emit_w(p_sl_o, p_s8_o, L.wout);
             } else {
                 if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
-                    emit_s4(p_idx_k, L.idx_k);
+                    emit_w(p_idx_k, p_s8_idx_k, L.idx_k);
                     barrier();
                     uint32_t fi = (uint32_t)layer_to_full_idx[li];
                     uint32_t n_comp = ((uint32_t)pos + 1u) / (uint32_t)std::max(1, C.indexer_compress_ratio);
@@ -228,9 +233,9 @@
                         fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: dense attn active until M2 attn_gqa sparse hook is merged.\n", pos, C.indexer_top_k);
                     }
                 }
-                emit_s4(p_sl_q, L.wq);
-                emit_s4(p_sl_k, L.wk);
-                if (!L.k_eq_v) emit_s4(p_sl_v, L.wv);
+                emit_w(p_sl_q, p_s8_q, L.wq);
+                emit_w(p_sl_k, p_s8_k, L.wk);
+                if (!L.k_eq_v) emit_w(p_sl_v, p_s8_v, L.wv);
                 barrier();
                 uint32_t lhd  = (uint32_t)(L.head_dim > 0 ? L.head_dim : C.head_dim);
                 uint32_t lnkv = (uint32_t)(L.n_kv > 0 ? L.n_kv : C.num_key_value_heads);
@@ -288,7 +293,7 @@
                     dump_gpu("L3_qrot", b_qrot, (size_t)C.num_attention_heads * lhd);
                     dump_gpu("L3_aout", b_aout, (size_t)C.num_attention_heads * lhd);
                 }
-                emit_s4(p_sl_o, L.wo);
+                emit_w(p_sl_o, p_s8_o, L.wo);
             }
             barrier();
             if (do_dump && (li == 0 || li == 1 || li == 3 || li == 39)) {
@@ -323,13 +328,13 @@
                 VkBufferCopy c_xn{0, 0, (VkDeviceSize)H * 4};
                 vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_xn);
                 if (L.has_shared_expert) {
-                    emit_s4(p_sl_g, L.wgate);
-                    emit_s4(p_sl_u, L.wup);
+                    emit_w(p_sl_g, p_s8_g, L.wgate);
+                    emit_w(p_sl_u, p_s8_u, L.wup);
                     barrier();
                     VecPC vsw{act_mode, (uint32_t)C.shared_expert_intermediate_size, 1.0f, 0};
                     dispatch(p_swiglu, &vsw, sizeof(vsw), ((uint32_t)C.shared_expert_intermediate_size + 255u) / 256u);
                     barrier();
-                    emit_s4(p_sl_d, L.wdown);
+                    emit_w(p_sl_d, p_s8_d, L.wdown);
                 }
                 submit_and_wait();
 

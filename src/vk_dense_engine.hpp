@@ -70,7 +70,7 @@ public:
     }
 
     // GPU buffers (4-bit S4 + 3-Tier GPU 2-bit OLS!)
-    VkBuf b_slab0, b_slab1, b_slab2, b_slab3, b_slab_s2, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;
+    VkBuf b_slab0, b_slab1, b_slab2, b_slab3, b_slab_s2, b_slab_s8{}, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;
     VkBuf b_x, b_xn, b_q, b_k, b_v, b_qrot, b_qkv, b_qkv_act, b_z;
     VkBuf b_aout, b_sub, b_gate, b_up, b_h, b_io, b_rb, b_simhash, b_attn_split;
     // True Parallel Batched Vulkan GEMM buffers (B = 1..16, ~4 MB total VRAM!)
@@ -109,6 +109,12 @@ public:
     VkPipe p_hc_dn[4]{}, p_hc_up[4]{}, p_hc_dn_b[4]{}, p_hc_up_b[4]{};
     VkPipe p_ple_k[4]{}, p_ple_v[4]{}, p_ple_k_b[4]{}, p_ple_v_b[4]{}, p_ple_fuse{}, p_ple_fuse_b{};
     VkPipe p_idx_q[4]{}, p_idx_k[4]{}, p_idx_q_b[4]{}, p_idx_k_b[4]{}, p_idx_ops{}, p_idx_ops_b{};
+    // Planar 8-bit S8 pipelines (single b_slab_s8 for Q8_0-class qwen4exp non-expert backbone)
+    VkPipe p_s8_q{}, p_s8_k{}, p_s8_v{}, p_s8_o{}, p_s8_g{}, p_s8_u{}, p_s8_d{}, p_s8_qkv{}, p_s8_z{};
+    VkPipe p_s8_hc_dn{}, p_s8_hc_up{}, p_s8_ple_k{}, p_s8_ple_v{}, p_s8_idx_q{}, p_s8_idx_k{};
+    VkPipe p_bs8_q{}, p_bs8_k{}, p_bs8_v{}, p_bs8_o{}, p_bs8_g{}, p_bs8_u{}, p_bs8_d{}, p_bs8_qkv{}, p_bs8_z{};
+    VkPipe p_bs8_hc_dn{}, p_bs8_hc_up{}, p_bs8_ple_k{}, p_bs8_ple_v{}, p_bs8_idx_q{}, p_bs8_idx_k{};
+    bool s8_active = false;
     // Core ops
     VkPipe p_rmsnorm, p_rmsnorm_sub, p_rmsnorm_f, p_rmsnorm_fb, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;
