@@ -167,14 +167,22 @@ void main() {
     }
 
     // mode == 3u: single-WG (128 threads) exact 4-pass 8-bit MSB radix threshold Top-K
+    // Writes count at sel_p[pc.B] and K unique pool IDs at sel_p[pc.B + 1 .. pc.B + K]
+    // (matches locked #21/#22 attn_gqa_{step,prefill} SelPools ABI!).
     {
+        uint out_base = pc.B;
         uint N = pc.n_complete;
-        uint K = min(pc.top_pools, N);
+        if (N <= pc.top_pools) {
+            if (tid == 0u) sel_p[out_base] = 0u;
+            return;
+        }
+        uint K = pc.top_pools;
         if (tid == 0u) {
             s_cnt[0] = K;   // remaining ranks wanted (1..K-th largest)
             s_cnt[1] = 0u;  // matched prefix value
             s_cnt[2] = 0u;  // strict count
             s_cnt[3] = 0u;  // tie count
+            sel_p[out_base] = K;
         }
         barrier();
 
@@ -219,7 +227,7 @@ void main() {
             uint u = score_to_u32(scores[p]);
             if (u > thr) {
                 uint o = atomicAdd(s_cnt[2], 1u);
-                if (o < K) sel_p[o] = p;
+                if (o < K) sel_p[out_base + 1u + o] = p;
             }
         }
         barrier();
@@ -229,7 +237,7 @@ void main() {
                 uint u = score_to_u32(scores[p]);
                 if (u == thr) {
                     uint o = base_tie + atomicAdd(s_cnt[3], 1u);
-                    if (o < K) sel_p[o] = p;
+                    if (o < K) sel_p[out_base + 1u + o] = p;
                 }
             }
         }

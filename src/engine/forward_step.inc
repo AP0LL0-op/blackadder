@@ -116,74 +116,24 @@
         uint32_t act_mode = C.use_gelu ? 4u : 0u;
         uint32_t lin_c = (uint32_t)(C.lin_nk * C.lin_kd * 2 + C.lin_nv * C.lin_vd);
 
-        static const bool q4_skip_ple      = (std::getenv("OROCHI_SKIP_PLE") != nullptr && std::atoi(std::getenv("OROCHI_SKIP_PLE")) != 0);
-        static const bool q4_dn_untiled    = (std::getenv("OROCHI_DN_UNTILED") != nullptr && std::atoi(std::getenv("OROCHI_DN_UNTILED")) != 0);
-        static const bool q4_dn_silu       = (std::getenv("OROCHI_DN_SILU") != nullptr && std::atoi(std::getenv("OROCHI_DN_SILU")) != 0);
-        static const bool q4_moe_no_shared = (std::getenv("OROCHI_MOE_NO_SHARED") != nullptr && std::atoi(std::getenv("OROCHI_MOE_NO_SHARED")) != 0);
-        static const bool q4_dump          = (std::getenv("OROCHI_DUMP_Q4") != nullptr && std::atoi(std::getenv("OROCHI_DUMP_Q4")) != 0);
-        const bool do_dump = q4_dump && C.has_hc && (pos == 0 || pos == 1 || pos == 92);
-        auto dump_gpu = [&](const char* tag, const VkBuf& buf, size_t nf) {
-            transfer_barrier();
-            size_t copy_n = std::min(nf, (size_t)(b_rb.size / 4ULL));
-            VkBufferCopy cb{0, 0, (VkDeviceSize)copy_n * 4ULL};
-            vkCmdCopyBuffer(cmd, buf.buf, b_rb.buf, 1, &cb);
-            submit_and_wait();
-            const float* p = (const float*)b_rb.mapped;
-            double ss = 0.0; float mx = 0.0f;
-            for (size_t i = 0; i < copy_n; ++i) {
-                float v = p[i];
-                ss += (double)v * v;
-                float av = std::fabs(v);
-                if (av > mx) mx = av;
-            }
-            fprintf(stderr, "[Q4DUMP p=%d] %-18s n=%zu l2=%.5f max=%.5f [%.5f %.5f %.5f %.5f]",
-                    pos, tag, copy_n, std::sqrt(ss), mx,
-                    copy_n > 0 ? p[0] : 0.f, copy_n > 1 ? p[1] : 0.f,
-                    copy_n > 2 ? p[2] : 0.f, copy_n > 3 ? p[3] : 0.f);
-            if (copy_n == 260u) {
-                fprintf(stderr, " inj=[%.5f %.5f %.5f %.5f]", p[256], p[257], p[258], p[259]);
-            }
-            fprintf(stderr, "\n");
-            begin_cmd();
-        };
-        if (do_dump) dump_gpu("embed_hc", b_hc_x, (size_t)C.hc_width());
-
         bool xn_ready = false;
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
 
-            if (C.has_ple && L.has_ple && !q4_skip_ple) {
-                if (do_dump) {
-                    dump_gpu("L1_pre_ple_hc", b_hc_x, (size_t)C.hc_width());
-                    dump_gpu("L1_ple_emb", b_ple_emb, (size_t)C.ple_num_heads * (size_t)C.ple_dim);
-                }
+            if (C.has_ple && L.has_ple) {
                 emit_w(p_ple_k, p_s8_ple_k, L.ple_key);
                 emit_w(p_ple_v, p_s8_ple_v, L.ple_value);
                 barrier();
-                if (do_dump) {
-                    dump_gpu("L1_ple_k", b_ple_k, (size_t)C.hc_width());
-                    dump_gpu("L1_ple_v", b_ple_v, (size_t)H);
-                }
                 PlePC ppc{0u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)pos,
                           (uint32_t)C.ple_conv_kernel, (uint32_t)C.ple_ngram_size,
                           L.ple_norm_key_off, L.ple_norm_query_off, L.ple_norm_conv_off, L.ple_conv1d_off,
                           C.rms_norm_eps, 0u};
                 dispatch(p_ple_fuse, &ppc, sizeof(ppc), (uint32_t)C.n_hc);
                 barrier();
-                if (do_dump) dump_gpu("L1_post_ple_hc", b_hc_x, (size_t)C.hc_width());
             }
 
             if (C.has_hc) {
                 emit_hc_mix_1(L.hc_attn_norm_off, L.hc_attn_down_inject, L.hc_attn_up, hc_lo_str);
-                if (do_dump && (li == 0 || li == 1 || li == 3 || li == 39)) {
-                    char t[32];
-                    std::snprintf(t, sizeof(t), "L%d_hc_a_inj", li);
-                    dump_gpu(t, b_hc_lo_inj, (size_t)hc_lo_str);
-                    std::snprintf(t, sizeof(t), "L%d_hc_a_gate", li);
-                    dump_gpu(t, b_hc_gate, (size_t)C.hc_width());
-                    std::snprintf(t, sizeof(t), "L%d_hc_a_xn", li);
-                    dump_gpu(t, b_xn, (size_t)H);
-                }
             } else if (!xn_ready) {
                 RmsFusedPC r1{0u, (uint32_t)H, 0u, L.in_ln_off, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
                 dispatch(p_rmsnorm_f, &r1, sizeof(r1), 1);
@@ -200,9 +150,7 @@
                 };
                 dispatch(p_conv1d, &cpc, sizeof(cpc), (lin_c + 255u) / 256u);
                 barrier();
-                uint32_t dn_nk = (uint32_t)C.lin_nk
-                               | ((C.deltanet_tiled_v && !q4_dn_untiled) ? 0x80000000u : 0u)
-                               | ((C.has_hc && !q4_dn_silu) ? 0x40000000u : 0u);
+                uint32_t dn_nk = (uint32_t)C.lin_nk | (C.deltanet_tiled_v ? 0x80000000u : 0u) | (C.has_hc ? 0x40000000u : 0u);
                 struct DnPC { uint32_t li, nk, nv, H, al, dt, nw, ia, ib; float eps, qsc; } dpc{
                     (uint32_t)L.lin_idx, dn_nk, (uint32_t)C.lin_nv, (uint32_t)H,
                     L.alog_off, L.dt_bias_off, L.lin_norm_off, L.in_a_off, L.in_b_off,
@@ -210,27 +158,42 @@
                 };
                 dispatch(p_deltanet, &dpc, sizeof(dpc), (uint32_t)C.lin_nv);
                 barrier();
-                if (do_dump && (li == 0 || li == 1)) {
-                    char t[32];
-                    std::snprintf(t, sizeof(t), "L%d_dn_aout", li);
-                    dump_gpu(t, b_aout, (size_t)(C.lin_nv * C.lin_vd));
-                }
                 emit_w(p_sl_o, p_s8_o, L.wout);
             } else {
                 if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
                     emit_w(p_idx_k, p_s8_idx_k, L.idx_k);
                     barrier();
                     uint32_t fi = (uint32_t)layer_to_full_idx[li];
-                    uint32_t n_comp = ((uint32_t)pos + 1u) / (uint32_t)std::max(1, C.indexer_compress_ratio);
+                    uint32_t kpool = (uint32_t)std::max(1, C.indexer_compress_ratio);
+                    uint32_t idim = (uint32_t)C.indexer_key_length;
+                    uint32_t inh = (uint32_t)C.indexer_head_count;
+                    uint32_t lrd_i = (uint32_t)C.layer_rot_dim(li);
+                    float l_th_i = C.layer_rope_theta(li);
+                    uint32_t n_comp = ((uint32_t)pos + 1u) / kpool;
                     IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 1u,
-                              (uint32_t)C.indexer_key_length, (uint32_t)C.indexer_head_count,
-                              (uint32_t)C.layer_rot_dim(li), (uint32_t)C.indexer_compress_ratio,
+                              idim, inh, lrd_i, kpool,
                               n_comp, (uint32_t)idx_top_pools, L.idx_k_norm_off, L.idx_q_norm_off,
-                              C.rms_norm_eps, C.layer_rope_theta(li), 1.0f / std::sqrt((float)C.indexer_key_length)};
+                              C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
                     dispatch(p_idx_ops, &ipc, sizeof(ipc), 1u);
-                    if (pos >= C.indexer_top_k && !idx_dense_warned) {
-                        idx_dense_warned = true;
-                        fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: dense attn active until M2 attn_gqa sparse hook is merged.\n", pos, C.indexer_top_k);
+                    if (n_comp > (uint32_t)idx_top_pools) {
+                        emit_w(p_idx_q, p_s8_idx_q, L.idx_q);
+                        barrier();
+                        IdxPC ipc1{1u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 0u,
+                                   idim, inh, lrd_i, kpool, n_comp, (uint32_t)idx_top_pools,
+                                   L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
+                        dispatch(p_idx_ops, &ipc1, sizeof(ipc1), inh);
+                        barrier();
+                        IdxPC ipc2 = ipc1; ipc2.mode = 2u;
+                        dispatch(p_idx_ops, &ipc2, sizeof(ipc2), (n_comp + 3u) / 4u);
+                        barrier();
+                        // mode 3 writes cnt=top_pools at sel_p[0] and unique pool IDs at sel_p[1..top_pools]
+                        // Ready for @cold-eyes M2 hook: flags |= 128u, recall_base = 1u, recall_len = idx_top_pools
+                        IdxPC ipc3 = ipc1; ipc3.mode = 3u; ipc3.B = 0u;
+                        dispatch(p_idx_ops, &ipc3, sizeof(ipc3), 1u);
+                        if (!idx_dense_warned) {
+                            idx_dense_warned = true;
+                            fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: b_idx_sel populated; dense attn active until M2 attn_gqa sparse hook is merged.\n", pos, C.indexer_top_k);
+                        }
                     }
                 }
                 emit_w(p_sl_q, p_s8_q, L.wq);
@@ -289,27 +252,13 @@
                     dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads);
                 }
                 barrier();
-                if (do_dump && li == 3) {
-                    dump_gpu("L3_qrot", b_qrot, (size_t)C.num_attention_heads * lhd);
-                    dump_gpu("L3_aout", b_aout, (size_t)C.num_attention_heads * lhd);
-                }
                 emit_w(p_sl_o, p_s8_o, L.wo);
             }
             barrier();
-            if (do_dump && (li == 0 || li == 1 || li == 3 || li == 39)) {
-                char t[32];
-                std::snprintf(t, sizeof(t), "L%d_attn_sub", li);
-                dump_gpu(t, b_sub, (size_t)H);
-            }
             VecPC va{1, (uint32_t)H, 1.0f, 0};
             if (C.has_hc) {
                 emit_hc_combine_1(p_hc_ops_attn, hc_lo_str);
                 emit_hc_mix_1(L.hc_ffn_norm_off, L.hc_ffn_down_inject, L.hc_ffn_up, hc_lo_str);
-                if (do_dump && (li == 0 || li == 1 || li == 3 || li == 39)) {
-                    char t[32];
-                    std::snprintf(t, sizeof(t), "L%d_hc_f_xn", li);
-                    dump_gpu(t, b_xn, (size_t)H);
-                }
             } else if (L.has_post_norms) {
                 RmsFusedPC rpa{2u, (uint32_t)H, L.post_ln_off, L.pre_ff_ln_off, post_eps, C.rms_norm_eps, 1.0f, opw};
                 dispatch(p_rmsnorm_f, &rpa, sizeof(rpa), 1);
@@ -407,7 +356,7 @@
                     dispatch(p_ered, &ver, sizeof(ver), ((uint32_t)H + 255u) / 256u);
                     barrier();
                 }
-                if (L.has_shared_expert && !q4_moe_no_shared) {
+                if (L.has_shared_expert) {
                     VecPC vsh{1, (uint32_t)H, sh_scale, 0};
                     dispatch(p_add_sub, &vsh, sizeof(vsh), ((uint32_t)H + 255u) / 256u);
                 }
@@ -426,28 +375,8 @@
                     dispatch(p_add_io, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
                     barrier();
                 }
-                if (do_dump && (li == 0 || li == 1 || li == 3 || li == 39)) {
-                    if (li == 0) {
-                        fprintf(stderr, "[Q4DUMP p=%d] L0_router sh=%.5f top8=", pos, sh_scale);
-                        for (int k = 0; k < TK; ++k) {
-                            int e = sc_e[k].second;
-                            float raw_w = C.use_sigmoid_router ? sig_raw[e] : sc_e[k].first;
-                            float wt = (C.norm_topk_prob ? (float)((double)raw_w / std::max(1e-12, top_sum)) : raw_w) * C.routed_scaling_factor;
-                            fprintf(stderr, "(%d:%.4f%s) ", e, wt, exp_slot[li][e] >= 0 ? "G" : "C");
-                        }
-                        fprintf(stderr, "\n");
-                    }
-                    char t[32];
-                    std::snprintf(t, sizeof(t), "L%d_moe_x", li);
-                    dump_gpu(t, b_x, (size_t)H);
-                }
                 if (C.has_hc) {
                     emit_hc_combine_1(p_hc_ops_moe, hc_lo_str);
-                    if (do_dump && (li == 0 || li == 1 || li == 3 || li == 39)) {
-                        char t[32];
-                        std::snprintf(t, sizeof(t), "L%d_post_hc", li);
-                        dump_gpu(t, b_hc_x, (size_t)C.hc_width());
-                    }
                 }
             } else if (L.mlp_on_gpu && L.gpu_exp_slab == 3) {
                 if (in_spec_draft && !probe_prompt_hm && !draft_skip_mlp_mask.empty() && draft_skip_mlp_mask[li]) {
@@ -912,16 +841,6 @@
             }
         }
         if (skip_lm) {
-            if (do_dump) {
-                emit_output_hc_to_xn();
-                dump_gpu("out_hc_xn", b_xn, (size_t)H);
-                ORO_VK_CHECK(vkEndCommandBuffer(cmd));
-                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-                ORO_VK_CHECK(vkResetFences(dev, 1, &sync_fence));
-                ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, sync_fence));
-                ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
-                return 0;
-            }
             submit_and_wait();
             return 0;
         }

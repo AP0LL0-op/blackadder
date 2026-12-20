@@ -1272,6 +1272,8 @@
                 if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
                     uint32_t fi = (uint32_t)layer_to_full_idx[li];
                     uint32_t idim = (uint32_t)C.indexer_key_length;
+                    uint32_t inh  = (uint32_t)C.indexer_head_count;
+                    uint32_t kpool = (uint32_t)std::max(1, C.indexer_compress_ratio);
                     GemmBatchPC pk{(uint32_t)(L.idx_k.off_q >> 4), (uint32_t)(L.idx_k.off_s >> 2),
                                    (uint32_t)(H >> 2), idim, (uint32_t)L.idx_k.M, (uint32_t)L.idx_k.K, (uint32_t)B, 1.0f};
                     dispatch2d((L.idx_k.fmt == FMT_S8 && p_bs8_idx_k.pipe) ? p_bs8_idx_k : p_idx_k_b[L.idx_k.slab_id & 3], &pk, sizeof(pk), ((uint32_t)L.idx_k.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
@@ -1283,15 +1285,48 @@
                     } else {
                         barrier();
                     }
-                    uint32_t n_comp = ((uint32_t)(pos0 + B)) / (uint32_t)std::max(1, C.indexer_compress_ratio);
+                    uint32_t n_comp = ((uint32_t)(pos0 + B)) / kpool;
                     IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos0, (uint32_t)B,
-                              idim, (uint32_t)C.indexer_head_count, lrd, (uint32_t)C.indexer_compress_ratio,
+                              idim, inh, lrd, kpool,
                               n_comp, (uint32_t)idx_top_pools, L.idx_k_norm_off, L.idx_q_norm_off,
                               C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim)};
                     dispatch(p_idx_ops_b, &ipc, sizeof(ipc), 1u);
-                    if (pos0 + B > C.indexer_top_k && !idx_dense_warned) {
-                        idx_dense_warned = true;
-                        fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: dense attn active until M2 attn_gqa sparse hook is merged.\n", pos0 + B - 1, C.indexer_top_k);
+                    if (n_comp > (uint32_t)idx_top_pools) {
+                        barrier();
+                        GemmBatchPC pq{(uint32_t)(L.idx_q.off_q >> 4), (uint32_t)(L.idx_q.off_s >> 2),
+                                       (uint32_t)(H >> 2), inh * idim, (uint32_t)L.idx_q.M, (uint32_t)L.idx_q.K, (uint32_t)B, 1.0f};
+                        dispatch2d((L.idx_q.fmt == FMT_S8 && p_bs8_idx_q.pipe) ? p_bs8_idx_q : p_idx_q_b[L.idx_q.slab_id & 3],
+                                   &pq, sizeof(pq), ((uint32_t)L.idx_q.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                        barrier();
+                        // Populate b_idx_sel[b * (1 + top_pools) ..] strictly causally per token b
+                        // Ready for @cold-eyes M2 hook: flags |= 128u, qsa_sel_stride = 1u + idx_top_pools
+                        const uint32_t qsa_stride = 1u + (uint32_t)idx_top_pools;
+                        for (int b = 0; b < B; ++b) {
+                            uint32_t pb = (uint32_t)(pos0 + b);
+                            uint32_t n_comp_b = (pb + 1u) / kpool;
+                            if (n_comp_b <= (uint32_t)idx_top_pools) {
+                                IdxPC ipc3{3u, fi, (uint32_t)idx_max_pools, pb, (uint32_t)b * qsa_stride,
+                                           idim, inh, lrd, kpool, n_comp_b, (uint32_t)idx_top_pools,
+                                           L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim)};
+                                dispatch(p_idx_ops_b, &ipc3, sizeof(ipc3), 1u);
+                            } else {
+                                IdxPC ipc1{1u, fi, (uint32_t)idx_max_pools, pb, (uint32_t)b,
+                                           idim, inh, lrd, kpool, n_comp_b, (uint32_t)idx_top_pools,
+                                           L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim)};
+                                dispatch(p_idx_ops_b, &ipc1, sizeof(ipc1), inh);
+                                barrier();
+                                IdxPC ipc2 = ipc1; ipc2.mode = 2u;
+                                dispatch(p_idx_ops_b, &ipc2, sizeof(ipc2), (n_comp_b + 3u) / 4u);
+                                barrier();
+                                IdxPC ipc3 = ipc1; ipc3.mode = 3u; ipc3.B = (uint32_t)b * qsa_stride;
+                                dispatch(p_idx_ops_b, &ipc3, sizeof(ipc3), 1u);
+                                barrier();
+                            }
+                        }
+                        if (!idx_dense_warned) {
+                            idx_dense_warned = true;
+                            fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: b_idx_sel populated; dense attn active until M2 attn_gqa sparse hook is merged.\n", pos0 + B - 1, C.indexer_top_k);
+                        }
                     }
                 }
                 quant_in(p_qx_xn, (uint32_t)H, (uint32_t)H);
