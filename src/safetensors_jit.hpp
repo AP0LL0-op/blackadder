@@ -730,6 +730,10 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     bool is_v8 = (std::memcmp(h.magic, "OROCHI8", 7) == 0);
     bool is_v9 = (std::memcmp(h.magic, "OROCHI9", 7) == 0);
     if (!is_v5 && !is_v6 && !is_v8 && !is_v9) { std::fclose(f); return false; }
+    if (!is_v9 && (out.cfg.has_hc || out.cfg.has_ple || out.cfg.has_sparse_indexer)) {
+        std::fclose(f);
+        return false;
+    }
     (void)is_v7;
     if (!is_v8 && !is_v9) {
         // Older v5/v6 header was 16 bytes shorter (no n_gpu2/n_gpu3); rewind 16 bytes!
