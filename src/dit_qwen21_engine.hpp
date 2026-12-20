@@ -381,7 +381,64 @@ static inline std::vector<uint8_t> qwen21_encode_png_rgba(int w, int h, const ui
     return png;
 }
 
-// Load PNG/JPG/BMP/etc via vendored stb_image.h and bilinearly resize to exact (dst_w, dst_h) RGBA
+static inline void qwen21_resize_rgba_bilinear(const unsigned char* src, int sw, int sh,
+                                               int dst_w, int dst_h, std::vector<uint8_t>& out_rgba) {
+    out_rgba.resize((size_t)dst_w * (size_t)dst_h * 4u);
+    if (sw == dst_w && sh == dst_h) {
+        std::memcpy(out_rgba.data(), src, out_rgba.size());
+        return;
+    }
+    for (int y = 0; y < dst_h; ++y) {
+        float fy = (((float)y + 0.5f) * (float)sh / (float)dst_h) - 0.5f;
+        fy = std::max(0.0f, std::min((float)(sh - 1), fy));
+        int y0 = (int)std::floor(fy);
+        int y1 = std::min(sh - 1, y0 + 1);
+        float wy = fy - (float)y0;
+        for (int x = 0; x < dst_w; ++x) {
+            float fx = (((float)x + 0.5f) * (float)sw / (float)dst_w) - 0.5f;
+            fx = std::max(0.0f, std::min((float)(sw - 1), fx));
+            int x0 = (int)std::floor(fx);
+            int x1 = std::min(sw - 1, x0 + 1);
+            float wx = fx - (float)x0;
+            for (int c = 0; c < 4; ++c) {
+                float v00 = (float)src[((size_t)y0 * (size_t)sw + (size_t)x0) * 4u + (size_t)c];
+                float v01 = (float)src[((size_t)y0 * (size_t)sw + (size_t)x1) * 4u + (size_t)c];
+                float v10 = (float)src[((size_t)y1 * (size_t)sw + (size_t)x0) * 4u + (size_t)c];
+                float v11 = (float)src[((size_t)y1 * (size_t)sw + (size_t)x1) * 4u + (size_t)c];
+                float v0 = v00 + (v01 - v00) * wx;
+                float v1 = v10 + (v11 - v10) * wx;
+                float v = v0 + (v1 - v0) * wy;
+                out_rgba[((size_t)y * (size_t)dst_w + (size_t)x) * 4u + (size_t)c] =
+                    (uint8_t)std::max(0, std::min(255, (int)std::lround(v)));
+            }
+        }
+    }
+}
+
+// Decode encoded image bytes in memory (used by HTTP data:image/...;base64,... — never touches filesystem!)
+static inline bool qwen21_load_image_rgba_mem(const uint8_t* bytes, size_t len, int dst_w, int dst_h,
+                                              std::vector<uint8_t>& out_rgba, std::string& out_err) {
+    if (!bytes || len == 0 || len > (64ULL << 20)) {
+        out_err = "Invalid reference image buffer size";
+        return false;
+    }
+    int sw = 0, sh = 0, comp = 0;
+    unsigned char* src = stbi_load_from_memory(bytes, (int)len, &sw, &sh, &comp, 4);
+    if (!src || sw <= 0 || sh <= 0) {
+        out_err = "Failed decoding reference image from memory";
+        if (src) stbi_image_free(src);
+        return false;
+    }
+    if (dst_w <= 0 || dst_h <= 0) {
+        dst_w = std::max(32, ((sw + 16) / 32) * 32);
+        dst_h = std::max(32, ((sh + 16) / 32) * 32);
+    }
+    qwen21_resize_rgba_bilinear(src, sw, sh, dst_w, dst_h, out_rgba);
+    stbi_image_free(src);
+    return true;
+}
+
+// Load PNG/JPG/BMP/etc from CLI path via vendored stb_image.h and bilinearly resize to exact (dst_w, dst_h) RGBA
 static inline bool qwen21_load_image_rgba(const std::string& path, int dst_w, int dst_h,
                                           std::vector<uint8_t>& out_rgba, std::string& out_err) {
     int sw = 0, sh = 0, comp = 0;
@@ -395,36 +452,7 @@ static inline bool qwen21_load_image_rgba(const std::string& path, int dst_w, in
         dst_w = std::max(32, ((sw + 16) / 32) * 32);
         dst_h = std::max(32, ((sh + 16) / 32) * 32);
     }
-    out_rgba.resize((size_t)dst_w * (size_t)dst_h * 4u);
-    if (sw == dst_w && sh == dst_h) {
-        std::memcpy(out_rgba.data(), src, out_rgba.size());
-    } else {
-        for (int y = 0; y < dst_h; ++y) {
-            float fy = (((float)y + 0.5f) * (float)sh / (float)dst_h) - 0.5f;
-            fy = std::max(0.0f, std::min((float)(sh - 1), fy));
-            int y0 = (int)std::floor(fy);
-            int y1 = std::min(sh - 1, y0 + 1);
-            float wy = fy - (float)y0;
-            for (int x = 0; x < dst_w; ++x) {
-                float fx = (((float)x + 0.5f) * (float)sw / (float)dst_w) - 0.5f;
-                fx = std::max(0.0f, std::min((float)(sw - 1), fx));
-                int x0 = (int)std::floor(fx);
-                int x1 = std::min(sw - 1, x0 + 1);
-                float wx = fx - (float)x0;
-                for (int c = 0; c < 4; ++c) {
-                    float v00 = (float)src[((size_t)y0 * (size_t)sw + (size_t)x0) * 4u + (size_t)c];
-                    float v01 = (float)src[((size_t)y0 * (size_t)sw + (size_t)x1) * 4u + (size_t)c];
-                    float v10 = (float)src[((size_t)y1 * (size_t)sw + (size_t)x0) * 4u + (size_t)c];
-                    float v11 = (float)src[((size_t)y1 * (size_t)sw + (size_t)x1) * 4u + (size_t)c];
-                    float v0 = v00 + (v01 - v00) * wx;
-                    float v1 = v10 + (v11 - v10) * wx;
-                    float v = v0 + (v1 - v0) * wy;
-                    out_rgba[((size_t)y * (size_t)dst_w + (size_t)x) * 4u + (size_t)c] =
-                        (uint8_t)std::max(0, std::min(255, (int)std::lround(v)));
-                }
-            }
-        }
-    }
+    qwen21_resize_rgba_bilinear(src, sw, sh, dst_w, dst_h, out_rgba);
     stbi_image_free(src);
     return true;
 }

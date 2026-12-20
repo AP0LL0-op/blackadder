@@ -247,7 +247,7 @@ int main() {
         std::remove(tmp_st.c_str());
     }
 
-    // 10. PNG RGBA & RGB encoder sanity
+    // 10. PNG RGBA & RGB encoder sanity + in-memory decode round-trip
     {
         uint8_t px[4 * 4 * 4]{};
         for (size_t i = 0; i < 16; ++i) { px[i * 4] = 10; px[i * 4 + 1] = 200; px[i * 4 + 2] = 90; px[i * 4 + 3] = 128; }
@@ -255,6 +255,10 @@ int main() {
         auto p_rgba = qwen21_encode_png_rgba(4, 4, px, true);
         check(p_rgb.size() > 33 && p_rgb[25] == 2, "RGB PNG color type == 2");
         check(p_rgba.size() > p_rgb.size() && p_rgba[25] == 6, "RGBA PNG color type == 6");
+        std::vector<uint8_t> dec;
+        std::string derr;
+        check(qwen21_load_image_rgba_mem(p_rgba.data(), p_rgba.size(), 4, 4, dec, derr), "in-memory RGBA PNG decode");
+        check(dec.size() == 64 && dec[0] == 10 && dec[1] == 200 && dec[2] == 90 && dec[3] == 128, "in-memory RGBA pixel exact");
     }
 
     std::printf("[PASS] test_qwen21_dit: %d/%d checks passed\n", g_checks, g_checks);

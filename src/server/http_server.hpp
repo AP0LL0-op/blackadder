@@ -727,7 +727,8 @@ struct ZImageRequest {
     // [v2.1-qwen-image] Optional Qwen-Image-2.1 controls
     std::string neg_prompt;
     std::string mmproj_path;
-    std::vector<std::string> ref_paths;
+    std::vector<std::string> ref_paths;                // CLI-only local file paths
+    std::vector<std::vector<uint8_t>> ref_encoded_mem; // HTTP-safe in-memory decoded data:image/* bytes
     float cfg = -1.0f;          // < 0 -> auto (4.0 for Qwen-Image-2.1, 1.0 for Z-Image-Turbo)
     float strength = 0.75f;     // latent img2img strength when --ref is used without --mmproj
     bool steps_explicit = false;
@@ -778,8 +779,17 @@ static inline ZImageResult run_qwen21_pipeline(const ZImageRequest& req) {
     const bool do_cfg = (std::fabs(cfg_scale - 1.0f) > 1e-4f);
     res.cfg_used = cfg_scale;
 
-    // Preload reference images (if any) on CPU before spinning up GPU stages
+    // Preload reference images (CLI paths OR HTTP in-memory data:image/* bytes) before spinning up GPU stages
     std::vector<std::vector<uint8_t>> ref_rgba_list;
+    for (const auto& bytes : req.ref_encoded_mem) {
+        std::vector<uint8_t> rgba;
+        std::string rerr;
+        if (!qwen21_load_image_rgba_mem(bytes.data(), bytes.size(), req.width, req.height, rgba, rerr)) {
+            res.error = rerr;
+            return res;
+        }
+        ref_rgba_list.push_back(std::move(rgba));
+    }
     for (const auto& rp : req.ref_paths) {
         std::vector<uint8_t> rgba;
         std::string rerr;
@@ -940,7 +950,7 @@ static inline ZImageResult run_qwen21_pipeline(const ZImageRequest& req) {
         std::vector<uint8_t> rgba;
         int out_w = 0, out_h = 0;
         double dms = 0.0;
-        bool ok_vae = vae.decode(latent.data(), req.height / 16, req.width / 16, rgba, out_w, out_h, &dms);
+        bool ok_vae = vae.decode(latent, req.height / 16, req.width / 16, rgba, out_w, out_h, &dms);
         res.vae_ms += dms;
         res.peak_vram_gib = std::max(res.peak_vram_gib, img_eng->vram_used_gib);
         vae.destroy();
@@ -1953,13 +1963,34 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             if (parse_json_bool_field(body_str, "no_prefix_cache", no_pc) && no_pc) ireq.use_prefix_cache = false;
             bool pc_en = true;
             if (parse_json_bool_field(body_str, "prefix_cache", pc_en)) ireq.use_prefix_cache = pc_en;
-            parse_json_string_field(body_str, "mmproj", ireq.mmproj_path);
-            if (ireq.mmproj_path.empty()) ireq.mmproj_path = cfg.mmproj_path;
-            parse_json_string_array_field(body_str, "ref_images", ireq.ref_paths, 4);
-            if (ireq.ref_paths.empty()) {
+            ireq.mmproj_path = cfg.mmproj_path; // never accept server filesystem paths from HTTP JSON
+            std::vector<std::string> raw_refs;
+            parse_json_string_array_field(body_str, "ref_images", raw_refs, 4);
+            if (raw_refs.empty()) {
                 std::string single_ref;
                 if (parse_json_string_field(body_str, "ref", single_ref) && !single_ref.empty())
-                    ireq.ref_paths.push_back(single_ref);
+                    raw_refs.push_back(single_ref);
+            }
+            bool bad_ref = false;
+            std::string ref_err;
+            for (const auto& uri : raw_refs) {
+                std::vector<uint8_t> img_bytes;
+                std::string mime;
+                if (!vision::parse_data_image_uri(uri, img_bytes, mime, ref_err)) {
+                    bad_ref = true;
+                    break;
+                }
+                if (mime != "image/png" && mime != "image/jpeg" && mime != "image/jpg" &&
+                    mime != "image/webp" && mime != "image/gif") {
+                    ref_err = "Unsupported ref image MIME type (allowed: png, jpeg, webp, gif)";
+                    bad_ref = true;
+                    break;
+                }
+                ireq.ref_encoded_mem.push_back(std::move(img_bytes));
+            }
+            if (bad_ref) {
+                reply_http(400, "{\"error\":{\"message\":\"" + json_escape(ref_err) + "\",\"type\":\"invalid_request_error\"}}");
+                continue;
             }
             std::lock_guard<std::mutex> lk(gpu_mu);
             ZImageResult ires = run_z_image_pipeline(ireq);

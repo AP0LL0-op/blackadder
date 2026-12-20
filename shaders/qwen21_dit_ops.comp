@@ -102,7 +102,7 @@ void main() {
             var += dot(d, d);
         }
         float inv = inversesqrt(block_sum(var, tid) / float(pc.H) + pc.eps);
-        uint s_off = pc.w_off + ((wg < pc.extra) ? hv4 : 0u);
+        uint s_off = pc.w_off + ((wg < pc.extra) ? (4u * hv4) : 0u); // [row 0: 4*H | row 1: 4*H]
         for (uint i = tid; i < hv4; i += 128u) {
             vec4 y = (a4[base + i] - vec4(mean)) * inv;
             b4[base + i] = y * (vec4(1.0) + c4[s_off + i]);
@@ -115,7 +115,7 @@ void main() {
         if (wg >= pc.T) return;
         uint hv4  = pc.H >> 2u;
         uint base = wg * hv4;
-        uint g_off = pc.w_off + ((wg < pc.extra) ? hv4 : 0u);
+        uint g_off = pc.w_off + ((wg < pc.extra) ? (4u * hv4) : 0u); // [row 0: 4*H | row 1: 4*H]
         for (uint i = tid; i < hv4; i += 128u) {
             vec4 g = tanh(clamp(c4[g_off + i], -20.0, 20.0));
             a4[base + i] = fma(b4[base + i], g, a4[base + i]);
