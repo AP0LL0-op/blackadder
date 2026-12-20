@@ -156,6 +156,288 @@ struct DenseLayerWeights {
     int gpu_exp_slab = 0;
     uint64_t gpu_exp_off = 0;
     uint64_t cpu_exp_off = 0;
+
+    // Qwen4-exp Hyper-Connections (per layer when cfg.has_hc == true)
+    uint32_t hc_attn_norm_off = 0, hc_ffn_norm_off = 0;
+    S4Matrix hc_attn_up, hc_attn_down_inject;
+    S4Matrix hc_ffn_up, hc_ffn_down_inject;
+
+    // Qwen4-exp Sparse Attention Indexer (full-attention layers when cfg.has_sparse_indexer == true)
+    bool has_indexer = false;
+    S4Matrix idx_q, idx_k;
+    uint32_t idx_q_norm_off = 0, idx_k_norm_off = 0;
+
+    // Qwen4-exp Per-Layer Embedding fusion (when cfg.is_ple_layer(li) == true)
+    bool has_ple = false;
+    uint32_t ple_conv1d_off = 0, ple_norm_conv_off = 0, ple_norm_key_off = 0, ple_norm_query_off = 0;
+    S4Matrix ple_key, ple_value;
+};
+
+// Move-only RAII read-only mmap accessor for shard-1 per_layer_token_embd.weight (e.g. Qwen4-35B-A3B 10.729 GiB IQ4_NL).
+// Never unpacks shard-1 into RAM; uses MADV_RANDOM / FILE_FLAG_RANDOM_ACCESS and dequantizes only active rows on demand.
+struct PleMmap {
+#ifdef _WIN32
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    HANDLE hMap  = nullptr;
+#else
+    int fd = -1;
+#endif
+    const uint8_t* ptr = nullptr;
+    size_t mapped_bytes = 0;
+    std::string shard_path;
+    uint64_t data_offset = 0;
+    uint64_t total_rows = 0;
+    int ple_dim = 0;
+    size_t row_bytes = 0;
+    uint32_t ggml_type = 0;
+    float scale = 1.0f;
+
+    PleMmap() = default;
+    ~PleMmap() { close(); }
+    PleMmap(const PleMmap&) = delete;
+    PleMmap& operator=(const PleMmap&) = delete;
+    PleMmap(PleMmap&& o) noexcept { *this = std::move(o); }
+    PleMmap& operator=(PleMmap&& o) noexcept {
+        if (this != &o) {
+            close();
+#ifdef _WIN32
+            hFile = o.hFile; hMap = o.hMap;
+            o.hFile = INVALID_HANDLE_VALUE; o.hMap = nullptr;
+#else
+            fd = o.fd; o.fd = -1;
+#endif
+            ptr = o.ptr; o.ptr = nullptr;
+            mapped_bytes = o.mapped_bytes; o.mapped_bytes = 0;
+            shard_path = std::move(o.shard_path);
+            data_offset = o.data_offset; o.data_offset = 0;
+            total_rows = o.total_rows; o.total_rows = 0;
+            ple_dim = o.ple_dim; o.ple_dim = 0;
+            row_bytes = o.row_bytes; o.row_bytes = 0;
+            ggml_type = o.ggml_type; o.ggml_type = 0;
+            scale = o.scale; o.scale = 1.0f;
+        }
+        return *this;
+    }
+
+    bool is_open() const noexcept { return ptr != nullptr && total_rows > 0 && ple_dim > 0 && row_bytes > 0; }
+    bool valid() const noexcept { return is_open(); }
+
+    void close() noexcept {
+#ifdef _WIN32
+        if (ptr) { UnmapViewOfFile(ptr); ptr = nullptr; }
+        if (hMap) { CloseHandle(hMap); hMap = nullptr; }
+        if (hFile != INVALID_HANDLE_VALUE) { CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE; }
+#else
+        if (ptr) { munmap((void*)ptr, mapped_bytes); ptr = nullptr; }
+        if (fd >= 0) { ::close(fd); fd = -1; }
+#endif
+        mapped_bytes = 0;
+        shard_path.clear();
+        data_offset = 0;
+        total_rows = 0;
+        ple_dim = 0;
+        row_bytes = 0;
+        ggml_type = 0;
+        scale = 1.0f;
+    }
+
+    static size_t calc_ple_row_bytes(uint32_t t, int dim) noexcept {
+        if (dim <= 0) return 0;
+        switch (t) {
+            case 0:  return (size_t)dim * 4ULL;                 // F32
+            case 1:  return (size_t)dim * 2ULL;                 // F16
+            case 30: return (size_t)dim * 2ULL;                 // BF16
+            case 8:  return (dim % 32 == 0) ? (size_t)(dim / 32) * 34ULL : 0ULL; // Q8_0
+            case 20: return (dim % 32 == 0) ? (size_t)(dim / 32) * 18ULL : 0ULL; // IQ4_NL
+            default: return 0ULL;
+        }
+    }
+
+    bool open_gguf_shard(const std::string& path, uint64_t data_off, uint64_t rows, int dim,
+                         uint32_t type_id, float emb_scale = 1.0f) {
+        close();
+        size_t rb = calc_ple_row_bytes(type_id, dim);
+        if (rb == 0 || rows == 0) {
+            fprintf(stderr, "[OROCHI PLE ERR] Unsupported PLE type=%u or bad shape [%d, %llu]\n",
+                    type_id, dim, (unsigned long long)rows);
+            return false;
+        }
+        if (rows > (UINT64_MAX - data_off) / (uint64_t)rb) {
+            fprintf(stderr, "[OROCHI PLE ERR] PLE byte size overflow\n");
+            return false;
+        }
+        uint64_t end_off = data_off + rows * (uint64_t)rb;
+#ifdef _WIN32
+        HANDLE hf = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(hf, &li) || (uint64_t)li.QuadPart < end_off) { CloseHandle(hf); return false; }
+        HANDLE hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hm) { CloseHandle(hf); return false; }
+        void* p = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+        if (!p) { CloseHandle(hm); CloseHandle(hf); return false; }
+        hFile = hf; hMap = hm; ptr = (const uint8_t*)p; mapped_bytes = (size_t)li.QuadPart;
+#else
+        int new_fd = ::open(path.c_str(), O_RDONLY);
+        if (new_fd < 0) return false;
+        struct stat st{};
+        if (fstat(new_fd, &st) != 0 || st.st_size <= 0 || (uint64_t)st.st_size < end_off) {
+            ::close(new_fd);
+            return false;
+        }
+        void* p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, new_fd, 0);
+        if (p == MAP_FAILED) { ::close(new_fd); return false; }
+        madvise(p, (size_t)st.st_size, MADV_RANDOM);
+        fd = new_fd; ptr = (const uint8_t*)p; mapped_bytes = (size_t)st.st_size;
+#endif
+        shard_path = path;
+        data_offset = data_off;
+        total_rows = rows;
+        ple_dim = dim;
+        row_bytes = rb;
+        ggml_type = type_id;
+        scale = emb_scale;
+        return true;
+    }
+
+    static inline int32_t ple_eos_id(const ModelConfig& cfg) noexcept {
+        return (cfg.ple_eos_token_id >= 0) ? cfg.ple_eos_token_id : cfg.pad_token_id;
+    }
+    static inline int32_t ple_img_id(const ModelConfig& cfg) noexcept {
+        return (cfg.image_token_id > 0) ? cfg.image_token_id : ple_eos_id(cfg);
+    }
+    bool is_reset_token(int32_t tok_id, const ModelConfig& cfg) const noexcept {
+        int32_t eos = ple_eos_id(cfg);
+        return tok_id < 0 || (eos >= 0 && tok_id == eos);
+    }
+
+    void compute_head_rows(const int* tok_ids, int seq_len, int pos, int boundary_start,
+                           const ModelConfig& cfg, uint64_t* out_rows) const noexcept {
+        const int n_gram = cfg.ple_ngram_size;
+        const int per_gram = cfg.ple_heads_per_ngram;
+        const int32_t eos = ple_eos_id(cfg);
+        const int32_t img = ple_img_id(cfg);
+        const int bstart = std::max(0, boundary_start);
+
+        uint64_t ctx[8]; // LLAMA_MAX_PLE_NGRAM <= 8
+        const int32_t cur = (tok_ids && pos >= 0 && pos < seq_len) ? tok_ids[pos] : img;
+        ctx[0] = (uint64_t)(cur < 0 ? img : cur);
+        bool cut = false;
+        for (int s = 1; s < n_gram && s < 8; ++s) {
+            int pidx = pos - s;
+            int32_t t = -1;
+            if (!cut && tok_ids && pidx >= bstart && pidx < seq_len) t = tok_ids[pidx];
+            if (cut || t < 0 || (eos >= 0 && t == eos)) {
+                cut = true;
+                ctx[s] = (uint64_t)(eos >= 0 ? eos : 0);
+            } else {
+                ctx[s] = (uint64_t)t;
+            }
+        }
+
+        uint64_t mixed = ctx[0] * cfg.ple_layer_multipliers[0];
+        for (int n = 2; n <= n_gram && n <= 8; ++n) {
+            mixed ^= ctx[n - 1] * cfg.ple_layer_multipliers[n - 1];
+            const int base = (n - 2) * per_gram;
+            for (int g = 0; g < per_gram; ++g) {
+                const int h_i = base + g;
+                out_rows[h_i] = (mixed % cfg.ple_head_vocab_sizes[h_i]) + cfg.ple_head_offsets[h_i];
+            }
+        }
+    }
+
+    inline void dequant_row_to_f32(const uint8_t* src, float* dst) const noexcept {
+        static constexpr int8_t kvals_iq4nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        const float sc_mul = scale;
+        switch (ggml_type) {
+            case 20: { // GGML_IQ4_NL
+                const int nb = ple_dim / 32;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* bp = src + (size_t)b * 18ULL;
+                    uint16_t d16; std::memcpy(&d16, bp, 2);
+                    const float d = fp16_to_f32(d16) * sc_mul;
+                    const uint8_t* qs = bp + 2;
+                    float* y = dst + b * 32;
+                    for (int j = 0; j < 16; ++j) {
+                        y[j]      = d * (float)kvals_iq4nl[qs[j] & 0x0F];
+                        y[j + 16] = d * (float)kvals_iq4nl[qs[j] >> 4];
+                    }
+                }
+                break;
+            }
+            case 8: { // GGML_Q8_0
+                const int nb = ple_dim / 32;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* bp = src + (size_t)b * 34ULL;
+                    uint16_t d16; std::memcpy(&d16, bp, 2);
+                    const float d = fp16_to_f32(d16) * sc_mul;
+                    const int8_t* qs = (const int8_t*)(bp + 2);
+                    float* y = dst + b * 32;
+                    for (int j = 0; j < 32; ++j) y[j] = d * (float)qs[j];
+                }
+                break;
+            }
+            case 0: { // GGML_F32
+                std::memcpy(dst, src, (size_t)ple_dim * 4ULL);
+                if (sc_mul != 1.0f) for (int j = 0; j < ple_dim; ++j) dst[j] *= sc_mul;
+                break;
+            }
+            case 1: { // GGML_F16
+                const uint16_t* p = (const uint16_t*)src;
+                for (int j = 0; j < ple_dim; ++j) dst[j] = fp16_to_f32(p[j]) * sc_mul;
+                break;
+            }
+            case 30: { // GGML_BF16
+                const uint16_t* p = (const uint16_t*)src;
+                for (int j = 0; j < ple_dim; ++j) dst[j] = bf16_to_f32(p[j]) * sc_mul;
+                break;
+            }
+            default:
+                std::memset(dst, 0, (size_t)ple_dim * 4ULL);
+                break;
+        }
+    }
+
+    bool lookup_rows(const uint64_t* rows, int n_heads, float* out_f32) const noexcept {
+        if (!is_open() || !rows || !out_f32 || n_heads <= 0) return false;
+        const uint8_t* base = ptr + data_offset;
+        for (int h = 0; h < n_heads; ++h) {
+            uint64_t r = rows[h];
+            if (r >= total_rows) return false;
+            dequant_row_to_f32(base + r * (uint64_t)row_bytes, out_f32 + (size_t)h * (size_t)ple_dim);
+        }
+        return true;
+    }
+
+    bool lookup_token(const int* tok_ids, int seq_len, int pos, int boundary_start,
+                      const ModelConfig& cfg, float* out_f32) const noexcept {
+        const int n_heads = cfg.ple_num_heads;
+        if (!is_open() || !out_f32 || !cfg.has_ple || n_heads <= 0 || n_heads > 64 ||
+            cfg.ple_ngram_size < 2 || cfg.ple_ngram_size > 8 ||
+            (int)cfg.ple_layer_multipliers.size() < cfg.ple_ngram_size ||
+            (int)cfg.ple_head_offsets.size() < n_heads ||
+            (int)cfg.ple_head_vocab_sizes.size() < n_heads ||
+            ple_dim != cfg.ple_dim || pos < 0 || pos >= seq_len) {
+            return false;
+        }
+        uint64_t rows[64];
+        compute_head_rows(tok_ids, seq_len, pos, boundary_start, cfg, rows);
+        return lookup_rows(rows, n_heads, out_f32);
+    }
+
+    bool lookup_batch(const int* tok_ids, int seq_len, int pos_start, int count, int boundary_start,
+                      const ModelConfig& cfg, float* out_f32) const noexcept {
+        if (!is_open() || !out_f32 || count < 0 || pos_start < 0 || pos_start + count > seq_len) return false;
+        const size_t tok_stride = (size_t)cfg.ple_num_heads * (size_t)cfg.ple_dim;
+        for (int i = 0; i < count; ++i) {
+            if (!lookup_token(tok_ids, seq_len, pos_start + i, boundary_start, cfg, out_f32 + (size_t)i * tok_stride))
+                return false;
+        }
+        return true;
+    }
 };
 
 // Demand-paged raw byte slab: uses calloc() (0 MiB physical RAM until first page write on Linux!)
@@ -236,6 +518,12 @@ struct JitPackedModel {
     uint64_t exp_off_uq = 0, exp_off_us = 0;
     uint64_t exp_off_dq = 0, exp_off_ds = 0;
     int gpu_hot_per_layer = 0;
+
+    // Qwen4-exp Output Hyper-Connections + read-only shard-1 PLE mmap (not serialized in cache)
+    bool has_output_hc = false;
+    uint32_t output_hc_norm_off = 0;
+    S4Matrix output_hc_up, output_hc_down;
+    PleMmap ple_mmap;
 
     const uint16_t* lm_bf16_ptr() const {
         return lm_bf16.empty() ? embed_bf16.data() : lm_bf16.data();
@@ -370,6 +658,44 @@ struct OroCacheHeader {
     uint64_t n_gpu2, n_gpu3;
 };
 
+struct OroCacheHeaderV9Ext {
+    uint32_t has_output_hc;
+    uint32_t output_hc_norm_off;
+    S4Matrix output_hc_up;
+    S4Matrix output_hc_down;
+};
+
+struct DenseLayerWeightsV8 {
+    bool is_lin = false;
+    int lin_idx = -1, full_idx = -1;
+    S4Matrix wq, wk, wv, wo;
+    S4Matrix wqkv, wz, wout;
+    S4Matrix wgate, wup, wdown;
+    S4Matrix cpu_cold_up, cpu_cold_downT;
+    bool mlp_on_gpu = true;
+    uint32_t in_ln_off = 0, post_ln_off = 0;
+    uint32_t pre_ff_ln_off = 0, post_ff_ln_off = 0;
+    uint32_t q_norm_off = 0, k_norm_off = 0;
+    uint32_t q_bias_off = 0, k_bias_off = 0, v_bias_off = 0;
+    uint32_t conv1d_off = 0, alog_off = 0, dt_bias_off = 0, lin_norm_off = 0, in_a_off = 0, in_b_off = 0;
+    float layer_scalar = 1.0f;
+    int head_dim = 0, n_kv = 0;
+    bool has_qk_norm = false;
+    bool has_qkv_bias = false;
+    bool has_post_norms = false;
+    bool k_eq_v = false;
+    bool is_sliding = false;
+    bool is_dense_layer = false;
+    bool has_shared_expert = false;
+    bool has_shared_gate = false;
+    bool has_router_bias = false;
+    uint32_t router_off = 0, sh_gate_off = 0, router_bias_off = 0;
+    int gpu_hot_experts = 0;
+    int gpu_exp_slab = 0;
+    uint64_t gpu_exp_off = 0;
+    uint64_t cpu_exp_off = 0;
+};
+
 struct DenseLayerWeightsV5 {
     bool is_lin = false;
     int lin_idx = -1, full_idx = -1;
@@ -402,14 +728,15 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     bool is_v6 = (std::memcmp(h.magic, "OROCHI6", 7) == 0);
     bool is_v7 = (std::memcmp(h.magic, "OROCHI7", 7) == 0);
     bool is_v8 = (std::memcmp(h.magic, "OROCHI8", 7) == 0);
-    if (!is_v5 && !is_v6 && !is_v8) { std::fclose(f); return false; }
+    bool is_v9 = (std::memcmp(h.magic, "OROCHI9", 7) == 0);
+    if (!is_v5 && !is_v6 && !is_v8 && !is_v9) { std::fclose(f); return false; }
     (void)is_v7;
-    if (!is_v8) {
+    if (!is_v8 && !is_v9) {
         // Older v5/v6 header was 16 bytes shorter (no n_gpu2/n_gpu3); rewind 16 bytes!
         std::fseek(f, -16, SEEK_CUR);
         h.n_gpu2 = 256; h.n_gpu3 = 256;
     }
-    uint64_t tot_gpu_cache = h.n_gpu0 + h.n_gpu1 + (is_v8 ? (h.n_gpu2 + h.n_gpu3) : 0ULL);
+    uint64_t tot_gpu_cache = h.n_gpu0 + h.n_gpu1 + ((is_v8 || is_v9) ? (h.n_gpu2 + h.n_gpu3) : 0ULL);
     if (tot_gpu_cache > vram_budget_bytes + 256ULL * 1024 * 1024) { std::fclose(f); return false; }
     if ((int)h.n_layers != out.cfg.num_hidden_layers) { std::fclose(f); return false; }
 
@@ -426,6 +753,19 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     out.exp_off_gq = h.exp_off_gq; out.exp_off_gs = h.exp_off_gs;
     out.exp_off_uq = h.exp_off_uq; out.exp_off_us = h.exp_off_us;
     out.exp_off_dq = h.exp_off_dq; out.exp_off_ds = h.exp_off_ds;
+    out.has_output_hc = false;
+    out.output_hc_norm_off = 0;
+    out.output_hc_up = S4Matrix{};
+    out.output_hc_down = S4Matrix{};
+
+    if (is_v9) {
+        OroCacheHeaderV9Ext ext{};
+        if (std::fread(&ext, sizeof(ext), 1, f) != 1) { std::fclose(f); return false; }
+        out.has_output_hc = (ext.has_output_hc != 0);
+        out.output_hc_norm_off = ext.output_hc_norm_off;
+        out.output_hc_up = ext.output_hc_up;
+        out.output_hc_down = ext.output_hc_down;
+    }
 
     out.layers.resize(h.n_layers);
     out.gpu_slab0.resize(h.n_gpu0);
@@ -465,12 +805,40 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
             d.head_dim = out.cfg.layer_head_dim((int)i);
             d.n_kv = out.cfg.layer_n_kv((int)i);
         }
+    } else if (is_v6 || is_v8) {
+        std::vector<DenseLayerWeightsV8> lv8(h.n_layers);
+        rd(lv8.data(), lv8.size() * sizeof(DenseLayerWeightsV8));
+        for (size_t i = 0; i < h.n_layers; ++i) {
+            auto& d = out.layers[i]; const auto& s = lv8[i];
+            d.is_lin = s.is_lin; d.lin_idx = s.lin_idx; d.full_idx = s.full_idx;
+            d.wq = s.wq; d.wk = s.wk; d.wv = s.wv; d.wo = s.wo;
+            d.wqkv = s.wqkv; d.wz = s.wz; d.wout = s.wout;
+            d.wgate = s.wgate; d.wup = s.wup; d.wdown = s.wdown;
+            d.cpu_cold_up = s.cpu_cold_up; d.cpu_cold_downT = s.cpu_cold_downT;
+            d.mlp_on_gpu = s.mlp_on_gpu;
+            d.in_ln_off = s.in_ln_off; d.post_ln_off = s.post_ln_off;
+            d.pre_ff_ln_off = s.pre_ff_ln_off; d.post_ff_ln_off = s.post_ff_ln_off;
+            d.q_norm_off = s.q_norm_off; d.k_norm_off = s.k_norm_off;
+            d.q_bias_off = s.q_bias_off; d.k_bias_off = s.k_bias_off; d.v_bias_off = s.v_bias_off;
+            d.conv1d_off = s.conv1d_off; d.alog_off = s.alog_off; d.dt_bias_off = s.dt_bias_off;
+            d.lin_norm_off = s.lin_norm_off; d.in_a_off = s.in_a_off; d.in_b_off = s.in_b_off;
+            d.layer_scalar = s.layer_scalar;
+            d.head_dim = s.head_dim; d.n_kv = s.n_kv;
+            d.has_qk_norm = s.has_qk_norm; d.has_qkv_bias = s.has_qkv_bias;
+            d.has_post_norms = s.has_post_norms; d.k_eq_v = s.k_eq_v; d.is_sliding = s.is_sliding;
+            d.is_dense_layer = s.is_dense_layer;
+            d.has_shared_expert = s.has_shared_expert; d.has_shared_gate = s.has_shared_gate;
+            d.has_router_bias = s.has_router_bias;
+            d.router_off = s.router_off; d.sh_gate_off = s.sh_gate_off; d.router_bias_off = s.router_bias_off;
+            d.gpu_hot_experts = s.gpu_hot_experts; d.gpu_exp_slab = s.gpu_exp_slab;
+            d.gpu_exp_off = s.gpu_exp_off; d.cpu_exp_off = s.cpu_exp_off;
+        }
     } else {
         rd(out.layers.data(), out.layers.size() * sizeof(DenseLayerWeights));
     }
     rd(out.gpu_slab0.data(),  out.gpu_slab0.size());
     rd(out.gpu_slab1.data(),  out.gpu_slab1.size());
-    if (is_v8) {
+    if (is_v8 || is_v9) {
         rd(out.gpu_slab2.data(), out.gpu_slab2.size());
         rd(out.gpu_slab3.data(), out.gpu_slab3.size());
     }
@@ -492,7 +860,8 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
 }
 
 static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budget_bytes, const JitPackedModel& m) {
-    uint64_t need = sizeof(OroCacheHeader) + m.layers.size() * sizeof(DenseLayerWeights)
+    uint64_t need = sizeof(OroCacheHeader) + sizeof(OroCacheHeaderV9Ext)
+                  + m.layers.size() * sizeof(DenseLayerWeights)
                   + m.gpu_slab0.size() + m.gpu_slab1.size() + m.gpu_slab2.size() + m.gpu_slab3.size() + m.cpu_slab.size()
                   + m.misc_f32.size() * 4 + m.embed_bf16.size() * 2 + m.lm_bf16.size() * 2
                   + m.lm_col_i8.size() + m.lm_col_sc.size() * 4;
@@ -528,7 +897,7 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return;
     OroCacheHeader h{};
-    std::memcpy(h.magic, "OROCHI8", 8);
+    std::memcpy(h.magic, "OROCHI9", 8);
     h.raw_model_bytes   = m.raw_model_bytes;
     h.vram_budget_mb    = vram_budget_bytes >> 20;
     h.final_norm_off    = m.final_norm_off;
@@ -547,10 +916,16 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
     h.n_gpu2 = m.gpu_slab2.size(); h.n_gpu3 = m.gpu_slab3.size();
     h.n_misc = m.misc_f32.size();  h.n_emb  = m.embed_bf16.size(); h.n_lm  = m.lm_bf16.size();
     h.n_lmi8 = m.lm_col_i8.size(); h.n_lmsc = m.lm_col_sc.size();
+    OroCacheHeaderV9Ext ext{};
+    ext.has_output_hc = m.has_output_hc ? 1u : 0u;
+    ext.output_hc_norm_off = m.output_hc_norm_off;
+    ext.output_hc_up = m.output_hc_up;
+    ext.output_hc_down = m.output_hc_down;
 
     bool ok = true;
     auto wr = [&](const void* p, size_t bytes) { if (bytes > 0 && std::fwrite(p, 1, bytes, f) != bytes) ok = false; };
     wr(&h, sizeof(h));
+    wr(&ext, sizeof(ext));
     wr(m.layers.data(),     m.layers.size() * sizeof(DenseLayerWeights));
     wr(m.gpu_slab0.data(),  m.gpu_slab0.size());
     wr(m.gpu_slab1.data(),  m.gpu_slab1.size());

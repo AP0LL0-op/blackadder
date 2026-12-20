@@ -635,7 +635,9 @@ static bool load_tokenizer_from_gguf(const std::string& spec, BpeTokenizer& tok)
     }
     tok = BpeTokenizer();
     std::string tmodel = idx.get_s("tokenizer.ggml.model", "gpt2");
+    std::string tpre   = idx.get_s("tokenizer.ggml.pre", "");
     if (tmodel == "llama" || tmodel == "spm" || tmodel.find("gemma") != std::string::npos) tok.use_metaspace = true;
+    if (tpre == "qwen4" || tpre == "qwen35") tok.use_qwen4_pretok = true;
 
     int V = (int)idx.tok_tokens.size();
     tok.id_to_tok.resize(V);
@@ -683,7 +685,12 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
     else                          C.model_type = arch;
 
     C.hidden_size         = (int)idx.get_i(ap + "embedding_length", 0);
-    C.num_hidden_layers   = (int)idx.get_i(ap + "block_count", 0);
+    C.total_block_count   = (int)idx.get_i(ap + "block_count", 0);
+    C.nextn_predict_layers = (int)idx.get_i(ap + "nextn_predict_layers", 0);
+    C.num_hidden_layers   = C.total_block_count;
+    if (C.nextn_predict_layers > 0 && C.total_block_count > C.nextn_predict_layers) {
+        C.num_hidden_layers = C.total_block_count - C.nextn_predict_layers;
+    }
     C.num_attention_heads = (int)idx.get_i(ap + "attention.head_count", 0);
     C.num_key_value_heads = (int)idx.get_i(ap + "attention.head_count_kv", C.num_attention_heads);
     C.head_dim            = (int)idx.get_i(ap + "attention.key_length",
@@ -695,6 +702,74 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
     int rope_dims = (int)idx.get_i(ap + "rope.dimension_count", C.head_dim);
     C.rot_dim = (rope_dims > 0 && rope_dims <= C.head_dim) ? rope_dims : C.head_dim;
     C.partial_rotary_factor = (C.head_dim > 0) ? ((float)C.rot_dim / (float)C.head_dim) : 1.0f;
+    if (auto itrs = idx.kv_iarr.find(ap + "rope.dimension_sections"); itrs != idx.kv_iarr.end()) {
+        bool any_nz = false;
+        for (int d = 0; d < 4 && d < (int)itrs->second.size(); ++d) {
+            C.mrope_sections[d] = (int)itrs->second[d];
+            if (C.mrope_sections[d] != 0) any_nz = true;
+        }
+        C.has_mrope = any_nz;
+    }
+
+    // Pad & Image tokens (needed by PLE n-gram boundary resets)
+    C.pad_token_id   = (int)idx.get_i("tokenizer.ggml.padding_token_id", -1);
+    C.image_token_id = (int)idx.get_i(ap + "ple.image_token_id", -1);
+
+    // Hyper-Connections (qwen4exp: count=4, low_rank=256)
+    {
+        int hc_n  = (int)idx.get_i(ap + "hyper_connection.count", 0);
+        int hc_lr = (int)idx.get_i(ap + "hyper_connection.low_rank", 0);
+        if (hc_n > 1 && hc_lr > 0) {
+            C.has_hc = true;
+            C.n_hc = hc_n;
+            C.hc_low_rank = hc_lr;
+        }
+    }
+
+    // Sparse Attention Indexer (qwen4exp: QSA top-k over compressed pools)
+    {
+        int idx_nh = (int)idx.get_i(ap + "attention.indexer.head_count", 0);
+        int idx_kl = (int)idx.get_i(ap + "attention.indexer.key_length", 0);
+        int idx_tk = (int)idx.get_i(ap + "attention.indexer.top_k", 0);
+        if (idx_nh > 0 && idx_kl > 0) {
+            C.has_sparse_indexer = true;
+            C.indexer_head_count = idx_nh;
+            C.indexer_key_length = idx_kl;
+            C.indexer_top_k = idx_tk;
+            int cr = (int)idx.get_i(ap + "attention.compress_ratios", 0);
+            if (cr <= 0) {
+                if (auto itcr = idx.kv_iarr.find(ap + "attention.compress_ratios"); itcr != idx.kv_iarr.end()) {
+                    for (int li = 0; li < C.num_hidden_layers && li < (int)itcr->second.size(); ++li) {
+                        if (itcr->second[li] > 0) { cr = (int)itcr->second[li]; break; }
+                    }
+                }
+            }
+            C.indexer_compress_ratio = (cr > 0) ? cr : 4;
+        }
+    }
+
+    // Per-Layer Embeddings (qwen4exp: shard-1 mmap sparse n-gram table fused at blk.1)
+    if (auto itpl = idx.kv_iarr.find(ap + "ple.layers"); itpl != idx.kv_iarr.end() && !itpl->second.empty()) {
+        for (int64_t pl : itpl->second) {
+            if (pl >= 0 && pl < (int64_t)C.num_hidden_layers) C.ple_layers.push_back((int)pl);
+        }
+        if (!C.ple_layers.empty()) {
+            C.has_ple = true;
+            C.ple_dim = (int)idx.get_i(ap + "embedding_length_per_layer_input", 0);
+            C.ple_ngram_size = (int)idx.get_i(ap + "ple.ngram_size", 0);
+            C.ple_heads_per_ngram = (int)idx.get_i(ap + "ple.heads_per_ngram", 0);
+            C.ple_conv_kernel = (int)idx.get_i(ap + "ple.conv_kernel", 0);
+            C.ple_eos_token_id = (int)idx.get_i(ap + "ple.eos_token_id", C.pad_token_id);
+            C.ple_num_heads = (C.ple_ngram_size >= 2 && C.ple_heads_per_ngram > 0)
+                ? (C.ple_ngram_size - 1) * C.ple_heads_per_ngram : 0;
+            if (auto itm = idx.kv_iarr.find(ap + "ple.layer_multipliers"); itm != idx.kv_iarr.end())
+                for (int64_t v : itm->second) C.ple_layer_multipliers.push_back((uint64_t)v);
+            if (auto ito = idx.kv_iarr.find(ap + "ple.head_offsets"); ito != idx.kv_iarr.end())
+                for (int64_t v : ito->second) C.ple_head_offsets.push_back((uint64_t)v);
+            if (auto itv = idx.kv_iarr.find(ap + "ple.head_vocab_sizes"); itv != idx.kv_iarr.end())
+                for (int64_t v : itv->second) C.ple_head_vocab_sizes.push_back((uint64_t)v);
+        }
+    }
 
     // Vocab size directly from token_embd.weight [H, V]
     if (auto it = idx.tensors.find("token_embd.weight"); it != idx.tensors.end()) {
@@ -883,7 +958,7 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
             for (int li = 3; li < C.num_hidden_layers; li += 4) C.layer_is_sliding[li] = 0;
         }
     }
-    if (arch.find("qwen3") != std::string::npos || arch == "glm4moe" || arch == "deepseek2") {
+    if (arch.find("qwen3") != std::string::npos || arch == "qwen4exp" || arch == "glm4moe" || arch == "deepseek2") {
         C.supports_thinking = true;
     }
 
@@ -904,6 +979,69 @@ static bool load_config_from_gguf(const std::string& spec, ModelConfig& C) {
     return build_config_from_gguf(idx, C);
 }
 
+static bool open_ple_mmap_from_gguf(const GgufIndex& idx, JitPackedModel& out) {
+    const auto& C = out.cfg;
+    if (!C.has_ple) return true;
+    if (C.ple_num_heads <= 0 || C.ple_num_heads > 64 || C.ple_dim <= 0 || C.ple_ngram_size < 2 ||
+        (int)C.ple_layer_multipliers.size() < C.ple_ngram_size ||
+        (int)C.ple_head_offsets.size() < C.ple_num_heads ||
+        (int)C.ple_head_vocab_sizes.size() < C.ple_num_heads) {
+        fprintf(stderr, "[OROCHI GGUF ERR] Incomplete PLE metadata (heads=%d, dim=%d, ngram=%d)\n",
+                C.ple_num_heads, C.ple_dim, C.ple_ngram_size);
+        return false;
+    }
+    auto it = idx.tensors.find("per_layer_token_embd.weight");
+    if (it == idx.tensors.end()) {
+        fprintf(stderr, "[OROCHI GGUF ERR] Missing shard-1 tensor 'per_layer_token_embd.weight'\n");
+        return false;
+    }
+    const GgufTensor& gt = it->second;
+    if (gt.ndims < 2 || gt.dims[0] != (uint64_t)C.ple_dim || gt.file_idx < 0 || gt.file_idx >= (int)idx.files.size()) {
+        fprintf(stderr, "[OROCHI GGUF ERR] Invalid per_layer_token_embd.weight shape/file (dims=[%llu,%llu], file_idx=%d)\n",
+                (unsigned long long)gt.dims[0], (unsigned long long)gt.dims[1], gt.file_idx);
+        return false;
+    }
+    uint64_t max_rows = 0;
+    for (int h = 0; h < C.ple_num_heads; ++h) {
+        if (C.ple_head_vocab_sizes[h] == 0) {
+            fprintf(stderr, "[OROCHI GGUF ERR] Zero PLE vocab size for head %d\n", h);
+            return false;
+        }
+        uint64_t end_r = C.ple_head_offsets[h] + C.ple_head_vocab_sizes[h];
+        if (end_r < C.ple_head_offsets[h] || end_r > gt.dims[1]) {
+            fprintf(stderr, "[OROCHI GGUF ERR] PLE head %d range [%llu, %llu) exceeds tensor rows %llu\n",
+                    h, (unsigned long long)C.ple_head_offsets[h], (unsigned long long)end_r, (unsigned long long)gt.dims[1]);
+            return false;
+        }
+        if (end_r > max_rows) max_rows = end_r;
+    }
+    float ple_scale = 1.0f;
+    if (auto its = idx.tensors.find("per_layer_token_embd.scale"); its != idx.tensors.end()) {
+        const GgufTensor& st = its->second;
+        if (st.type != GGML_F32 || st.file_idx < 0 || st.file_idx >= (int)idx.files.size()) {
+            fprintf(stderr, "[OROCHI GGUF ERR] per_layer_token_embd.scale must be F32\n");
+            return false;
+        }
+        FILE* sf = std::fopen(idx.files[st.file_idx].c_str(), "rb");
+        if (!sf) return false;
+        fseek64(sf, st.abs_offset);
+        bool ok = read_exact(sf, &ple_scale, 4);
+        std::fclose(sf);
+        if (!ok || !std::isfinite(ple_scale)) {
+            fprintf(stderr, "[OROCHI GGUF ERR] Failed reading per_layer_token_embd.scale\n");
+            return false;
+        }
+    }
+    if (!out.ple_mmap.open_gguf_shard(idx.files[gt.file_idx], gt.abs_offset, gt.dims[1], (int)gt.dims[0], gt.type, ple_scale)) {
+        fprintf(stderr, "[OROCHI GGUF ERR] Failed mmap-ing shard-1 PLE table %s\n", idx.files[gt.file_idx].c_str());
+        return false;
+    }
+    printf("[OROCHI GGUF PLE] mmap read-only %s (%llu rows x %d, type=%u, scale=%.4f, 0 MiB unpacked into RAM!)\n",
+           idx.files[gt.file_idx].c_str(), (unsigned long long)gt.dims[1], (int)gt.dims[0], gt.type, ple_scale);
+    fflush(stdout);
+    return true;
+}
+
 static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                           int n_threads, bool use_cache, JitPackedModel& out,
                           uint64_t max_slab_bytes = 3850ULL * 1024 * 1024) {
@@ -917,6 +1055,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     std::string cache_path = idx.files[0] + ".orochi_s4.v10." +
                              std::to_string(vram_budget_bytes / (1024ULL * 1024ULL)) + "M.cache";
     if (use_cache && try_load_oro_cache(cache_path, vram_budget_bytes, out)) {
+        if (!open_ple_mmap_from_gguf(idx, out)) return false;
         out.loaded_from_cache = true;
         out.raw_model_bytes = idx.total_file_bytes;
         out.jit_compress_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -943,7 +1082,9 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     uint64_t eff_budget = (vram_budget_bytes > frag_slack) ? (vram_budget_bytes - frag_slack) : vram_budget_bytes;
     uint64_t gpu_avail = std::min<uint64_t>(4ULL * MAX_SLAB, eff_budget);
 
-    uint64_t full_attn_s4 = 0, lin_s4 = 0;
+    uint64_t full_attn_s4 = 0, lin_s4 = 0, extra_bb_s4 = 0;
+    const int hc_w = C.hc_width();
+    const bool has_out_hc = C.has_hc && idx.has_tensor("output_hc_norm.weight");
     for (int li = 0; li < C.num_hidden_layers; ++li) {
         if (C.is_linear_layer(li)) {
             lin_s4 += s4_bytes(lin_c, H) + s4_bytes(lin_vdim, H) + s4_bytes(H, lin_vdim);
@@ -954,7 +1095,20 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             int lqout = C.has_q_gate ? (lqdim * 2) : lqdim;
             int lkvdim = lnkv * lhd;
             full_attn_s4 += s4_bytes(lqout, H) + s4_bytes(lkvdim, H) * (C.layer_k_eq_v(li) ? 1ULL : 2ULL) + s4_bytes(H, lqdim);
+            if (C.has_sparse_indexer) {
+                extra_bb_s4 += s4_bytes(C.indexer_head_count * C.indexer_key_length, H)
+                             + s4_bytes(C.indexer_key_length, H);
+            }
         }
+        if (C.has_hc) {
+            extra_bb_s4 += 2ULL * (s4_bytes(hc_w, C.hc_low_rank) + s4_bytes(C.hc_low_rank + C.n_hc, hc_w));
+        }
+        if (C.is_ple_layer(li)) {
+            extra_bb_s4 += s4_bytes(hc_w, H) + s4_bytes(H, H);
+        }
+    }
+    if (has_out_hc) {
+        extra_bb_s4 += s4_bytes(C.hc_low_rank, hc_w) + s4_bytes(hc_w, C.hc_low_rank);
     }
     uint64_t one_mlp_s4 = s4_bytes(I, H) * 2 + s4_bytes(H, I);
 
@@ -984,7 +1138,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         int n_dense_l = std::min(C.num_hidden_layers, std::max(0, C.first_k_dense_replace));
         int n_moe_l   = std::max(1, C.num_hidden_layers - n_dense_l);
         uint64_t sh_bytes = moe_has_shared ? (s4_bytes(SI, H) * 2 + s4_bytes(H, SI)) : 0ULL;
-        uint64_t bb_bytes = full_attn_s4 + lin_s4 + (uint64_t)n_dense_l * one_mlp_s4 + (uint64_t)n_moe_l * sh_bytes;
+        uint64_t bb_bytes = full_attn_s4 + lin_s4 + extra_bb_s4 + (uint64_t)n_dense_l * one_mlp_s4 + (uint64_t)n_moe_l * sh_bytes;
         uint64_t rem = (gpu_avail > bb_bytes + 160ULL * 1024 * 1024) ? (gpu_avail - bb_bytes - 160ULL * 1024 * 1024) : 0ULL;
         uint64_t per_l = rem / (uint64_t)n_moe_l;
         out.gpu_hot_per_layer = std::min(C.num_experts, (int)(per_l / std::max<uint64_t>(1ULL, out.exp_one_bytes)));
@@ -1049,9 +1203,21 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         S4Matrix* m = nullptr;
         int n_heads = 0, D = 0, dst_head_stride = 0, dst_head_off = 0, rope_unperm_rd = 0;
     };
-    std::unordered_map<std::string, S4Matrix*>    mat_targets;
-    std::unordered_map<std::string, RemapTarget>  remap_targets;
-    std::unordered_map<std::string, uint32_t>     misc_targets;
+    struct SliceTarget {
+        S4Matrix* m = nullptr;
+        int64_t src_row_base = 0;
+    };
+    struct MiscSliceTarget {
+        uint32_t dst_off = 0;
+        int64_t src_row_base = 0;
+        int64_t rows = 0;
+        int64_t K = 0;
+    };
+    std::unordered_map<std::string, S4Matrix*>                   mat_targets;
+    std::unordered_map<std::string, std::vector<SliceTarget>>    mat_slice_targets;
+    std::unordered_map<std::string, RemapTarget>                 remap_targets;
+    std::unordered_map<std::string, uint32_t>                    misc_targets;
+    std::unordered_map<std::string, std::vector<MiscSliceTarget>> misc_slice_targets;
     std::unordered_map<std::string, int>          misc_rope_unperm;
     std::unordered_set<std::string>               ssm_a_names;
     std::unordered_map<std::string, int> exp_gate_l, exp_up_l, exp_down_l, layer_scalar_l;
@@ -1103,18 +1269,60 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             L.post_ff_ln_off = alloc_misc(H); misc_targets[bp + "post_ffw_norm.weight"] = L.post_ff_ln_off;
         }
 
+        if (C.has_hc) {
+            L.hc_attn_norm_off    = alloc_misc(hc_w); misc_targets[bp + "hc_attn_norm.weight"] = L.hc_attn_norm_off;
+            L.hc_ffn_norm_off     = alloc_misc(hc_w); misc_targets[bp + "hc_ffn_norm.weight"]  = L.hc_ffn_norm_off;
+            L.hc_attn_up          = alloc_gpu(hc_w, C.hc_low_rank);
+            L.hc_attn_down_inject = alloc_gpu(C.hc_low_rank + C.n_hc, hc_w);
+            L.hc_ffn_up           = alloc_gpu(hc_w, C.hc_low_rank);
+            L.hc_ffn_down_inject  = alloc_gpu(C.hc_low_rank + C.n_hc, hc_w);
+            mat_targets[bp + "hc_attn_up.weight"]          = &L.hc_attn_up;
+            mat_targets[bp + "hc_attn_down_inject.weight"] = &L.hc_attn_down_inject;
+            mat_targets[bp + "hc_ffn_up.weight"]           = &L.hc_ffn_up;
+            mat_targets[bp + "hc_ffn_down_inject.weight"]  = &L.hc_ffn_down_inject;
+        }
+        if (C.is_ple_layer(li)) {
+            L.has_ple            = true;
+            L.ple_conv1d_off     = alloc_misc(hc_w * C.ple_conv_kernel); misc_targets[bp + "ple_conv1d.weight"]     = L.ple_conv1d_off;
+            L.ple_norm_conv_off  = alloc_misc(hc_w);                     misc_targets[bp + "ple_norm_conv.weight"]  = L.ple_norm_conv_off;
+            L.ple_norm_key_off   = alloc_misc(hc_w);                     misc_targets[bp + "ple_norm_key.weight"]   = L.ple_norm_key_off;
+            L.ple_norm_query_off = alloc_misc(hc_w);                     misc_targets[bp + "ple_norm_query.weight"] = L.ple_norm_query_off;
+            L.ple_key            = alloc_gpu(hc_w, H);                   mat_targets[bp + "ple_key.weight"]         = &L.ple_key;
+            L.ple_value          = alloc_gpu(H, H);                      mat_targets[bp + "ple_value.weight"]       = &L.ple_value;
+        }
+
         if (L.is_lin) {
             L.lin_idx = l_cnt++;
-            L.wqkv = alloc_gpu(lin_c, H);    mat_targets[bp + "attn_qkv.weight"]  = &L.wqkv;
-            L.wz   = alloc_gpu(lin_vdim, H); mat_targets[bp + "attn_gate.weight"] = &L.wz;
+            if (!idx.has_tensor(bp + "attn_qkv.weight") && idx.has_tensor(bp + "attn_qkv_gate.weight")) {
+                L.wqkv = alloc_gpu(lin_c, H);
+                L.wz   = alloc_gpu(lin_vdim, H);
+                mat_slice_targets[bp + "attn_qkv_gate.weight"] = {
+                    SliceTarget{&L.wqkv, 0},
+                    SliceTarget{&L.wz,   (int64_t)lin_c}
+                };
+            } else {
+                L.wqkv = alloc_gpu(lin_c, H);    mat_targets[bp + "attn_qkv.weight"]  = &L.wqkv;
+                L.wz   = alloc_gpu(lin_vdim, H); mat_targets[bp + "attn_gate.weight"] = &L.wz;
+            }
             L.wout = alloc_gpu(H, lin_vdim); mat_targets[bp + "ssm_out.weight"]   = &L.wout;
             L.conv1d_off   = alloc_misc(lin_c * C.lin_conv); misc_targets[bp + "ssm_conv1d.weight"] = L.conv1d_off;
             L.alog_off     = alloc_misc(C.lin_nv);           misc_targets[bp + "ssm_a"]             = L.alog_off;
             ssm_a_names.insert(bp + "ssm_a");
             L.dt_bias_off  = alloc_misc(C.lin_nv);           misc_targets[bp + "ssm_dt.bias"]       = L.dt_bias_off;
             L.lin_norm_off = alloc_misc(C.lin_vd);           misc_targets[bp + "ssm_norm.weight"]   = L.lin_norm_off;
-            L.in_a_off     = alloc_misc(C.lin_nv * H);       misc_targets[bp + "ssm_alpha.weight"]  = L.in_a_off;
-            L.in_b_off     = alloc_misc(C.lin_nv * H);       misc_targets[bp + "ssm_beta.weight"]   = L.in_b_off;
+            L.in_a_off     = alloc_misc(C.lin_nv * H);
+            L.in_b_off     = alloc_misc(C.lin_nv * H);
+            if (!idx.has_tensor(bp + "ssm_beta.weight") && !idx.has_tensor(bp + "ssm_alpha.weight") &&
+                idx.has_tensor(bp + "ssm_beta_alpha.weight")) {
+                // qwen4exp fused ssm_beta_alpha.weight: rows [0..nv-1]=beta, [nv..2*nv-1]=alpha
+                misc_slice_targets[bp + "ssm_beta_alpha.weight"] = {
+                    MiscSliceTarget{L.in_b_off, 0,                 (int64_t)C.lin_nv, (int64_t)H},
+                    MiscSliceTarget{L.in_a_off, (int64_t)C.lin_nv, (int64_t)C.lin_nv, (int64_t)H}
+                };
+            } else {
+                misc_targets[bp + "ssm_alpha.weight"] = L.in_a_off;
+                misc_targets[bp + "ssm_beta.weight"]  = L.in_b_off;
+            }
         } else {
             L.full_idx = f_cnt++;
             int lhd    = C.layer_head_dim(li);
@@ -1157,6 +1365,17 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                 L.q_bias_off = alloc_misc(lqdim);  misc_targets[bp + "attn_q.bias"] = L.q_bias_off;
                 L.k_bias_off = alloc_misc(lkvdim); misc_targets[bp + "attn_k.bias"] = L.k_bias_off;
                 L.v_bias_off = alloc_misc(lkvdim); misc_targets[bp + "attn_v.bias"] = L.v_bias_off;
+            }
+            if (C.has_sparse_indexer) {
+                L.has_indexer    = true;
+                L.idx_q          = alloc_gpu(C.indexer_head_count * C.indexer_key_length, H);
+                L.idx_k          = alloc_gpu(C.indexer_key_length, H);
+                L.idx_q_norm_off = alloc_misc(C.indexer_key_length);
+                L.idx_k_norm_off = alloc_misc(C.indexer_key_length);
+                mat_targets[bp + "indexer.q_proj.weight"]  = &L.idx_q;
+                mat_targets[bp + "indexer.k_proj.weight"]  = &L.idx_k;
+                misc_targets[bp + "indexer.q_norm.weight"] = L.idx_q_norm_off;
+                misc_targets[bp + "indexer.k_norm.weight"] = L.idx_k_norm_off;
             }
         }
 
@@ -1245,6 +1464,15 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     if (slab_overflow) return false;
     out.final_norm_off = alloc_misc(H);
     misc_targets["output_norm.weight"] = out.final_norm_off;
+    if (has_out_hc) {
+        out.has_output_hc      = true;
+        out.output_hc_norm_off = alloc_misc(hc_w);
+        out.output_hc_down     = alloc_gpu(C.hc_low_rank, hc_w);
+        out.output_hc_up       = alloc_gpu(hc_w, C.hc_low_rank);
+        misc_targets["output_hc_norm.weight"] = out.output_hc_norm_off;
+        mat_targets["output_hc_down.weight"]  = &out.output_hc_down;
+        mat_targets["output_hc_up.weight"]    = &out.output_hc_up;
+    }
 
     out.gpu_slab0.assign(std::max<uint64_t>(256, cur0), 0);
     out.gpu_slab1.assign(std::max<uint64_t>(256, cur1), 0);
@@ -1253,9 +1481,11 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     out.cpu_slab.assign(std::max<uint64_t>(256, curc), 0);
     if (dense_hot_mode) tmp_dense_slab.assign(std::max<uint64_t>(256, cur_tmp), 0);
 
-    printf("[OROCHI GGUF PLAN] Probed %s (%s) | %.2f GB GGUF | L=%d (%d DeltaNet + %d FullAttn) | H=%d\n",
+    printf("[OROCHI GGUF PLAN] Probed %s (%s) | %.2f GB GGUF | L=%d%s (%d DeltaNet + %d FullAttn) | H=%d\n",
            idx.get_s("general.name", C.model_type).c_str(), C.model_type.c_str(),
-           (double)idx.total_file_bytes / 1e9, C.num_hidden_layers, C.n_lin_layers, C.n_full_layers, H);
+           (double)idx.total_file_bytes / 1e9, C.num_hidden_layers,
+           (C.nextn_predict_layers > 0 ? " (MTP clamped)" : ""),
+           C.n_lin_layers, C.n_full_layers, H);
     if (C.is_moe) {
         printf("[OROCHI GGUF PLAN] Mode=DUAL-BRAIN FULL 4-BIT S4 MoE (0%% 2-bit!) | GPU VRAM=%.2f GiB (Backbone + %d/%d hot experts/L) | Host RAM=%.2f GiB\n",
                (double)(cur0 + cur1 + cur2 + cur3) / 1073741824.0, out.gpu_hot_per_layer, C.num_experts,
@@ -1347,8 +1577,27 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
 
         if (auto it = mat_targets.find(name); it != mat_targets.end()) {
             S4Matrix* m = it->second;
+            if (gt.ndims < 2 || gt.dims[0] != (uint64_t)m->K || gt.dims[1] != (uint64_t)m->M) {
+                fprintf(stderr, "[OROCHI GGUF ERR] Shape mismatch on '%s': got [%llu,%llu], expected [%d,%d]\n",
+                        name.c_str(), (unsigned long long)gt.dims[0], (unsigned long long)gt.dims[1], m->K, m->M);
+                return false;
+            }
             uint8_t* slab = out.gpu_slab_ptr(m->slab_id);
             repack_s4_rows(gt, m->M, m->K, slab + m->off_q, slab + m->off_s, 0, nullptr);
+        } else if (auto itsl = mat_slice_targets.find(name); itsl != mat_slice_targets.end()) {
+            if (!check_ggml_type(gt)) return false;
+            for (const auto& sl : itsl->second) {
+                S4Matrix* m = sl.m;
+                if (gt.ndims < 2 || gt.dims[0] != (uint64_t)m->K ||
+                    (uint64_t)(sl.src_row_base + m->M) > gt.dims[1]) {
+                    fprintf(stderr, "[OROCHI GGUF ERR] Slice shape mismatch on '%s': got [%llu,%llu], need row [%lld..%lld) x %d\n",
+                            name.c_str(), (unsigned long long)gt.dims[0], (unsigned long long)gt.dims[1],
+                            (long long)sl.src_row_base, (long long)(sl.src_row_base + m->M), m->K);
+                    return false;
+                }
+                uint8_t* slab = out.gpu_slab_ptr(m->slab_id);
+                repack_s4_rows(gt, m->M, m->K, slab + m->off_q, slab + m->off_s, sl.src_row_base, nullptr);
+            }
         } else if (auto itr = remap_targets.find(name); itr != remap_targets.end()) {
             if (!check_ggml_type(gt)) return false;
             const RemapTarget& rt = itr->second;
@@ -1572,11 +1821,46 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                 });
             }
             for (auto& th : ths) th.join();
+        } else if (auto itms = misc_slice_targets.find(name); itms != misc_slice_targets.end()) {
+            if (!check_ggml_type(gt)) return false;
+            FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
+            if (!f) {
+                dequant_err.store(true);
+            } else {
+                for (const auto& sl : itms->second) {
+                    if (gt.ndims < 2 || gt.dims[0] != (uint64_t)sl.K ||
+                        (uint64_t)(sl.src_row_base + sl.rows) > gt.dims[1] ||
+                        (size_t)sl.dst_off + (size_t)(sl.rows * sl.K) > out.misc_f32.size()) {
+                        fprintf(stderr, "[OROCHI GGUF ERR] Misc slice mismatch on '%s': got [%llu,%llu], need row [%lld..%lld) x %lld\n",
+                                name.c_str(), (unsigned long long)gt.dims[0], (unsigned long long)gt.dims[1],
+                                (long long)sl.src_row_base, (long long)(sl.src_row_base + sl.rows), (long long)sl.K);
+                        dequant_err.store(true);
+                        break;
+                    }
+                    size_t rb = ggml_row_bytes(gt.type, sl.K);
+                    std::vector<uint8_t> raw_row(rb);
+                    float* dst = out.misc_f32.data() + sl.dst_off;
+                    fseek64(f, gt.abs_offset + (uint64_t)sl.src_row_base * rb);
+                    for (int64_t r = 0; r < sl.rows; ++r) {
+                        if (!read_exact(f, raw_row.data(), rb) ||
+                            !dequant_ggml_row(raw_row.data(), gt.type, (int)sl.K, dst + r * sl.K)) {
+                            dequant_err.store(true); break;
+                        }
+                    }
+                    if (dequant_err.load()) break;
+                }
+                std::fclose(f);
+            }
         } else if (auto itm = misc_targets.find(name); itm != misc_targets.end()) {
             if (!check_ggml_type(gt)) return false;
             int64_t K = (int64_t)gt.dims[0];
             int64_t rows = 1;
             for (int d = 1; d < gt.ndims; ++d) rows *= (int64_t)gt.dims[d];
+            if ((size_t)itm->second + (size_t)(rows * K) > out.misc_f32.size()) {
+                fprintf(stderr, "[OROCHI GGUF ERR] Misc tensor '%s' exceeds allocated slot (%lld elems)\n",
+                        name.c_str(), (long long)(rows * K));
+                return false;
+            }
             size_t rb = ggml_row_bytes(gt.type, K);
             FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
             if (!f) {
@@ -1720,6 +2004,8 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         }
         for (auto& th : ths) th.join();
     }
+
+    if (!open_ple_mmap_from_gguf(idx, out)) return false;
 
     out.jit_compress_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     printf("[OROCHI GGUF JIT DONE] %.2f GB GGUF -> %.2f GiB GPU + %.2f GiB RAM in %.1fs (0%% Python, 0%% CUDA!)\n",
