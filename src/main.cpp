@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
 
     bool is_decide_cmd = (std::string(argv[1]) == "decide");
     std::string spec = argv[2];
-    std::string prompt, dec_req;
+    std::string prompt, dec_req, models_dir;
     int port = 0, ctx = 0, max_tok = 32768, dec_repeat = 1;
     int threads = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
     float temp = 0.0f;
@@ -154,54 +154,31 @@ int main(int argc, char** argv) {
         else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) temp = std::strtof(argv[++i], nullptr);
         else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
+        else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
         else if (a == "--spec") ngram_spec = true;
         else if (a == "--no-cache") use_cache = false;
     }
 
     std::string hf_repo;
     std::string model_dir;
-    BpeTokenizer tok;
+    auto tok_uptr = std::make_unique<BpeTokenizer>();
     if (gguf::is_gguf_spec(spec)) {
         model_dir = spec;
-        if (!gguf::load_tokenizer_from_gguf(spec, tok)) return 1;
+        if (!gguf::load_tokenizer_from_gguf(spec, *tok_uptr)) return 1;
     } else {
         model_dir = ensure_hf_meta(spec, hf_repo);
-        if (!tok.load(model_dir)) return 1;
+        if (!tok_uptr->load(model_dir)) return 1;
     }
 
-    DenseVulkanEngine eng;
-    eng.requested_gpu_idx = cli_gpu_idx;
-    eng.ngram_spec_enabled = ngram_spec;
-    if (!eng.load_model(model_dir, hf_repo, ctx, threads, use_cache)) return 1;
-    for (const char* eos_tok : {"<turn|>", "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "<|eot|>", "<|end_of_text|>"}) {
-        if (int eid = tok.token_to_id(eos_tok); eid >= 0) {
-            if (!is_eos(eng.model.cfg, eid)) eng.model.cfg.eos_token_ids.push_back(eid);
-        }
-    }
+    auto eng_uptr = std::make_unique<DenseVulkanEngine>();
+    eng_uptr->requested_gpu_idx = cli_gpu_idx;
+    eng_uptr->ngram_spec_enabled = ngram_spec;
+    if (!eng_uptr->load_model(model_dir, hf_repo, ctx, threads, use_cache)) return 1;
+    register_eos_tokens(*tok_uptr, eng_uptr->model.cfg);
     // Model-agnostic core syntax/ASCII/whitespace/control token pinning for Stage-2 exact BF16 LM rerank
-    {
-        std::vector<uint8_t> seen((size_t)std::max(1, eng.model.cfg.vocab_size), 0);
-        auto add_pin = [&](int id) {
-            if (id >= 0 && id < eng.model.cfg.vocab_size && !seen[id]) { seen[id] = 1; eng.lm_pinned_ids.push_back(id); }
-        };
-        auto pin_str = [&](const std::string& s) {
-            auto ids = tok.encode(s);
-            for (int id : ids) add_pin(id);
-            add_pin(tok.token_to_id(s));
-        };
-        for (int c = 32; c < 127; ++c) {
-            std::string s(1, (char)c);
-            pin_str(s);
-            if (c != 32) pin_str(std::string(" ") + s);
-        }
-        for (const char* ws : {"\n", "\n\n", "\t", "\r\n", "  ", "    ", "        ", "()", "{}", "[]", "=>", "==", "===", "!==", "&&", "||", "->"}) {
-            pin_str(ws);
-        }
-        // Always pin chat/reasoning control tokens so Stage-1 sparse LM head NEVER misses turn/thought transitions!
-        for (const char* ctl : {"<|eom|>", "<|eot|>", "<|start|>", "<|message|>", "<|end_of_text|>", "</think>", "<think>", "<channel|>", "<|channel>"}) {
-            add_pin(tok.token_to_id(ctl));
-        }
-    }
+    pin_core_tokens(*tok_uptr, *eng_uptr);
+    DenseVulkanEngine& eng = *eng_uptr;
+    const BpeTokenizer& tok = *tok_uptr;
 
     if (is_decide_cmd) {
         if (dec_req.empty()) {
@@ -258,16 +235,17 @@ int main(int argc, char** argv) {
         }
     }
     if (port > 0) {
-        std::string disp_name = spec;
-        if (disp_name.find("/models/") != std::string::npos) {
-            disp_name = disp_name.substr(disp_name.rfind("/models/") + 8);
-            bool is_gguf_file = (disp_name.size() > 5 && disp_name.substr(disp_name.size() - 5) == ".gguf");
-            if (!is_gguf_file) {
-                size_t us = disp_name.find('_');
-                if (us != std::string::npos) disp_name[us] = '/';
-            }
-        }
-        run_http_server(eng, tok, port, disp_name);
+        HttpServerConfig scfg;
+        scfg.port = port;
+        scfg.initial_model_spec = spec;
+        scfg.models_dir = models_dir;
+        scfg.ctx = ctx;
+        scfg.threads = threads;
+        scfg.use_cache = use_cache;
+        scfg.gpu_idx = cli_gpu_idx;
+        scfg.ngram_spec = ngram_spec;
+        scfg.display_name = make_display_name(spec, derive_models_root(spec, models_dir));
+        run_http_server_managed(std::move(eng_uptr), std::move(tok_uptr), scfg);
         return 0;
     }
 
