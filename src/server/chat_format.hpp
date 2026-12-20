@@ -197,20 +197,92 @@ static bool constant_time_eq(const std::string& a, const std::string& b) {
     return diff == 0;
 }
 
+// Tool-call protocol: the model emits one JSON object per call,
+// {"tool": "<name>", "args": {...}}. parse_tool_calls() below turns that
+// into OpenAI tool_calls in the response. The instruction text here and
+// the parser must stay in sync.
 static void inject_tools_system_prompt(std::vector<std::pair<std::string, std::string>>& msgs,
                                        const std::string& tools_raw,
                                        const std::string& tool_choice_raw) {
     if (tools_raw.empty() || tools_raw == "null" || tools_raw == "[]") return;
     if (tool_choice_raw == "\"none\"") return;
     std::string note = "Available tools (JSON schemas):\n" + tools_raw;
+    note += "\n\nTo call a tool, output EXACTLY one JSON object and nothing else:\n"
+            "{\"tool\": \"<tool-name>\", \"args\": {<arguments as JSON>}}\n"
+            "Do not wrap it in markdown fences. Do not add explanation before or after it. "
+            "If you do not need a tool, answer normally in plain text.";
     if (!tool_choice_raw.empty() && tool_choice_raw != "null" && tool_choice_raw != "\"auto\"") {
         note += "\nTool choice preference: " + tool_choice_raw;
+        if (tool_choice_raw == "\"required\"")
+            note += "\nYou MUST call one of the tools in this response.";
     }
     if (!msgs.empty() && (msgs[0].first == "system" || msgs[0].first == "developer")) {
         msgs[0].second += "\n\n" + note;
     } else {
         msgs.insert(msgs.begin(), {"system", note});
     }
+}
+
+
+// Parse tool calls out of model output. Accepts one or more JSON objects of
+// the form {"tool": "<name>", "args": {...}} (also "arguments" / "parameters"
+// / "input" as the args key, and the OpenAI-ish {"name": ..., "arguments": ...}
+// shape). Returns the OpenAI tool_calls JSON array text, or "" if none found.
+// Any prose outside the JSON objects is returned via prose_out.
+static std::string parse_tool_calls(const std::string& content, std::string& prose_out) {
+    prose_out.clear();
+    std::string calls;
+    int idx = 0;
+    size_t p = 0;
+    while (p < content.size()) {
+        size_t brace = content.find('{', p);
+        if (brace == std::string::npos) { prose_out += content.substr(p); break; }
+        // Try to parse a JSON object starting at brace.
+        size_t endp = brace;
+        if (!cf_skip_json_value(content, endp, 0)) { prose_out += content.substr(p, brace - p + 1); p = brace + 1; continue; }
+        std::string obj = content.substr(brace, endp - brace);
+        std::string name, args_raw;
+        bool has_tool = parse_json_raw_field(obj, "tool", name) && name.size() >= 2 && name.front() == '"';
+        if (has_tool) {
+            size_t np = 0; std::string nm;
+            if (BpeTokenizer::parse_json_str(name, np, nm)) name = nm; else has_tool = false;
+        }
+        if (!has_tool) {
+            // {"name": "...", "arguments": {...}} shape
+            std::string nm_raw;
+            if (parse_json_raw_field(obj, "name", nm_raw) && nm_raw.size() >= 2 && nm_raw.front() == '"' &&
+                (parse_json_raw_field(obj, "arguments", args_raw) || parse_json_raw_field(obj, "args", args_raw))) {
+                size_t np = 0; std::string nm;
+                if (BpeTokenizer::parse_json_str(nm_raw, np, nm) && !nm.empty()) { name = nm; has_tool = true; }
+            }
+        }
+        if (!has_tool) { prose_out += content.substr(p, endp - p); p = endp; continue; }
+        if (args_raw.empty()) {
+            if (!parse_json_raw_field(obj, "args", args_raw) &&
+                !parse_json_raw_field(obj, "arguments", args_raw) &&
+                !parse_json_raw_field(obj, "parameters", args_raw) &&
+                !parse_json_raw_field(obj, "input", args_raw))
+                args_raw = "{}";
+        }
+        // OpenAI wants arguments as a JSON-encoded string.
+        std::string args_str = args_raw;
+        if (!args_str.empty() && args_str.front() == '"') {
+            size_t ap = 0; std::string un;
+            if (BpeTokenizer::parse_json_str(args_str, ap, un)) args_str = un;
+        }
+        if (!calls.empty()) calls += ",";
+        calls += "{\"id\":\"call_" + std::to_string(idx) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                 json_escape(name) + "\",\"arguments\":\"" + json_escape(args_str) + "\"}}";
+        ++idx;
+        prose_out += content.substr(p, brace - p);
+        p = endp;
+    }
+    if (idx == 0) { prose_out = content; return ""; }
+    // Trim prose whitespace.
+    size_t a = prose_out.find_first_not_of(" \t\r\n");
+    size_t b = prose_out.find_last_not_of(" \t\r\n");
+    prose_out = (a == std::string::npos) ? "" : prose_out.substr(a, b - a + 1);
+    return "[" + calls + "]";
 }
 
 static void parse_reasoning_params(const std::string& body, bool& out_think, int& out_rs) {
@@ -268,7 +340,7 @@ static std::vector<std::pair<std::string, std::string>> parse_messages(const std
         if (body[p] == ',') { ++p; continue; }
         if (body[p] != '{') break;
         ++p;
-        std::string role, content;
+        std::string role, content, tool_calls_raw;
         bool has_role = false, has_content = false;
         while (p < body.size()) {
             cf_skip_ws(body, p);
@@ -325,14 +397,52 @@ static std::vector<std::pair<std::string, std::string>> parse_messages(const std
                 }
                 content = std::move(joined);
                 has_content = true;
+            } else if (key == "tool_calls") {
+                size_t start = p;
+                if (!cf_skip_json_value(body, p, 1)) return msgs;
+                tool_calls_raw = body.substr(start, p - start);
             } else {
                 if (!cf_skip_json_value(body, p, 1)) return msgs;
             }
             cf_skip_ws(body, p);
             if (p < body.size() && body[p] == ',') ++p;
         }
+        if (has_role && !tool_calls_raw.empty() && tool_calls_raw != "null") {
+            // Re-render assistant tool_calls in the protocol form the model
+            // was instructed to emit, so the history round-trips.
+            std::string rendered;
+            size_t q = 0;
+            while (true) {
+                size_t b = tool_calls_raw.find('{', q);
+                if (b == std::string::npos) break;
+                size_t e = b;
+                if (!cf_skip_json_value(tool_calls_raw, e, 0)) break;
+                std::string call = tool_calls_raw.substr(b, e - b);
+                std::string fn_raw, nm_raw, args_raw;
+                if (parse_json_raw_field(call, "function", fn_raw) &&
+                    parse_json_raw_field(fn_raw, "name", nm_raw)) {
+                    parse_json_raw_field(fn_raw, "arguments", args_raw);
+                    if (!args_raw.empty() && args_raw.front() == '"') {
+                        size_t ap = 0; std::string un;
+                        if (BpeTokenizer::parse_json_str(args_raw, ap, un)) args_raw = un;
+                    }
+                    if (args_raw.empty()) args_raw = "{}";
+                    if (!rendered.empty()) rendered += "\n";
+                    rendered += "{\"tool\": " + nm_raw + ", \"args\": " + args_raw + "}";
+                }
+                q = e;
+            }
+            if (!rendered.empty()) {
+                if (!content.empty()) content += "\n";
+                content += rendered;
+                has_content = true;
+            }
+        }
         if (has_role && has_content) {
-            msgs.push_back({std::move(role), std::move(content)});
+            // Tool results go back as user turns labeled with their origin,
+            // which every chat template here renders safely.
+            if (role == "tool") msgs.push_back({"user", "[tool result]\n" + content});
+            else msgs.push_back({std::move(role), std::move(content)});
         }
     }
     return msgs;
