@@ -39,7 +39,8 @@
 
 namespace orochi {
 
-static constexpr uint8_t FMT_S4  = 0; // 4.500 bpw (4-bit symmetric + FP32 per-32 scale) — HARD PRECISION FLOOR!
+static constexpr uint8_t FMT_S4  = 0; // 4.500 bpw (4-bit symmetric + FP16 per-128 scale) — MoE experts & dense models
+static constexpr uint8_t FMT_S8  = 1; // 8.500 bpw (8-bit symmetric + FP16 per-32 scale, Q8_0-class) — qwen4exp backbone
 // ZERO 2-bit, ZERO 3-bit anywhere in OROCHI!
 
 static inline float bf16_to_f32(uint16_t b) {
@@ -109,6 +110,33 @@ static inline size_t s4_row_s16_stride(int K) {
 }
 static inline uint64_t s4_scale_bytes(int M, int K) {
     return (((uint64_t)M * (uint64_t)s4_row_s16_stride(K) * 2ULL) + 15ULL) & ~15ULL;
+}
+
+static inline void quant32_s8(const float* src, int8_t* dst_q32, uint16_t* dst_s16) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) { float a = std::fabs(src[i]); if (a > amax) amax = a; }
+    float sc_f = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+    uint16_t s16 = f32_to_fp16(sc_f);
+    *dst_s16 = s16;
+    float sc = fp16_to_f32(s16);
+    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        int q = (int)std::lrintf(src[i] * inv);
+        if (q < -127) q = -127; else if (q > 127) q = 127;
+        dst_q32[i] = (int8_t)q;
+    }
+}
+static inline size_t s8_row_s16_stride(int K) {
+    return (size_t)(((K >> 5) + 1) & ~1); // 1 FP16 per 32 weights, even -> 4-byte aligned rows!
+}
+static inline uint64_t s8_q_bytes(int M, int K) {
+    return ((uint64_t)M * (uint64_t)K + 15ULL) & ~15ULL;
+}
+static inline uint64_t s8_scale_bytes(int M, int K) {
+    return (((uint64_t)M * (uint64_t)s8_row_s16_stride(K) * 2ULL) + 15ULL) & ~15ULL;
+}
+static inline uint64_t s8_mat_bytes(int M, int K) {
+    return s8_q_bytes(M, K) + s8_scale_bytes(M, K);
 }
 
 struct TensorInfo {
@@ -483,6 +511,7 @@ struct JitPackedModel {
     ByteSlab gpu_slab1;
     ByteSlab gpu_slab2;
     ByteSlab gpu_slab3;
+    ByteSlab s8_slab;   // slab_id == 4: planar FMT_S8 (per-32 int8 + FP16 scale) backbone slab
     ByteSlab cpu_slab;
 
     uint8_t* gpu_slab_ptr(int sid) {
@@ -490,6 +519,7 @@ struct JitPackedModel {
         if (sid == 1) return gpu_slab1.data();
         if (sid == 2) return gpu_slab2.data();
         if (sid == 3) return gpu_slab3.data();
+        if (sid == 4) return s8_slab.data();
         return cpu_slab.data();
     }
     const uint8_t* gpu_slab_ptr(int sid) const {
@@ -497,6 +527,7 @@ struct JitPackedModel {
         if (sid == 1) return gpu_slab1.data();
         if (sid == 2) return gpu_slab2.data();
         if (sid == 3) return gpu_slab3.data();
+        if (sid == 4) return s8_slab.data();
         return cpu_slab.data();
     }
     std::vector<float>   misc_f32;
@@ -665,6 +696,11 @@ struct OroCacheHeaderV9Ext {
     S4Matrix output_hc_down;
 };
 
+struct OroCacheHeaderV10Ext {
+    OroCacheHeaderV9Ext v9;
+    uint64_t n_s8;
+};
+
 struct DenseLayerWeightsV8 {
     bool is_lin = false;
     int lin_idx = -1, full_idx = -1;
@@ -729,18 +765,29 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     bool is_v7 = (std::memcmp(h.magic, "OROCHI7", 7) == 0);
     bool is_v8 = (std::memcmp(h.magic, "OROCHI8", 7) == 0);
     bool is_v9 = (std::memcmp(h.magic, "OROCHI9", 7) == 0);
-    if (!is_v5 && !is_v6 && !is_v8 && !is_v9) { std::fclose(f); return false; }
-    if (!is_v9 && (out.cfg.has_hc || out.cfg.has_ple || out.cfg.has_sparse_indexer)) {
+    bool is_v10 = (std::memcmp(h.magic, "OROCHIA", 7) == 0);
+    if (!is_v5 && !is_v6 && !is_v8 && !is_v9 && !is_v10) { std::fclose(f); return false; }
+    if (!is_v10 && (out.cfg.has_hc || out.cfg.has_ple || out.cfg.has_sparse_indexer)) {
         std::fclose(f);
         return false;
     }
     (void)is_v7;
-    if (!is_v8 && !is_v9) {
+    if (!is_v8 && !is_v9 && !is_v10) {
         // Older v5/v6 header was 16 bytes shorter (no n_gpu2/n_gpu3); rewind 16 bytes!
         std::fseek(f, -16, SEEK_CUR);
         h.n_gpu2 = 256; h.n_gpu3 = 256;
     }
-    uint64_t tot_gpu_cache = h.n_gpu0 + h.n_gpu1 + ((is_v8 || is_v9) ? (h.n_gpu2 + h.n_gpu3) : 0ULL);
+    uint64_t n_s8_cache = 0;
+    OroCacheHeaderV9Ext ext9{};
+    if (is_v10) {
+        OroCacheHeaderV10Ext ext10{};
+        if (std::fread(&ext10, sizeof(ext10), 1, f) != 1) { std::fclose(f); return false; }
+        ext9 = ext10.v9;
+        n_s8_cache = ext10.n_s8;
+    } else if (is_v9) {
+        if (std::fread(&ext9, sizeof(ext9), 1, f) != 1) { std::fclose(f); return false; }
+    }
+    uint64_t tot_gpu_cache = h.n_gpu0 + h.n_gpu1 + ((is_v8 || is_v9 || is_v10) ? (h.n_gpu2 + h.n_gpu3) : 0ULL) + n_s8_cache;
     if (tot_gpu_cache > vram_budget_bytes + 256ULL * 1024 * 1024) { std::fclose(f); return false; }
     if ((int)h.n_layers != out.cfg.num_hidden_layers) { std::fclose(f); return false; }
 
@@ -757,25 +804,17 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     out.exp_off_gq = h.exp_off_gq; out.exp_off_gs = h.exp_off_gs;
     out.exp_off_uq = h.exp_off_uq; out.exp_off_us = h.exp_off_us;
     out.exp_off_dq = h.exp_off_dq; out.exp_off_ds = h.exp_off_ds;
-    out.has_output_hc = false;
-    out.output_hc_norm_off = 0;
-    out.output_hc_up = S4Matrix{};
-    out.output_hc_down = S4Matrix{};
-
-    if (is_v9) {
-        OroCacheHeaderV9Ext ext{};
-        if (std::fread(&ext, sizeof(ext), 1, f) != 1) { std::fclose(f); return false; }
-        out.has_output_hc = (ext.has_output_hc != 0);
-        out.output_hc_norm_off = ext.output_hc_norm_off;
-        out.output_hc_up = ext.output_hc_up;
-        out.output_hc_down = ext.output_hc_down;
-    }
+    out.has_output_hc = (is_v9 || is_v10) ? (ext9.has_output_hc != 0) : false;
+    out.output_hc_norm_off = (is_v9 || is_v10) ? ext9.output_hc_norm_off : 0u;
+    out.output_hc_up = (is_v9 || is_v10) ? ext9.output_hc_up : S4Matrix{};
+    out.output_hc_down = (is_v9 || is_v10) ? ext9.output_hc_down : S4Matrix{};
 
     out.layers.resize(h.n_layers);
     out.gpu_slab0.resize(h.n_gpu0);
     out.gpu_slab1.resize(h.n_gpu1);
     out.gpu_slab2.resize(std::max<uint64_t>(256, h.n_gpu2));
     out.gpu_slab3.resize(std::max<uint64_t>(256, h.n_gpu3));
+    out.s8_slab.resize(n_s8_cache);
     out.cpu_slab.resize(h.n_cpu);
     out.misc_f32.resize(h.n_misc);
     out.embed_bf16.resize(h.n_emb);
@@ -842,9 +881,12 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     }
     rd(out.gpu_slab0.data(),  out.gpu_slab0.size());
     rd(out.gpu_slab1.data(),  out.gpu_slab1.size());
-    if (is_v8 || is_v9) {
+    if (is_v8 || is_v9 || is_v10) {
         rd(out.gpu_slab2.data(), out.gpu_slab2.size());
         rd(out.gpu_slab3.data(), out.gpu_slab3.size());
+    }
+    if (is_v10 && n_s8_cache > 0) {
+        rd(out.s8_slab.data(), out.s8_slab.size());
     }
     rd(out.cpu_slab.data(),   out.cpu_slab.size());
     rd(out.misc_f32.data(),   out.misc_f32.size() * 4);
@@ -864,9 +906,10 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
 }
 
 static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budget_bytes, const JitPackedModel& m) {
-    uint64_t need = sizeof(OroCacheHeader) + sizeof(OroCacheHeaderV9Ext)
+    uint64_t need = sizeof(OroCacheHeader) + sizeof(OroCacheHeaderV10Ext)
                   + m.layers.size() * sizeof(DenseLayerWeights)
-                  + m.gpu_slab0.size() + m.gpu_slab1.size() + m.gpu_slab2.size() + m.gpu_slab3.size() + m.cpu_slab.size()
+                  + m.gpu_slab0.size() + m.gpu_slab1.size() + m.gpu_slab2.size() + m.gpu_slab3.size()
+                  + m.s8_slab.size() + m.cpu_slab.size()
                   + m.misc_f32.size() * 4 + m.embed_bf16.size() * 2 + m.lm_bf16.size() * 2
                   + m.lm_col_i8.size() + m.lm_col_sc.size() * 4;
 #ifdef _WIN32
@@ -901,7 +944,7 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return;
     OroCacheHeader h{};
-    std::memcpy(h.magic, "OROCHI9", 8);
+    std::memcpy(h.magic, "OROCHIA", 8);
     h.raw_model_bytes   = m.raw_model_bytes;
     h.vram_budget_mb    = vram_budget_bytes >> 20;
     h.final_norm_off    = m.final_norm_off;
@@ -920,11 +963,12 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
     h.n_gpu2 = m.gpu_slab2.size(); h.n_gpu3 = m.gpu_slab3.size();
     h.n_misc = m.misc_f32.size();  h.n_emb  = m.embed_bf16.size(); h.n_lm  = m.lm_bf16.size();
     h.n_lmi8 = m.lm_col_i8.size(); h.n_lmsc = m.lm_col_sc.size();
-    OroCacheHeaderV9Ext ext{};
-    ext.has_output_hc = m.has_output_hc ? 1u : 0u;
-    ext.output_hc_norm_off = m.output_hc_norm_off;
-    ext.output_hc_up = m.output_hc_up;
-    ext.output_hc_down = m.output_hc_down;
+    OroCacheHeaderV10Ext ext{};
+    ext.v9.has_output_hc = m.has_output_hc ? 1u : 0u;
+    ext.v9.output_hc_norm_off = m.output_hc_norm_off;
+    ext.v9.output_hc_up = m.output_hc_up;
+    ext.v9.output_hc_down = m.output_hc_down;
+    ext.n_s8 = m.s8_slab.size();
 
     bool ok = true;
     auto wr = [&](const void* p, size_t bytes) { if (bytes > 0 && std::fwrite(p, 1, bytes, f) != bytes) ok = false; };
@@ -935,6 +979,7 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
     wr(m.gpu_slab1.data(),  m.gpu_slab1.size());
     wr(m.gpu_slab2.data(),  m.gpu_slab2.size());
     wr(m.gpu_slab3.data(),  m.gpu_slab3.size());
+    wr(m.s8_slab.data(),    m.s8_slab.size());
     wr(m.cpu_slab.data(),   m.cpu_slab.size());
     wr(m.misc_f32.data(),   m.misc_f32.size() * 4);
     wr(m.embed_bf16.data(), m.embed_bf16.size() * 2);
