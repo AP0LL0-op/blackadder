@@ -1,4 +1,4 @@
-# BLACKADDER v2.0
+# BLACKADDER v2.1
 
 ![BLACKADDER](./assets/blackadder_hero.jpg)
 
@@ -7,16 +7,23 @@
 
 ---
 
-## What BLACKADDER v2.0 Delivers (The 4.0 MB Zero-ROCm Omnimodal AMD Engine)
+## What BLACKADDER v2.1 Delivers (The 4.3 MB Zero-ROCm Omnimodal AMD Engine)
 
-**BLACKADDER v2.0** evolves OROCHI's single-binary, zero-CUDA, zero-Python C++17 + Vulkan 1.2 architecture into a complete **4-modality bare-metal AMD RDNA2 / RDNA3 / Mesa RADV engine** — all inside **one 4.0 MB static binary** (`38 / 38` validated SPIR-V 1.2 compute shaders, **`0` spilled VGPRs**, **`0` VUID errors**, **`0.0000 GiB` VRAM leak**):
-1. **Native GPU Vision (`--mmproj`, `--image`, OpenAI `image_url`, XSS-Safe Web UI Upload):** Pure Vulkan 1.2 `27L` Qwen3-VL / Qwen4 ViT (`shaders/vit_ops.comp`, `src/vision_encoder.hpp`, `src/engine/vision_mmproj.inc`) with **Wave32 LDS-tiled Flash-Attention 2** (`BK=32` packed FP16 `K_T[36][33] + V[32][36]` in `10.06 KiB` LDS -> 6 WGs/CU = 24 waves/CU, 1 lane = 1 key `Q@K^T`), `2×2` `qwen3vl_merger`, 3-axis `IMRoPE` `[11,11,10,0]` + `mrope_delta`, and `PLE` image token ID reset. Encodes `1344×756` HD (`1,008` image tokens) in **`1,025.2 ms`** (`3.0×` FA2 speedup) alongside `Qwen4-35B-A3B` (`14.78 GiB` total VRAM) with **100% letter-for-letter HD OCR**.
-2. **Native Image Generation (`blackadder imagine` & `POST /v1/images/generations`):** Pure Vulkan 1.2 **`Z-Image-Turbo` S3-DiT** (`src/dit_image_engine.hpp`, `shaders/dit_ops.comp` Wave32 Flash-Attention 2 `BQ=16, BK=32` FP16 LDS + `BT=4` deferred online softmax) + built-in `Qwen3-4B` penultimate-layer (`li=34`) TE + native Vulkan **Flux 2D VAE** (`src/vae_flux_2d.hpp`, `shaders/vae_conv2d.comp`) + pure-C++ PNG encoder + `--lora` JIT fusion. **Beats `stable-diffusion.cpp` (`sd-cli` Vulkan) at BOTH `512×512` (`6.80 s` vs `9.27 s`, `3.47` vs `6.22 GiB` VRAM) AND `1024×1024` (`36.03 s` vs `40.18 s`, `4.55×` faster VAE `2.60 s` vs `11.84 s`, `3.88 GiB` VRAM, ZERO OOM!).**
-3. **Native 48 kHz Stereo Music & Audio Synthesis (`blackadder compose`):** Pure Vulkan 1.2 **`ACE-Step v1.5 Turbo` DiT** (`src/dit_audio_engine.hpp`, `shaders/audio_dit_ops.comp`) + built-in `Qwen3-Embedding-0.6B` TE + CondEncoder (`Lyric 8L` + `Timbre 4L` + `TextProj`) + native Vulkan **1D Oobleck 48 kHz Stereo VAE** (`src/vae_oobleck_1d.hpp`, `shaders/vae_conv1d.comp`, exact `SnakeBeta`, gather-form `ConvTranspose1d`, default `vae_chunk=1024` auto-clamping to `256` on `<4 GiB` GPUs) + pure-C++ `.wav` writer + `--lora` JIT fusion. Generates `15.04 s` stereo 48 kHz audio in **`749.2 ms` DiT+VAE compute (`20.1×` realtime!) — `12%` faster than `ace-synth` (`852.1 ms` / `17.6×` RT)** at **`1.60 GiB` peak VRAM** (`r = 0.9884` envelope parity).
-4. **Full v1.1 + v1.2 LLM Dominance:** `Qwen4-35B-A3B` native `blk.40` NextN/MTP lossless speculative drafting (**`74.50–83.26 tok/s`**, `+56%` to `+73%` vs `llama.cpp`), `64K QSA+MTP`, 6 bit-exact `IQ1/2/3` dequantizers (`SC117-GSQ-RCO-IQ3_XXS`), `Muse-Glimmer-1.5-30B` up to `512K` exact VRAM KV & `1M` exact KV-Vault, dynamic 32-slab `~121.9 GiB` `OROCHIB` v11 scaling, Radeon 780M desktop-safe iGPU fast path (`35.27 tok/s`), zero-overhead FP32 JIT-fused `--lora`, and Tactical Web Chat UI.
+**BLACKADDER v2.1** evolves OROCHI's single-binary, zero-CUDA, zero-Python C++17 + Vulkan 1.2 architecture into a complete **4-modality bare-metal AMD RDNA2 / RDNA3 / Mesa RADV engine** — all inside **one 4.3 MB static binary** (`40 / 40` validated SPIR-V 1.2 compute shaders, **`0` spilled VGPRs**, **`0` VUID errors**, **`0.0000 GiB` VRAM leak**):
+1. **Native `Qwen-Image-2.1` + `Qwen3-VL-8B-Heretic` + 64-Channel RGBA VAE + DoRA LoRA + I2I (`blackadder imagine` & `POST /v1/images/generations`):**
+   - Pure Vulkan 1.2 32-layer single-stream DiT (`shaders/qwen21_dit_ops.comp`, `src/dit_qwen21_engine.hpp`) with Wave32 Flash-Attention 2 (`BQ=16, BK=32` FP16 LDS, `BT=4` deferred softmax), **FP16 KV Prefix Cache** (`50%` less cache VRAM than `sd.cpp` FP32), dual-row `[t, 0]` shared AdaLN modulation, 3-axis RoPE `{16,56,56}` `theta=10000`, `FluxScheduler`, and `arch == "qwen3vl"` alias for **`qwen3vl_8b_heretic-Q4_K_M.gguf`** (`out_layers={36}` layer 35 pre-norm capture).
+   - Native Vulkan 1.2 64-channel RGBA VAE decoder & encoder (`shaders/vae_qwen21.comp`, `src/vae_qwen21.hpp`, `VGPR=96`, `0` spills, `10.0 KiB` LDS): direct `16×8×32` packed-FP16 tiled `Conv3x3`, fused `2× nearest + Conv3x3 + DupUp3D` (`m3`, eliminates the `1.15 GiB` upsample buffer!), fused `AsymPad(0,1,0,1) + Conv3x3 s=2 + AvgDown3D` (`m4`), and pure-C++ RGB/RGBA PNG writer (`--rgba`).
+   - Exact ComfyUI DoRA/LoRA FP32 JIT fusion (`.dora_scale` row-magnitude decomposition + fused `img_mlp.gate_up` -> `gate_layer`/`proj` split: **`154/154` tensors fused at `0%` runtime overhead**!) + native `--ref` Image-to-Image (`Qwen21Vae::encode` + `decode` round-trip in `319.7 ms`).
+   - **Beats `sd-cli` Vulkan at BOTH `512×512` (`16.90 s` vs `24.45 s` = `1.45×` faster, `4.72` vs `9.34 GB` VRAM) AND `1024×1024` (`97.53 s` vs `106.65 s`, `4.8×` faster VAE `1.176 s` vs `5.64 s` 9-tile OOM, `5.33 GiB` VRAM, ZERO OOM!).**
+2. **Native `Z-Image-Turbo` S3-DiT + Vulkan Flux 2D VAE (Auto-Detected in `imagine`):** Beats `sd-cli` at BOTH `512×512` (`6.80 s` vs `9.27 s`, `3.47` vs `6.22 GiB`) and `1024×1024` (`36.03 s` vs `40.18 s`, `4.55×` faster VAE `2.60 s` vs `11.84 s`, `3.88 GiB`, ZERO OOM).
+3. **Native 48 kHz Stereo Music Synthesis (`blackadder compose` — `ACE-Step v1.5 Turbo` + Vulkan 1D Oobleck VAE):** `15.04 s` stereo 48 kHz in **`749.2 ms` DiT+VAE (`20.1×` realtime — `12%` faster than `ace-synth` `852.1 ms`)** at **`1.60 GiB` peak VRAM** (`r = 0.9884` envelope parity).
+4. **Native GPU Vision (`--mmproj` — `27L` Qwen3-VL / Qwen4 ViT w/ Wave32 FA2):** Encodes `1344×756` HD (`1,008` image tokens) in **`1,025.2 ms`** (`3.0×` FA2 speedup) alongside `Qwen4-35B-A3B` (`14.78 GiB` VRAM) with **100% exact HD OCR**, OpenAI `image_url`, and XSS-safe Web UI upload.
+5. **Full v1.1 + v1.2 LLM Dominance:** `Qwen4-35B-A3B` native `blk.40` NextN/MTP (**`74.50–83.26 tok/s`**, `+56%` to `+73%` vs `llama.cpp`), `64K QSA+MTP`, 6 bit-exact `IQ1/2/3` dequantizers (`SC117-GSQ-RCO-IQ3_XXS`), `Muse-Glimmer-1.5-30B` up to `512K` exact VRAM KV & `1M` exact KV-Vault, dynamic 32-slab `~121.9 GiB` `OROCHIB` v11 scaling, Radeon 780M iGPU (`35.27 tok/s`), and zero-overhead `--lora`.
 
 <div align="center">
-  <img src="./assets/blackadder_v2_0_zimage_1024.jpg" alt="1024x1024 Image Generated Natively by BLACKADDER v2.0 (Z-Image-Turbo + Flux 2D VAE, RX 6800 XT, 36.03s, 3.88 GiB VRAM)" width="60%" />
+  <img src="./assets/blackadder_v2_1_qwen21_1024.jpg" alt="1024x1024 Qwen-Image-2.1 + Heretic Native Vulkan 1.2 Render" width="46%" />
+  &nbsp;
+  <img src="./assets/blackadder_v2_0_zimage_1024.jpg" alt="1024x1024 Z-Image-Turbo Native Vulkan 1.2 Render" width="46%" />
 </div>
 
 ---
@@ -27,23 +34,27 @@
 - **dGPU:** AMD Radeon RX 6800 XT (`RADV NAVI21`, 15.52 / 15.98 GiB avail VRAM, `ReBAR=ON`, `f16=ON`, `idp=ON`, `Wave32=forced+full`, `502.8 GB/s` measured GDDR6 peak) · Mesa RADV 26.2.4 · Vulkan API 1.4.354 · AMD Ryzen 5 7600X (`AVX-512 VNNI`, `-march=native`).
 - **iGPU:** AMD Radeon 780M (`RADV PHOENIX` unified-memory APU, `SafeBudget=6.42–6.52 GiB`, `Reserve=2.00 GiB` compositor guard, `Direct-upload=ON`).
 
-**Hard Validation & Build Gates (Unified `v2.0` Binary `a47548a`, `4.0 MB`):**
+**Hard Validation & Build Gates (Unified `v2.1` Binary `cd63d16`, `4.3 MB`):**
 - `make clean && make ARCH_FLAGS=-march=native -j$(nproc)`: **`0` warnings, `0` errors**.
-- `spirv-val --target-env vulkan1.2`: **`38 / 38` SPIR-V compute shaders PASS**.
-- `RADV_DEBUG=shaderstats` (`MESA_SHADER_CACHE_DISABLE=1`): **`Vision` `30/30` (`MaxVGPR=128`), `Image DiT` `26/26` (`MaxVGPR=160`), `Audio DiT` `15/15` (`MaxVGPR=112`), `Qwen4` `29/29` (`MaxVGPR=128`), `MG30B` `19/19` (`MaxVGPR=128`), `Radeon 780M` `19/19` (`MaxVGPR=128`) — `0` spilled VGPRs, `0 B` scratch**.
-- `VK_LAYER_KHRONOS_validation`: **`0` VUID errors/warnings** across Vision (`--mmproj` + HTTP `image_url`), Image DiT (`512` + `1024` + HTTP `/v1/images/generations`), Audio DiT (`compose`), `Qwen4-v1.2` (`64K QSA+MTP`), dense (`MG30B`), local `Radeon 780M`, and cross-arch live HTTP hot-switches.
-- **ASan + UBSan Unit Test Suites (`6 / 6` PASS under `-fsanitize=address,undefined`):** `tests/test_iq_dequant.cpp` (`6/6` BIT-EXACT), `tests/test_qwen4_mtp.cpp` (`6/6`), `tests/test_platform_unlock.cpp` (GGUF/PEFT `--lora` + 8-slab `v11`), `tests/test_vision_mmproj.cpp` (`5/5`), `tests/test_image_dit.cpp` (`5/5`), `tests/test_audio_dit.cpp` (`7/7`).
-- **AST Teardown Audit & Leak Check:** **100%** non-alias `VkBuf`/`VkPipe` teardown (`DenseVulkanEngine` `384/384`, `ZImageDiTEngine` `42/42`, `FluxVaeDecoder` `17/17`, `OobleckVae1D` `15/15`, `AudioDitEngine` RAII) -> **`0.0000 GiB` leak** on live silicon.
+- `spirv-val --target-env vulkan1.2`: **`40 / 40` SPIR-V compute shaders PASS**.
+- `RADV_DEBUG=shaderstats` (`MESA_SHADER_CACHE_DISABLE=1`): **`Qwen-Image-2.1` `27/27` (`MaxVGPR=160`, `vae_qwen21` `VGPR=96`), `Vision` `30/30` (`MaxVGPR=128`), `Z-Image` `26/26` (`MaxVGPR=160`), `Audio DiT` `15/15` (`MaxVGPR=112`), `Qwen4` `29/29` (`MaxVGPR=128`), `MG30B` `19/19` (`MaxVGPR=128`), `Radeon 780M` `19/19` (`MaxVGPR=128`) — `0` spilled VGPRs, `0 B` scratch**.
+- `VK_LAYER_KHRONOS_validation`: **`0` VUID errors/warnings** across `Qwen-Image-2.1` T2I + I2I (`--ref`), `Z-Image-Turbo` (`512`/`1024`/HTTP), `ACE-Step` Audio DiT, Vision (`--mmproj`/HTTP), `Qwen4` (`64K QSA+MTP`), dense (`MG30B`), local `Radeon 780M`, and cross-arch live HTTP hot-switches.
+- **ASan + UBSan Unit Test Suites (`8 / 8` PASS under `-fsanitize=address,undefined`):** `test_qwen21_dit` (`216/216`), `test_vae_qwen21` (8/8 GPU modes + CPU parity), `test_iq_dequant` (`6/6` BIT-EXACT), `test_qwen4_mtp` (`6/6`), `test_platform_unlock`, `test_vision_mmproj` (`5/5`), `test_image_dit` (`5/5`), `test_audio_dit` (`7/7`).
+- **AST Teardown Audit & Leak Check:** **100%** non-alias `VkBuf`/`VkPipe` teardown (`DenseVulkanEngine` `384/384`, `QwenImage21Engine` `50/50`, `Qwen21Vae` `23/23`, `ZImageDiTEngine` `42/42`, `FluxVaeDecoder` `17/17`, `OobleckVae1D` `15/15`, `AudioDitEngine` RAII) -> **`0.0000 GiB` leak** on live silicon.
 
-### 1. Omnimodal v2.0 Pipelines (`RX 6800 XT` vs Reference Vulkan Engines)
+### 1. Omnimodal v2.0 + v2.1 Pipelines (`RX 6800 XT` vs Reference Vulkan Engines)
 
-| Modality & Workload | BLACKADDER v2.0 Breakdown | Reference Vulkan Engine | Peak VRAM | Parity & Validation |
+| Modality & Workload | BLACKADDER v2.1 Breakdown | Reference Vulkan Engine | Peak VRAM | Parity & Validation |
 |---|---|---|---:|---|
-| **Image Gen `512×512`** *(`Z-Image-Turbo Q4_K`, `steps=8, seed=42, shift=3.0`)* | `TE 25.7 ms` · `DiT 6,272.6 ms` (`784.1 ms/step`) · `VAE 504.8 ms` · **Compute `6.80 s`** (**`1.36×` faster**) | `sd-cli`: `TE 1.19 s` · `DiT 7.53 s` · `VAE 0.55 s` · **`9.27 s`** | **`3.47 GiB`** *(`-44%` vs `6.22 GiB`)* | `26/26` `0` spills · `0` VUID · `0.0000 GiB` leak · visually verified razor-sharp |
-| **Image Gen `1024×1024`** *(`Z-Image-Turbo Q4_K`, `steps=8, seed=42, shift=3.0`)* | `TE 25.6 ms` · `DiT 33,402.5 ms` (`4.18 s/step`) · **`VAE 2,600.8 ms`** (`4.55×` faster) · **Compute `36.03 s`** (**`+11.5%` faster**) | `sd-cli`: `TE 0.87 s` · `DiT 27.46 s` · `VAE 11.84 s` *(OOM fallback)* · **`40.18 s`** | **`3.88 GiB`** *(ZERO OOM)* | `26/26` `0` spills · `0` VUID · `0.0000 GiB` leak · FA2 PNG visually verified (`PSNR 25.78 dB`) |
-| **Image Gen HTTP** *(`POST /v1/images/generations`, `512×512`, `steps=4`, `b64_json`)* | `200 OK` in `11.39 s` (`gpu_mu`-serialized, `PNG=787,072 B`) | — | `3.47 GiB` | Valid PNG signature · `0.0000 GiB` leak |
-| **Music Gen `15.04 s` 48 kHz Stereo** *(`ACE-Step v1.5 Turbo Q8_0`, default `vae_chunk=1024`)* | `TE 486.4 ms` · `Cond 439.7 ms` · **`DiT 350.1 ms`** (`43.8 ms/step`) · **`VAE 399.2 ms`** · **DiT+VAE `749.2 ms` (`20.1×` RT!)** | `ace-synth`: `TE+Cond 9.5 ms` · `DiT 334.2 ms` · `VAE 508.4 ms` · **`852.1 ms` (`17.6×` RT)** | **`1.60 GiB`** | `15/15` `0` spills (`MaxVGPR=112`) · `0` VUID · **`r = 0.9884`** (`100 ms` RMS envelope, `150` win) · `Peak 0.395, RMS 0.056, NaN=0, Clip=0%` |
-| **Native Vision + `Qwen4-35B-A3B`** *(`mmproj-BF16.gguf`, `1344×756` -> `1,008` img tok)* | **ViT `1,025.2 ms`** *(`3.0×` faster vs `3,074 ms` pre-FA2)* · **Prefill `266.1 tok/s`** · **Decode `57.65 tok/s`** | `llama-mtmd-cli`: ViT `612 ms` | **`14.78 GiB`** *(`597.8 MiB` ViT)* | `30/30` `0` spills (`MaxVGPR=128`) · `0` VUID · **exact HD OCR** + HTTP `image_url` `200 OK` (`6.38 s`) |
+| **`Qwen-Image-2.1` T2I `512×512`** *(`Q4_K_M` + Heretic 8B + 64-ch VAE, `steps=12, cfg=4.0, seed=42`)* | `TE 99.3 ms` (`18×`) · `DiT 16.54 s` (`1,378 ms/st`, `pfx_cache=FP16`) · `VAE 255.9 ms` (`3.8×`) · **Compute `16.90 s`** (**`1.45×` faster**) | `sd-cli`: `TE 1.78 s` · `DiT 21.69 s` · `VAE 0.97 s` · **`24.45 s`** | **`4.72 GiB`** *(`-49%` vs `9.34 GB`)* | `27/27` `0` spills · `0` VUID · `0.0000 GiB` leak · visually verified razor-sharp |
+| **`Qwen-Image-2.1` T2I `1024×1024`** *(`Q4_K_M` + Heretic 8B + 64-ch VAE, `steps=12, cfg=4.0, seed=42`)* | `TE 99.6 ms` (`13.7×`) · `DiT 96.25 s` (`8,021 ms/st`) · **`VAE 1.176 s`** (`4.8×` faster, ZERO OOM!) · **Compute `97.53 s`** (**`+9.12 s` faster**) | `sd-cli`: `TE 1.36 s` · `DiT 99.64 s` · `VAE 5.64 s` *(9-tile OOM)* · **`106.65 s`** | **`5.33 GiB`** *(`-43%`, ZERO OOM)* | `27/27` `0` spills · `0` VUID · `0.0000 GiB` leak · single-pass VAE |
+| **`Qwen-Image-2.1` DoRA LoRA `512×512`** *(`qwen-image-2.1-fix-1.0-comfy.safetensors`)* | `TE 100.0 ms` · `DiT 16.55 s` (`1,380 ms/st`) · `VAE 255.5 ms` · **Compute `16.91 s`** | — | **`4.72 GiB`** | **`LoRAFused=154/154`** (`100%` fused, `0%` runtime overhead, `0 MiB` extra VRAM) |
+| **`Qwen-Image-2.1` `--ref` I2I `512×512`** *(`--strength 0.65`, encode + decode round-trip)* | `TE 100.1 ms` · `DiT 11.17 s` · **`VAE 319.7 ms`** (`enc ~64 ms + dec ~256 ms`) · **Compute `11.59 s`** | — | **`4.73 GiB`** | `0` VUID · `0.0000 GiB` leak · exact pose/silhouette preserved |
+| **`Z-Image-Turbo` `512×512`** *(`Q4_K`, `steps=8, seed=42, shift=3.0`)* | `TE 25.7 ms` · `DiT 6,272.6 ms` (`784.1 ms/st`) · `VAE 504.8 ms` · **Compute `6.80 s`** (**`1.36×` faster**) | `sd-cli`: `TE 1.19 s` · `DiT 7.53 s` · `VAE 0.55 s` · **`9.27 s`** | **`3.47 GiB`** *(`-44%` vs `6.22 GiB`)* | `26/26` `0` spills · `0` VUID · `0.0000 GiB` leak · auto-detected |
+| **`Z-Image-Turbo` `1024×1024`** *(`Q4_K`, `steps=8, seed=42, shift=3.0`)* | `TE 25.6 ms` · `DiT 33,402.5 ms` (`4.18 s/st`) · **`VAE 2,600.8 ms`** (`4.55×` faster) · **Compute `36.03 s`** (**`+11.5%` faster**) | `sd-cli`: `TE 0.87 s` · `DiT 27.46 s` · `VAE 11.84 s` *(OOM fallback)* · **`40.18 s`** | **`3.88 GiB`** *(ZERO OOM)* | `26/26` `0` spills · `0` VUID · `0.0000 GiB` leak · `PSNR 25.78 dB` |
+| **Image Gen HTTP** *(`POST /v1/images/generations`, `512×512`, `b64_json`)* | `200 OK` in `11.39 s` (`gpu_mu`-serialized, `PNG=787,072 B`) | — | `3.47 GiB` | Valid PNG · strict `data:image/*` ref confinement · `0.0000 GiB` leak |
+| **Music Gen `15.04 s` 48 kHz Stereo** *(`ACE-Step v1.5 Turbo Q8_0`, default `vae_chunk=1024`)* | `TE 486.4 ms` · `Cond 439.7 ms` · **`DiT 350.1 ms`** (`43.8 ms/st`) · **`VAE 399.2 ms`** · **DiT+VAE `749.2 ms` (`20.1×` RT!)** | `ace-synth`: `TE+Cond 9.5 ms` · `DiT 334.2 ms` · `VAE 508.4 ms` · **`852.1 ms` (`17.6×` RT)** | **`1.60 GiB`** | `15/15` `0` spills (`MaxVGPR=112`) · `0` VUID · **`r = 0.9884`** parity · `NaN=0, Clip=0%` |
+| **Native Vision + `Qwen4-35B-A3B`** *(`mmproj-BF16.gguf`, `1344×756` -> `1,008` img tok)* | **ViT `1,025.2 ms`** *(`3.0×` faster vs `3,074 ms` pre-FA2)* · **Prefill `266.1 tok/s`** · **Decode `57.65 tok/s`** | `llama-mtmd-cli`: ViT `612 ms` | **`14.78 GiB`** *(`597.8 MiB` ViT)* | `30/30` `0` spills (`MaxVGPR=128`) · `0` VUID · **exact HD OCR** + HTTP `image_url` `200 OK` |
 
 ### 2. `Qwen4-35B-A3B` (`qwen4exp`) — Native `blk.40` MTP, DP4A S8 Prefill, Selective S8 & `IQ3_XXS`
 
@@ -51,7 +62,7 @@
 
 | Variant & Mode (`ctx=2048` unless noted) | Active VRAM | Prefill (`pp`) | Decode (`tg`) | MTP Stats / Breakdown | `llama.cpp` `tg` | Parity / Verification |
 |---|---:|---:|---:|---|---:|---|
-| **`UD-IQ4_XS`** *(default `backbone` + MTP, **Code**)* | `14.78–14.83 GiB` | **`286.7 tok/s`** *(810t, `B=256`)* · **`321.1`** *(2110t)* | **`74.50–82.50 tok/s`** *(**+56.0% to +72.7%**)* | `v2.0: d0=93.8% d1=64.2% · 2.47 tok/cyc` (`199/256` hot/L) | `47.76 tok/s` | `EVAL PPL 9.3329` *(ref `8.78`)* · `ref 22.4206` *(ref `24.93`)* |
+| **`UD-IQ4_XS`** *(default `backbone` + MTP, **Code**)* | `14.78–14.83 GiB` | **`286.7 tok/s`** *(810t, `B=256`)* · **`321.1`** *(2110t)* | **`74.50–82.50 tok/s`** *(**+56.0% to +72.7%**)* | `d0=93.8% d1=64.2% · 2.47 tok/cyc` (`199/256` hot/L) | `47.76 tok/s` | `EVAL PPL 9.3329` *(ref `8.78`)* · `ref 22.4206` *(ref `24.93`)* |
 | **`UD-IQ4_XS`** *(default `backbone` + MTP, **Prose 256t**)* | `14.78 GiB` | **`255.0 tok/s`** *(810t, `B=128`)* | **`63.73 tok/s`** *(**+15.2% vs v1.1**)* | `d0=69.1% d1=41.9% · 1.88 tok/cyc · 29.51ms` | `47.76 tok/s` | 100% lossless greedy match |
 | **`UD-IQ4_XS`** *(default `backbone` + MTP, **Sampled `--temp 0.7`**)* | `14.78 GiB` | — | **`63.76 tok/s`** *(15.68 ms/tok)* | `d0=73.4% d1=43.2% · 1.98 tok/cyc · 31.36ms` | — | Exact Leviathan rejection + lossless sampled `p_min=0.35` |
 | **`UD-IQ4_XS`** *(`OROCHI_S8_MODE=selective` + MTP, **Code / Prose**)* | `14.78 GiB` | **`290.2 tok/s`** *(810t)* | **`82.67` code / `65.36` prose** *(**+73.1%**)* | `d0=95.3% d1=60.5% · 2.42 tok/cyc` (`215/256` hot/L) | `47.76 tok/s` | `EVAL PPL 9.3430` (`-525 MiB` S8 diet -> extra hot experts!) |
@@ -68,7 +79,7 @@
 | **`Muse-Glimmer-1.5-30B-INT4-Q4_K`** *(52/52 L)* | `13.01 GiB` | **`441.2 tok/s`** | `440.79 tok/s` | **`29.55 tok/s`** *(prof `29.74–29.98`)* | `29.47 tok/s` | **`61.47 tok/s`** *(85.1% acc)* |
 | **`Qwen3.8-27B-IQ4_XS`** *(49 DeltaNet + 16 Attn)* | `13.70 GiB` | **`372.7 tok/s`** | `436.67 tok/s` | **`29.3–31.60 tok/s`** *(**+12.1%**)* | `28.20 tok/s` | **`54.97 tok/s`** *(1373/1373 exact)* |
 | **`Qwen3-4B-Instruct-2507-Q4_K_M`** *(36/36 L, RX 6800 XT)* | `4.48 GiB` | **`2,098.2 tok/s`** | `2,080.98 tok/s` | **`167.20 tok/s`** *(**+16.4%**)* | `143.63 tok/s` | **`236.29 tok/s`** *(1.65×)* |
-| **`Qwen3-4B-Instruct-2507-Q4_K_M`** *(**Radeon 780M iGPU**, `v2.0` `ctx=4096`)* | `2.11 GiB` | Direct-upload `ON` | — | **`35.27 tok/s`** *(`Reserve=2.0 GiB`, `0` VUID)* | — | **`34.52 tok/s`** *(live PEFT `--lora`, **0.00% overhead**)* |
+| **`Qwen3-4B-Instruct-2507-Q4_K_M`** *(**Radeon 780M iGPU**, `ctx=4096`)* | `2.11 GiB` | Direct-upload `ON` | — | **`35.27 tok/s`** *(`Reserve=2.0 GiB`, `0` VUID)* | — | **`34.52 tok/s`** *(live PEFT `--lora`, **0.00% overhead**)* |
 | **`humanizer-12b-Q4_K_M`** *(`gemma4` GeGLU)* | `6.12 GiB` | **`778.7 tok/s`** | — | **`61.81–61.92 tok/s`** *(**+17.8%**)* | `52.52 tok/s` | — |
 
 ### 4. `Muse-Glimmer-1.5-30B` Long-Context Exact VRAM KV & 1M Exact KV-Vault
@@ -106,26 +117,26 @@
 
 ### Security & Zero-Leak Teardown Receipts
 - **Zero-Dependency XSS-Safe Markdown Renderer & Vision Attachments (`src/chat_ui.hpp`):** Escapes all raw HTML before formatting, isolates link URLs from emphasis regexes, enforces strict `http(s)://`/`mailto:` scheme allowlisting, copies code via `code.textContent`, parses all 4 reasoning families (Muse, Pliny, Qwen, Gemma 4), and renders drag-and-drop / clipboard-pasted / picker images via pure DOM (`document.createElement('img')`) gated by a strict `isSafeDataImageUri` regex (`data:image/(png|jpe?g|webp|gif);base64,...` only — blocks SVG, JavaScript, and arbitrary remote URLs).
-- **Path-Confined Hot Model Switcher & `gpu_mu`-Serialized Image Endpoint (`src/server/http_server.hpp`):** Enforces `fs::canonical` root confinement (`HTTP 403` on traversal), filters secondary shards and `.mmproj` files, serializes `POST /v1/images/generations` under `gpu_mu` with strict resolution/step/prompt bounds (`256..1536` multiples of 16, `1..50` steps, `<= 4096 B` prompt), and tears down **100% of Vulkan allocations** (`DenseVulkanEngine` `384/384` + `free_vision_vulkan()` + `free_mtp_vulkan()` + `free_v12_turbo_resources()` + `ZImageDiTEngine` `42/42` + `FluxVaeDecoder` `17/17` + `OobleckVae1D` `15/15` + `AudioDitEngine` RAII).
+- **Path-Confined Hot Model Switcher & Hardened `POST /v1/images/generations` (`src/server/http_server.hpp`):** Enforces `fs::canonical` root confinement (`HTTP 403` on traversal), filters secondary shards and `.mmproj` files, serializes `POST /v1/images/generations` under `gpu_mu` with strict resolution/step/prompt bounds, locks `mmproj` to server CLI config (never parsed from HTTP JSON), and restricts HTTP `"ref"` / `"ref_images"` strictly to in-memory decoded `data:image/(png|jpe?g|webp|gif);base64,...` URIs (`HTTP 400` on any filesystem path or disallowed MIME). Tears down **100% of Vulkan allocations** (`DenseVulkanEngine` `384/384`, `QwenImage21Engine` `50/50`, `Qwen21Vae` `23/23`, `ZImageDiTEngine` `42/42`, `FluxVaeDecoder` `17/17`, `OobleckVae1D` `15/15`, `AudioDitEngine` RAII).
 
 ### Drop-In HTTP Routes & CLI Flags
 
 | Surface | Endpoints | Notes |
 |---|---|---|
 | **Web Chat UI** | `GET /`, `HEAD /`, `POST /api/start`, `GET /api/poll`, `POST /api/stop`, `POST /api/reset_cache`, `GET /api/models`, `POST /api/switch` | Embedded single-header UI; drag-and-drop/paste/picker images when `--mmproj` loaded; `apiFetch` prompts for Bearer key on `401` |
-| **OpenAI `/v1/*`** | `GET /v1/models`, `POST /v1/chat/completions` *(incl. `image_url`)*, `POST /v1/images/generations`, `POST /v1/completions` | SSE + non-stream, live `reasoning_content` split, `image_url` base64 data URIs, `b64_json` PNG output, `tools`/`tool_choice`, safe `fs::canonical` auto-hot-switch |
+| **OpenAI `/v1/*`** | `GET /v1/models`, `POST /v1/chat/completions` *(incl. `image_url`)*, `POST /v1/images/generations` *(auto-detects `Qwen-Image-2.1` / `Z-Image-Turbo`, `cfg_scale`, `negative_prompt`, base64 `ref`, `strength`, `rgba`)*, `POST /v1/completions` | SSE + non-stream, live `reasoning_content` split, `b64_json` PNG output, `tools`/`tool_choice`, safe `fs::canonical` auto-hot-switch |
 | **Ollama `/api/*`** | `HEAD /`, `GET /api/version`, `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `POST /api/chat`, `POST /api/generate` | NDJSON streaming (`stream:true` default) + non-stream, `message.thinking` split, nested `options`, auto-hot-switch |
 | **`llama-server` / Bouncer** | `GET /health` (`status:"ok"`, `vision`, `spec_mode`), `GET /props` (`vision`, `loras`, `n_ctx`, `build_info`), `GET /slots`, `OPTIONS *` (`204` CORS) | Accepts `-m`/`--model` anywhere, `--mmproj`, `--dit`/`--vae`/`--te`, `--lora <path[:scale]>`, `--mtp-draft N`, `--no-mtp`, `--main-gpu`, `--ctx-size`/`-c`, `--alias`, `--api-key` |
 
 ---
 
-## RADV / RDNA2 / RDNA3 Engine Architecture Summary (v1.0 -> v2.0)
+## RADV / RDNA2 / RDNA3 Engine Architecture Summary (v1.0 -> v2.1)
 
-1. **Native GPU Vision & 3-Axis `IMRoPE` (`shaders/vit_ops.comp`, `src/vision_encoder.hpp`, `src/engine/vision_mmproj.inc`):** `27L` Qwen3-VL/Qwen4 ViT (`S8` weights + FP32 temporal patch embed merge + `align_corners` bilinear `pos_emb`), Wave32 LDS-tiled Flash-Attention 2 (`BK=32` packed FP16 `K_T[36][33] + V[32][36]` in `10.06 KiB` LDS -> 6 WGs/CU = 24 waves/CU, 1 lane = 1 key `Q@K^T`), `2×2` spatial merger, 3-axis `IMRoPE` `[11,11,10,0]` + `mrope_delta` across `attn_gqa_{prefill,step}.comp` & `indexer_qsa.comp`, and `PLE` image token ID reset.
-2. **Native Image S3-DiT + Flux 2D VAE (`shaders/dit_ops.comp`, `shaders/vae_conv2d.comp`, `src/dit_image_engine.hpp`, `src/vae_flux_2d.hpp`):** `Z-Image-Turbo` S3-DiT (30L + refiners, `H=3840`, 30 heads `D=128`, 3-axis M-RoPE `theta=256 {32,48,48}`, DiscreteFlow Euler `shift=3.0`) with Wave32 Flash-Attention 2 (`BQ=16, BK=32` FP16-packed KV LDS, `BT=4` deferred online softmax), built-in `Qwen3-4B` penultimate-layer (`li=34`) TE with dual-brain fallback, native Vulkan Flux 2D VAE (`0.3611/0.1159` scale/shift, GroupNorm+SiLU+Conv2d+2× nearest upsample), `--lora` JIT fusion, and pure-C++ RFC 1950 PNG writer.
-3. **Native 48 kHz Stereo Audio DiT + 1D Oobleck VAE (`shaders/audio_dit_ops.comp`, `shaders/vae_conv1d.comp`, `src/dit_audio_engine.hpp`, `src/vae_oobleck_1d.hpp`):** `ACE-Step v1.5 Turbo` DiT (24L `S8`, `time_embed + time_embed_r(0)`, `out_shift`/`out_scale`, `silence_latent`), built-in `Qwen3-Embedding-0.6B` TE + CondEncoder (`Lyric 8L` + `Timbre 4L` + `TextProj`), Vulkan 1D Oobleck 48 kHz Stereo VAE (exact `SnakeBeta`, gather-form `ConvTranspose1d`, default `vae_chunk=1024` auto-clamping to `256` on `<4 GiB` GPUs), `--lora` JIT fusion, and pure-C++ 16-bit PCM `.wav` writer.
-4. **v1.2 LLM Pillars Retained:** Autonomous 1-submit `blk.40` MTP (`shaders/mtp_moe_allgpu.comp`, `0.92 ms/tok`), DP4A `int8×int8` `gemm_s8_idp.comp` + `B=128/256` MoE prefill, streaming zero-SMEM small-`B` verify, `OROCHI_S8_MODE=selective`, 6 bit-exact `IQ1/2/3` dequantizers (`src/gguf_iq_dequant.hpp`), dynamic `MAX_S4_SLABS = 32` (`~121.9 GiB`, `OROCHIB` v11), Radeon 780M iGPU direct-upload fast path, and zero-overhead FP32 JIT-fused `--lora`.
-5. **Core v1.0 + v1.1 Pillars Retained:** Forced Wave32 + Full Subgroups (`VK_EXT_subgroup_size_control`), `509.6 GB/s` phase-swizzled `gemv_s4_{off,gu_act}`, disk-`mmap` Shard-1 PLE, M2 QSA sparse attention, AVX-512 VNNI cold MoE, `6.0×` `rmsnorm_fused`, `4.48× / 9.70×` single-pass DeltaNet, `19.2 µs` GPU radix `lm_topk`, exact `512K` VRAM KV, and `100%` character-exact `1M KV-Vault`.
+1. **Native `Qwen-Image-2.1` DiT + 64-ch RGBA VAE + DoRA (`shaders/qwen21_dit_ops.comp`, `shaders/vae_qwen21.comp`, `src/dit_qwen21_engine.hpp`, `src/vae_qwen21.hpp`, `src/lora_jit.hpp`):** 32L single-stream DiT (`H=4096, F=12288, 32×D=128`), Wave32 FA2 (`BQ=16, BK=32` FP16 LDS, `BT=4` deferred softmax) with segment-causal text + split FP16 prefix-cached KV, dual-row `[t, 0]` shared `modulation.1`, exact 3-axis RoPE `{16,56,56}` `theta=10000`, `FluxScheduler`, `qwen3vl` TE alias (`qwen3vl_8b_heretic`, layer-35 pre-norm capture), direct `16×8×32` packed-FP16 64-ch RGBA VAE decoder+encoder (`VGPR=96`, fused `DupUp3D`/`AvgDown3D` skipping the `1.15 GiB` upsample buffer!), exact ComfyUI `.dora_scale` + `gate_up` split fusion, and `--ref` I2I.
+2. **Native GPU Vision & 3-Axis `IMRoPE` (`shaders/vit_ops.comp`, `src/vision_encoder.hpp`, `src/engine/vision_mmproj.inc`):** `27L` Qwen3-VL/Qwen4 ViT (`S8` weights + FP32 temporal patch embed merge + `align_corners` bilinear `pos_emb`), Wave32 LDS-tiled Flash-Attention 2 (`BK=32` packed FP16 `K_T[36][33] + V[32][36]` in `10.06 KiB` LDS -> 6 WGs/CU = 24 waves/CU), `2×2` spatial merger, 3-axis `IMRoPE` `[11,11,10,0]` + `mrope_delta`, and `PLE` image token ID reset.
+3. **Native `Z-Image-Turbo` S3-DiT + Flux 2D VAE (`shaders/dit_ops.comp`, `shaders/vae_conv2d.comp`, `src/dit_image_engine.hpp`, `src/vae_flux_2d.hpp`):** 30L + refiners, Wave32 FA2 (`BQ=16, BK=32` FP16 LDS, `BT=4` deferred softmax), built-in `Qwen3-4B` penultimate-layer (`li=34`) TE, native Vulkan Flux 2D VAE, `--lora` JIT fusion, pure-C++ PNG writer.
+4. **Native 48 kHz Stereo Audio DiT + 1D Oobleck VAE (`shaders/audio_dit_ops.comp`, `shaders/vae_conv1d.comp`, `src/dit_audio_engine.hpp`, `src/vae_oobleck_1d.hpp`):** `ACE-Step v1.5 Turbo` DiT (24L `S8`), `Qwen3-Embedding-0.6B` TE + CondEncoder, Vulkan 1D Oobleck 48 kHz Stereo VAE (exact `SnakeBeta`, gather-form `ConvTranspose1d`, default `vae_chunk=1024` auto-clamping to `256` on `<4 GiB` GPUs), `--lora` JIT fusion, pure-C++ `.wav` writer.
+5. **v1.0–v1.2 LLM Pillars Retained:** Autonomous 1-submit `blk.40` MTP (`0.92 ms/tok`), DP4A `int8×int8` `gemm_s8_idp.comp` + `B=128/256` MoE prefill, streaming zero-SMEM small-`B` verify, `OROCHI_S8_MODE=selective`, 6 bit-exact `IQ1/2/3` dequantizers, dynamic `MAX_S4_SLABS = 32` (`~121.9 GiB`, `OROCHIB` v11), Radeon 780M iGPU direct-upload fast path, zero-overhead FP32 JIT-fused `--lora`, `509.6 GB/s` phase-swizzled `gemv_s4`, disk-`mmap` Shard-1 PLE, M2 QSA, AVX-512 VNNI cold MoE, `512K` exact VRAM KV, and `1M` character-exact KV-Vault.
 
 ---
 
@@ -139,29 +150,36 @@ ln -sf orochi build/blackadder
 # Probe GPU capabilities (works on dGPUs & Radeon 780M unified-memory iGPUs)
 ./build/blackadder probe --gpu 1
 
-# Vision + Qwen4-35B-A3B CLI
-./build/blackadder run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --mmproj /path/to/mmproj-BF16.gguf --image /path/to/image.jpg \
-  --gpu 1 --ctx 8192 --temp 0.0 --max-tokens 256 --prompt "Describe this image in detail."
+# Qwen-Image-2.1 + Qwen3-VL-8B-Heretic T2I (supports ComfyUI DoRA --lora, --rgba, --no-prefix-cache)
+./build/blackadder imagine \
+  --dit /path/to/qwen-image-2.1-Q4_K_M.gguf --vae /path/to/qwen_image_2.1_vae_bf16.safetensors \
+  --te /path/to/qwen3vl_8b_heretic-Q4_K_M.gguf --lora /path/to/qwen-image-2.1-fix-1.0-comfy.safetensors \
+  --prompt "..." --width 1024 --height 1024 --steps 12 --cfg 4.0 --seed 42 --gpu 1 -o out.png
 
-# Native Image Generation (Z-Image-Turbo S3-DiT + Flux 2D VAE -> PNG; supports --lora)
+# Qwen-Image-2.1 Image-to-Image (--ref + --strength)
+./build/blackadder imagine \
+  --dit /path/to/qwen-image-2.1-Q4_K_M.gguf --vae /path/to/qwen_image_2.1_vae_bf16.safetensors \
+  --te /path/to/qwen3vl_8b_heretic-Q4_K_M.gguf --ref input.png --strength 0.65 \
+  --prompt "..." --width 512 --height 512 --steps 12 --cfg 4.0 --seed 42 --gpu 1 -o edit.png
+
+# Z-Image-Turbo S3-DiT + Flux 2D VAE (auto-detected)
 ./build/blackadder imagine \
   --dit /path/to/z_image_turbo-Q4_K.gguf --vae /path/to/ae.safetensors --te /path/to/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
-  --prompt "..." --width 1024 --height 1024 --steps 8 --seed 42 --shift 3.0 --gpu 1 -o out.png
+  --prompt "..." --width 1024 --height 1024 --steps 8 --seed 42 --shift 3.0 --gpu 1 -o zimage.png
 
-# Native 48 kHz Stereo Music Generation (ACE-Step v1.5 Turbo + Oobleck 1D VAE -> WAV; supports --lora)
+# ACE-Step v1.5 Turbo 48 kHz Stereo Music -> WAV
 ./build/blackadder compose \
   --dit /path/to/acestep-v15-turbo-Q8_0.gguf --vae /path/to/vae-BF16.gguf --te /path/to/Qwen3-Embedding-0.6B-Q8_0.gguf \
   --caption "cinematic dark synthwave, 118 bpm" --lyrics "[Instrumental]" \
   --duration 15 --steps 8 --seed 42 --shift 3.0 --gpu 1 -o out.wav
 
-# Omnimodal HTTP Server (Web UI + Vision image_url + /v1/images/generations + OpenAI + Ollama + llama-server)
+# Vision + Qwen4-35B-A3B CLI
 ./build/blackadder run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --mmproj /path/to/mmproj-BF16.gguf \
-  --dit /path/to/z_image_turbo-Q4_K.gguf --vae /path/to/ae.safetensors --te /path/to/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
-  --host 0.0.0.0 --port 8099 --gpu 1 --ctx 65536 --models-dir /path/to/models
+  --mmproj /path/to/mmproj-BF16.gguf --image /path/to/image.jpg \
+  --gpu 1 --ctx 8192 --temp 0.0 --max-tokens 256 --prompt "Describe this image in detail."
 
 # Diagnostic / A/B env toggles
+OROCHI_NO_PREFIX_CACHE=1                # Disable Qwen-Image-2.1 FP16 KV prefix cache (force full recompute every step)
 OROCHI_S8_MODE=backbone|selective|hc|0  # qwen4exp S8 backbone scope (default: backbone; selective=0x19F saves 525 MiB)
 OROCHI_MTP_DRAFT=2                      # Native blk.40 MTP draft horizon 0..7 (default: 2; --mtp-draft N / --no-mtp)
 OROCHI_MTP_PMIN=0.35                    # Lossless draft early-stop threshold for d>=1 (default: 0.35; 0 disables)
@@ -178,7 +196,8 @@ OROCHI_PROF_STEP=1                      # Print GPU vs CPU-LM ms/tok breakdown e
 
 ## Honest Disclosures
 
-1. **IDP `Q8_K32` Prefill & Speculative Sum-Order Tie-Breaks:** Same IEEE-754 floating-point summation-order behavior as `v1.0`–`v1.2` (`OROCHI_NO_IDP=1` forces FP32-accumulated tiled prefill; `Qwen3.8-27B` `--spec` verified `1373/1373` byte-exact; native `blk.40` MTP uses exact Leviathan et al. rejection sampling with `0.00135` empirical TV distance at `N=200,000`).
-2. **DPM Clock Binning on Dense Models (`Qwen3.8-27B`):** On RX 6800 XT under Linux Mesa RADV, back-to-back runs of `Qwen3.8-27B` can land in two adjacent GPU DPM clock bins (`~29.3 tok/s` vs `~31.6 tok/s`, observed identically on `v1.1`–`v2.0`).
-3. **Flash-Attention 2 Packed FP16 KV LDS (`dit_ops.comp`, `vit_ops.comp`):** Packs K/V tiles to IEEE-754 FP16 in LDS (`±65000`/`±65500` clamp) while keeping Q/K dot products and online softmax accumulation in FP32 — matches FlashAttention-2 numerical precision (`Z-Image-Turbo` FA2 vs FP32 reference visually verified razor-sharp, `PSNR 25.78 dB`; `Qwen4` Vision HD OCR 100% letter-for-letter exact).
-4. **Vision Multi-Turn Prefix Cache & MTP Scope:** Multimodal image turns bypass `blk.40` MTP and prefix-cache reuse (automatically restoring `mtp_active` via RAII guard after each turn) so 3-axis `IMRoPE` `mrope_delta` and KV cache positions stay 100% aligned across text and image turns.
+1. **IDP `Q8_K32` Prefill & Speculative Sum-Order Tie-Breaks:** Same IEEE-754 floating-point summation-order behavior as `v1.0`–`v2.0` (`OROCHI_NO_IDP=1` forces FP32-accumulated tiled prefill; `Qwen3.8-27B` `--spec` verified `1373/1373` byte-exact; native `blk.40` MTP uses exact Leviathan et al. rejection sampling with `0.00135` empirical TV distance at `N=200,000`).
+2. **DPM Clock Binning on Dense Models (`Qwen3.8-27B`):** On RX 6800 XT under Linux Mesa RADV, back-to-back runs of `Qwen3.8-27B` can land in two adjacent GPU DPM clock bins (`~29.3 tok/s` vs `~31.6 tok/s`).
+3. **Flash-Attention 2 Packed FP16 KV LDS & Packed-FP16 VAE Weights (`dit_ops.comp`, `qwen21_dit_ops.comp`, `vit_ops.comp`, `vae_qwen21.comp`):** Packs K/V tiles (and Qwen-Image-2.1 VAE Conv weights) to IEEE-754 FP16 while accumulating dot products, online softmax, and conv tile sums in FP32 — matches reference quality (`Qwen-Image-2.1` `512`/`1024`/DoRA/`--ref` and `Z-Image-Turbo` visually verified razor-sharp; `Qwen4` Vision HD OCR 100% letter-for-letter exact).
+4. **Qwen-Image-2.1 `--ref` Mode Scope:** `--ref` executes full native GPU `Qwen21Vae::encode` + flow-matching img2img (`--strength`, default `0.75`) + `Qwen21Vae::decode` round-trip. Full VLM vision-slot multi-reference editing additionally requires a standalone `Qwen3-VL-8B` `mmproj` GGUF paired with raw-layer multimodal capture.
+5. **Vision Multi-Turn Prefix Cache & MTP Scope:** Multimodal image turns bypass `blk.40` MTP and prefix-cache reuse (automatically restoring `mtp_active` via RAII guard after each turn) so 3-axis `IMRoPE` `mrope_delta` and KV cache positions stay 100% aligned across text and image turns.
