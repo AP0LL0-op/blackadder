@@ -455,12 +455,27 @@ int main(int argc, char** argv) {
     }
     double dt_dec = std::max(1e-6, std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count());
     if (eng.mtp_active && eng.mtp_cycles > 0) { // [v1.2-mtp]
-        printf("\n[MTP SPEC] cycles=%llu | acc=%llu/%llu (%.1f%%) | avg_tok/cyc=%.2f | draft_max=%d",
+        printf("\n[MTP SPEC] cycles=%llu | acc=%llu/%llu (%.1f%%) | avg_tok/cyc=%.2f | draft_max=%d |",
                (unsigned long long)eng.mtp_cycles,
                (unsigned long long)eng.mtp_acc_tot, (unsigned long long)eng.mtp_draft_tot,
                eng.mtp_draft_tot ? 100.0 * (double)eng.mtp_acc_tot / (double)eng.mtp_draft_tot : 0.0,
                (double)(eng.mtp_cycles + eng.mtp_acc_tot) / (double)eng.mtp_cycles,
                eng.mtp_draft_max);
+        for (int d = 0; d < eng.mtp_draft_max && d < 7; ++d) {
+            if (eng.mtp_pos_draft[d] == 0) continue;
+            printf(" d%d=%.1f%%(%llu/%llu)", d,
+                   100.0 * (double)eng.mtp_pos_acc[d] / (double)eng.mtp_pos_draft[d],
+                   (unsigned long long)eng.mtp_pos_acc[d], (unsigned long long)eng.mtp_pos_draft[d]);
+        }
+        if (eng.mtp_prof_cyc > 0) {
+            double n = (double)eng.mtp_prof_cyc;
+            double tot = eng.mtp_prof_draft_ms + eng.mtp_prof_snap_ms + eng.mtp_prof_verify_ms +
+                         eng.mtp_prof_restore_ms + eng.mtp_prof_catchup_ms;
+            printf("\n[MTP PROF] avg/%llu cyc: draft=%.2fms | snap=%.2fms | verify=%.2fms | restore=%.2fms | catchup=%.2fms | tot=%.2fms",
+                   (unsigned long long)eng.mtp_prof_cyc,
+                   eng.mtp_prof_draft_ms / n, eng.mtp_prof_snap_ms / n, eng.mtp_prof_verify_ms / n,
+                   eng.mtp_prof_restore_ms / n, eng.mtp_prof_catchup_ms / n, tot / n);
+        }
     } else if (eng.ngram_spec_enabled && eng.ngram_cycles > 0) {
         printf("\n[NGRAM SPEC] cycles=%llu | acc=%llu/%llu (%.1f%%) | avg_tok/cyc=%.2f | step_fallbacks=%llu",
                (unsigned long long)eng.ngram_cycles,

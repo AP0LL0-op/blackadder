@@ -187,10 +187,15 @@ public:
     int  mtp_full_idx = -1;
     int  mtp_trunk_n_full = 0;
     uint64_t mtp_cycles = 0, mtp_draft_tot = 0, mtp_acc_tot = 0;
+    uint64_t mtp_pos_draft[8]{}, mtp_pos_acc[8]{};
+    double mtp_prof_draft_ms = 0.0, mtp_prof_snap_ms = 0.0, mtp_prof_verify_ms = 0.0, mtp_prof_restore_ms = 0.0, mtp_prof_catchup_ms = 0.0;
+    uint64_t mtp_prof_cyc = 0;
+    bool mtp_allgpu_moe_ok = false;
     std::vector<int> mtp_exp_slot;
     std::vector<uint32_t> mtp_exp_hits;
     VkBuf b_mtp_e_in{}, b_mtp_h_verify{}, b_mtp_h_pending{}, b_mtp_h_in{}, b_mtp_h_cur{}, b_mtp_eh_in{}, b_mtp_pool_acc_snap{};
-    VkPipe p_mtp_eh_prep{}, p_mtp_eh_proj{}, p_mtp_eh_proj_b{};
+    VkBuf b_mtp_rlog{}, b_mtp_route{};
+    VkPipe p_mtp_eh_prep{}, p_mtp_eh_proj{}, p_mtp_eh_proj_b{}, p_mtp_moe_allgpu{};
 
     // Zero-Copy PCIe Gen4/5 Host-Pinned 4-bit S4 Cold Verifier (0% extra VRAM! 25.6 GB/s PCIe || CPU!)
     static constexpr int MAX_PCIE_SLABS = 4;

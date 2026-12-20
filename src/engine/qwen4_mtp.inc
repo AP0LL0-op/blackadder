@@ -98,6 +98,7 @@
         free_pipe(p_mtp_eh_prep);
         free_pipe(p_mtp_eh_proj);
         free_pipe(p_mtp_eh_proj_b);
+        free_pipe(p_mtp_moe_allgpu);
         free_buf(b_mtp_e_in);
         free_buf(b_mtp_h_verify);
         free_buf(b_mtp_h_pending);
@@ -105,7 +106,10 @@
         free_buf(b_mtp_h_cur);
         free_buf(b_mtp_eh_in);
         free_buf(b_mtp_pool_acc_snap);
+        free_buf(b_mtp_rlog);
+        free_buf(b_mtp_route);
         mtp_active = false;
+        mtp_allgpu_moe_ok = false;
         mtp_synced_len = 0;
         mtp_in_verify = false;
         mtp_defer_sample = false;
@@ -128,6 +132,7 @@
         const size_t W = (size_t)C.hc_width();
         const size_t cap = std::max<size_t>((size_t)MAX_MOE_PREFILL_B, batch_cap);
         const size_t idim = (size_t)std::max(1, C.indexer_key_length);
+        const size_t MI = (size_t)C.moe_intermediate_size;
 
         b_mtp_e_in          = make_buf(cap * H * 4ULL, S, DL);
         b_mtp_h_verify      = make_buf(cap * W * 4ULL, S, DL);
@@ -136,26 +141,58 @@
         b_mtp_h_cur         = make_buf(W * 4ULL, S, DL);
         b_mtp_eh_in         = make_buf(cap * (size_t)C.n_hc * (2ULL * H) * 4ULL, S, DL);
         b_mtp_pool_acc_snap = make_buf(idim * 4ULL, S, DL);
+        b_mtp_rlog          = make_buf(std::max<size_t>(256ULL, (size_t)(C.num_experts + 2) * 4ULL), S, DL);
+        b_mtp_route         = make_buf(std::max<size_t>(256ULL, (size_t)(C.num_experts_per_tok + 1) * 8ULL), S, DL);
 
         p_mtp_eh_prep   = make_pipe_mem(mtp_ops_spv, mtp_ops_spv_len, {b_mtp_e_in, b_mtp_h_in, b_misc, b_mtp_eh_in}, 28, false);
         p_mtp_eh_proj   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_mtp_eh_in, b_hc_x}, 32, true);
         p_mtp_eh_proj_b = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_mtp_eh_in, b_hc_x_b}, 32, true);
 
         const auto& ML = model.mtp.layer;
+        const bool allgpu_ok = (ML.gpu_hot_experts == C.num_experts) &&
+                               (C.num_experts > 0 && C.num_experts <= 256) &&
+                               (C.num_experts_per_tok > 0 && C.num_experts_per_tok <= 16) &&
+                               (ML.gpu_exp_slab >= 0 && ML.gpu_exp_slab < 4) &&
+                               ((H & 31ULL) == 0ULL) && ((MI & 31ULL) == 0ULL) &&
+                               ((model.exp_one_bytes & 15ULL) == 0ULL) &&
+                               ((ML.gpu_exp_off & 15ULL) == 0ULL) &&
+                               ((model.exp_off_gq & 15ULL) == 0ULL) &&
+                               ((model.exp_off_uq & 15ULL) == 0ULL) &&
+                               ((model.exp_off_dq & 15ULL) == 0ULL) &&
+                               ((model.exp_off_gs & 3ULL) == 0ULL) &&
+                               ((model.exp_off_us & 3ULL) == 0ULL) &&
+                               ((model.exp_off_ds & 3ULL) == 0ULL) &&
+                               (b_eh.size >= (size_t)C.num_experts_per_tok * MI * 4ULL) &&
+                               (b_sub.size >= H * 4ULL) && (b_x.size >= H * 4ULL);
+        if (allgpu_ok) {
+            VkBuf slabs4[4] = {b_slab0, b_slab1, b_slab2, b_slab3};
+            VkBuf exp_slab = slabs4[ML.gpu_exp_slab & 3];
+            p_mtp_moe_allgpu = make_pipe_mem(
+                mtp_moe_allgpu_spv, mtp_moe_allgpu_spv_len,
+                {exp_slab, exp_slab, b_xn, b_mtp_rlog, b_mtp_route, b_eh, b_sub, b_x, b_misc, b_eh},
+                76, true);
+            mtp_allgpu_moe_ok = (p_mtp_moe_allgpu.pipe != VK_NULL_HANDLE);
+        }
+
         mtp_exp_slot.assign(C.num_experts, -1);
         mtp_exp_hits.assign(C.num_experts, 0u);
         for (int e = 0; e < C.num_experts; ++e)
             mtp_exp_slot[e] = (e < ML.gpu_hot_experts) ? e : -(e - ML.gpu_hot_experts + 1);
 
+        std::memset(mtp_pos_draft, 0, sizeof(mtp_pos_draft));
+        std::memset(mtp_pos_acc, 0, sizeof(mtp_pos_acc));
+        mtp_prof_draft_ms = mtp_prof_snap_ms = mtp_prof_verify_ms = mtp_prof_restore_ms = mtp_prof_catchup_ms = 0.0;
+        mtp_prof_cyc = 0;
         mtp_active = true;
         mtp_synced_len = 0;
         mtp_in_verify = false;
         mtp_defer_sample = false;
         reset_mtp_state();
-        printf("[OROCHI MTP] Native blk.40 NextN active: draft_max=%d | %d/%d hot experts | S8 backbone | KV slot=%d | QSA idx=%d | scratch=%.1f MiB\n",
-               mtp_draft_max, ML.gpu_hot_experts, C.num_experts, C.num_hidden_layers, mtp_full_idx,
+        printf("[OROCHI MTP] Native blk.40 NextN active: draft_max=%d | %d/%d hot experts | allgpu_moe=%d | S8 backbone | KV slot=%d | QSA idx=%d | scratch=%.1f MiB\n",
+               mtp_draft_max, ML.gpu_hot_experts, C.num_experts, (int)mtp_allgpu_moe_ok, C.num_hidden_layers, mtp_full_idx,
                (double)(b_mtp_e_in.size + b_mtp_h_verify.size + b_mtp_h_pending.size + b_mtp_h_in.size +
-                        b_mtp_h_cur.size + b_mtp_eh_in.size + b_mtp_pool_acc_snap.size) / 1048576.0);
+                        b_mtp_h_cur.size + b_mtp_eh_in.size + b_mtp_pool_acc_snap.size +
+                        b_mtp_rlog.size + b_mtp_route.size) / 1048576.0);
         fflush(stdout);
         return true;
     }
@@ -260,7 +297,8 @@
 
     // Exact BF16 rerank -> normalized sparse probability distribution (mirrors finish_lm_rerank_and_sample)
     void mtp_compute_dist(const float* x, std::vector<std::pair<float, int>>& top,
-                          const std::vector<int>& rec_view, std::vector<std::pair<int, float>>& out_probs) const {
+                          const std::vector<int>& rec_view, std::vector<std::pair<int, float>>& out_probs,
+                          float* out_top1_p = nullptr) const {
         const auto& C = model.cfg;
         const int H = C.hidden_size, V = C.vocab_size;
         for (int eid : C.eos_token_ids) mtp_add_to_candidates(top, eid, V);
@@ -297,6 +335,12 @@
             float bs = -1e30f;
             for (size_t i = 0; i < n_top; ++i)
                 if (std::isfinite(exact_sc[i]) && exact_sc[i] > bs) { bs = exact_sc[i]; best_id = top[i].second; }
+            if (out_top1_p) {
+                double sp = 0.0;
+                for (size_t i = 0; i < n_top; ++i)
+                    if (std::isfinite(exact_sc[i])) sp += std::exp((double)exact_sc[i] - (double)bs);
+                *out_top1_p = (sp > 0.0) ? (float)(1.0 / sp) : 1.0f;
+            }
             out_probs.push_back({best_id, 1.0f});
             return;
         }
@@ -416,9 +460,14 @@
     // Single-token blk.40 forward pass.
     //   first_step=true: reads b_mtp_h_pending; first_step=false: reads b_mtp_h_in (chained h_nextn from prior draft).
     //   snapshot_d0_pool=true: saves blk.40's QSA pool_acc after updating pos -> b_mtp_pool_acc_snap.
-    //   skip_lm=true: advances KV/QSA/h_nextn only (no LM head).
+    //   skip_lm=true: advances KV/QSA only (no LM head).
+    //   restore_d0_pool=true: restores blk.40's QSA pool_acc from b_mtp_pool_acc_snap before mode=0 update.
+    //   copy_from_verify_1=true: fuses m_end==1 h_verify[0]->h_in and h_verify[1]->h_pending into opening cmdbuf.
+    //   post_copy_h_cur=true: with skip_lm=true, fuses b_mtp_h_cur->b_mtp_h_pending after eh_prep has read old pending.
     int mtp_forward_one(int tok_id, int pos, bool first_step, bool skip_lm, bool snapshot_d0_pool,
-                        const std::vector<int>* rec_view = nullptr, MtpDraftDist* out_dist = nullptr) {
+                        const std::vector<int>* rec_view = nullptr, MtpDraftDist* out_dist = nullptr,
+                        bool restore_d0_pool = false, bool copy_from_verify_1 = false, bool post_copy_h_cur = false,
+                        float* out_top1_p = nullptr) {
         const auto& C = model.cfg;
         const auto& ML = model.mtp.layer;
         const int H = C.hidden_size, V = C.vocab_size;
@@ -472,12 +521,23 @@
         mtp_fill_embed_io(&tok_id, 1);
 
         // Submission 1: eh_prep -> eh_proj -> hc_attn_mix -> QSA -> FullAttn -> hc_attn_combine -> hc_ffn_mix -> router + shexp
+        // (When mtp_allgpu_moe_ok && !skip_lm: entire draft step executes in ONE single Vulkan submit!)
         begin_cmd();
         VkBufferCopy c_e{0, 0, (VkDeviceSize)H * 4ULL};
         vkCmdCopyBuffer(cmd, b_io.buf, b_mtp_e_in.buf, 1, &c_e);
-        if (first_step) {
+        if (copy_from_verify_1) {
+            VkBufferCopy ch{0, 0, (VkDeviceSize)W * 4ULL};
+            vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_in.buf, 1, &ch);
+            VkBufferCopy cp{(VkDeviceSize)W * 4ULL, 0, (VkDeviceSize)W * 4ULL};
+            vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_pending.buf, 1, &cp);
+        } else if (first_step) {
             VkBufferCopy c_h{0, 0, (VkDeviceSize)W * 4ULL};
             vkCmdCopyBuffer(cmd, b_mtp_h_pending.buf, b_mtp_h_in.buf, 1, &c_h);
+        }
+        if (restore_d0_pool && C.has_sparse_indexer && mtp_full_idx >= 0) {
+            const uint32_t idim = (uint32_t)C.indexer_key_length;
+            VkBufferCopy c_pr{0, (VkDeviceSize)mtp_full_idx * idim * 4ULL, (VkDeviceSize)idim * 4ULL};
+            vkCmdCopyBuffer(cmd, b_mtp_pool_acc_snap.buf, b_idx_pool_acc.buf, 1, &c_pr);
         }
         transfer_barrier();
 
@@ -567,6 +627,11 @@
                        qsa_active ? (uint32_t)idx_top_pools : 0u};
             dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads + lnkv);
             if (skip_lm) { // [v1.2-mtp] KV+QSA-only fast exit: post-ph=0 ops are dead outputs (pending_h comes from trunk)
+                if (post_copy_h_cur && b_mtp_h_cur.buf) {
+                    transfer_barrier();
+                    VkBufferCopy cp{0, 0, (VkDeviceSize)W * 4ULL};
+                    vkCmdCopyBuffer(cmd, b_mtp_h_cur.buf, b_mtp_h_pending.buf, 1, &cp);
+                }
                 submit_and_wait();
                 return 0;
             }
@@ -586,6 +651,96 @@
         emit_hc_mix_1(ML.hc_ffn_norm_off, ML.hc_ffn_down_inject, ML.hc_ffn_up, hc_lo_str);
 
         struct RouterPC { uint32_t ro, so, H, ne; } rpc{ML.router_off, ML.sh_gate_off, (uint32_t)H, (uint32_t)NE};
+        if (mtp_allgpu_moe_ok) { // [v1.2-mtp] 1-submit all-GPU blk.40 MoE + hc_head_mix + LM head (0 mid-layer CPU stalls!)
+            struct MtpMoePC {
+                uint32_t mode, H, MI, NE, TK, flags, act_mode, rbias_off;
+                uint32_t exp_base_u4, exp_base_s32, exp_one_u4, exp_one_s32;
+                uint32_t off_gq_u4, off_gs_s32, off_uq_u4, off_us_s32, off_dq_u4, off_ds_s32;
+                float routed_scale;
+            };
+            const uint32_t mflags = (C.use_sigmoid_router ? 1u : 0u) |
+                                    (C.norm_topk_prob ? 2u : 0u) |
+                                    (ML.has_shared_gate ? 4u : 0u) |
+                                    (ML.has_shared_expert ? 8u : 0u) |
+                                    (ML.has_router_bias ? 16u : 0u);
+            MtpMoePC mpc{
+                0u, (uint32_t)H, (uint32_t)MI, (uint32_t)NE, (uint32_t)TK, mflags, act_mode,
+                ML.has_router_bias ? ML.router_bias_off : 0u,
+                (uint32_t)(ML.gpu_exp_off >> 4), (uint32_t)(ML.gpu_exp_off >> 2),
+                (uint32_t)(model.exp_one_bytes >> 4), (uint32_t)(model.exp_one_bytes >> 2),
+                (uint32_t)(model.exp_off_gq >> 4), (uint32_t)(model.exp_off_gs >> 2),
+                (uint32_t)(model.exp_off_uq >> 4), (uint32_t)(model.exp_off_us >> 2),
+                (uint32_t)(model.exp_off_dq >> 4), (uint32_t)(model.exp_off_ds >> 2),
+                C.routed_scaling_factor
+            };
+            dispatch(p_router, &rpc, sizeof(rpc), ((uint32_t)NE + 4u) / 4u);
+            if (ML.has_shared_expert) {
+                emit_w(p_sl_g, p_s8_g, ML.wgate);
+                emit_w(p_sl_u, p_s8_u, ML.wup);
+            }
+            transfer_barrier();
+            VkBufferCopy c_rlog{(VkDeviceSize)H * 4ULL, 0, (VkDeviceSize)(NE + (ML.has_shared_gate ? 1 : 0)) * 4ULL};
+            vkCmdCopyBuffer(cmd, b_rb.buf, b_mtp_rlog.buf, 1, &c_rlog);
+            if (ML.has_shared_expert) {
+                VecPC vsw{act_mode, (uint32_t)C.shared_expert_intermediate_size, 1.0f, 0u};
+                dispatch(p_swiglu, &vsw, sizeof(vsw), ((uint32_t)C.shared_expert_intermediate_size + 255u) / 256u);
+            }
+            transfer_barrier();
+            dispatch(p_mtp_moe_allgpu, &mpc, sizeof(mpc), 1u);
+            if (ML.has_shared_expert) emit_w(p_sl_d, p_s8_d, ML.wdown);
+            barrier();
+            mpc.mode = 1u;
+            dispatch2d(p_mtp_moe_allgpu, &mpc, sizeof(mpc), ((uint32_t)MI + 7u) / 8u, (uint32_t)TK);
+            barrier();
+            mpc.mode = 2u;
+            dispatch(p_mtp_moe_allgpu, &mpc, sizeof(mpc), ((uint32_t)H + 7u) / 8u);
+            barrier();
+
+            emit_hc_combine_1(p_hc_ops_moe, hc_lo_str);
+            transfer_barrier();
+            VkBufferCopy c_hn{0, 0, (VkDeviceSize)W * 4ULL};
+            vkCmdCopyBuffer(cmd, b_hc_x.buf, b_mtp_h_in.buf, 1, &c_hn);
+            transfer_barrier();
+
+            emit_hc_mix_1(model.mtp.hc_head_norm_off, model.mtp.hc_head_down, model.mtp.hc_head_up, R);
+            transfer_barrier();
+            VkBufferCopy c_out{0, 0, (VkDeviceSize)H * 4ULL};
+            vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_out);
+
+            const int topk_k = (samp_temp <= 1e-4f) ? 64 : std::min(256, std::max(128, samp_top_k * 2));
+            if (gpu_lm_active && !lm_full_rerank) {
+                GemvS4PC lpc{(uint32_t)(lm_s4_mat.off_q >> 4), (uint32_t)(lm_s4_mat.off_s >> 2), 0u, 0u, (uint32_t)V, (uint32_t)H, 0u, 1.0f};
+                dispatch(p_lm_s4, &lpc, sizeof(lpc), ((uint32_t)V + 7u) / 8u);
+                struct TopKPC { uint32_t phase, V, K, K_loc, logits_off, tmp_off, out_off; };
+                uint32_t k_loc = (topk_k <= 64) ? 16u : 32u;
+                barrier();
+                TopKPC tk0{0u, (uint32_t)V, (uint32_t)topk_k, k_loc, 0u, 0u, 0u};
+                dispatch(p_lm_topk, &tk0, sizeof(tk0), 128u);
+                barrier();
+                TopKPC tk1{1u, (uint32_t)V, (uint32_t)topk_k, k_loc, 0u, 0u, 0u};
+                dispatch(p_lm_topk, &tk1, sizeof(tk1), 1u);
+            }
+            submit_and_wait();
+
+            const float* x_fin = (const float*)b_rb.mapped;
+            std::vector<std::pair<float, int>> top;
+            if (gpu_lm_active && !lm_full_rerank) {
+                mtp_unpack_topk((const uint32_t*)b_lm_topk_rb.mapped, topk_k, top);
+            } else {
+                mtp_cpu_stage1_topk(x_fin, topk_k, top);
+            }
+            if (top.empty()) {
+                fprintf(stderr, "[OROCHI MTP ERR] Empty LM candidate set during draft step!\n");
+                std::exit(1);
+            }
+            const std::vector<int>& rv = rec_view ? *rec_view : recent_toks;
+            std::vector<std::pair<int, float>> probs;
+            mtp_compute_dist(x_fin, top, rv, probs, out_top1_p);
+            int tok = mtp_sample_dist(probs);
+            if (out_dist) { out_dist->chosen = tok; out_dist->probs = std::move(probs); }
+            return tok;
+        }
+
         dispatch(p_router, &rpc, sizeof(rpc), ((uint32_t)NE + 4u) / 4u);
         transfer_barrier();
         VkBufferCopy c_xn{0, 0, (VkDeviceSize)H * 4ULL};
@@ -733,7 +888,7 @@
         }
         const std::vector<int>& rv = rec_view ? *rec_view : recent_toks;
         std::vector<std::pair<int, float>> probs;
-        mtp_compute_dist(x_fin, top, rv, probs);
+        mtp_compute_dist(x_fin, top, rv, probs, out_top1_p);
         int tok = mtp_sample_dist(probs);
         if (out_dist) { out_dist->chosen = tok; out_dist->probs = std::move(probs); }
         return tok;
@@ -742,7 +897,8 @@
     // Batched blk.40 catch-up / prefill (skip_lm=true always; advances KV & QSA slot mtp_full_idx).
     //   h_from_verify=false (prefill): h[0]=b_mtp_h_pending, h[1..B-1]=b_mtp_h_verify[0..B-2]; updates b_mtp_h_pending <- b_mtp_h_verify[B-1].
     //   h_from_verify=true  (verify catch-up for m_end accepted drafts): h[0..B-1]=b_mtp_h_verify[0..B-1]; updates b_mtp_h_pending <- b_mtp_h_verify[B].
-    void mtp_forward_batch(const int* tok_ids, int B, int pos0, bool h_from_verify) {
+    //   restore_d0_pool=true: fuses b_mtp_pool_acc_snap -> b_idx_pool_acc before QSA mode=0 update (saves 1 submit/cyc).
+    void mtp_forward_batch(const int* tok_ids, int B, int pos0, bool h_from_verify, bool restore_d0_pool = false) {
         if (!mtp_active || B <= 0) return;
         const auto& C = model.cfg;
         const auto& ML = model.mtp.layer;
@@ -759,21 +915,20 @@
         const uint32_t aout_dim = std::max(q_dim, lin_vdim);
 
         if (B == 1) {
-            begin_cmd();
             if (h_from_verify) {
-                VkBufferCopy ch{0, 0, (VkDeviceSize)W * 4ULL};
-                vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_in.buf, 1, &ch);
-                VkBufferCopy cp{(VkDeviceSize)W * 4ULL, 0, (VkDeviceSize)W * 4ULL};
-                vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_pending.buf, 1, &cp);
+                mtp_forward_one(tok_ids[0], pos0, /*first_step=*/false, /*skip_lm=*/true, /*snapshot_d0_pool=*/false,
+                                nullptr, nullptr, restore_d0_pool, /*copy_from_verify_1=*/true, /*post_copy_h_cur=*/false);
             } else {
+                begin_cmd();
                 VkBufferCopy ch{0, 0, (VkDeviceSize)W * 4ULL};
                 vkCmdCopyBuffer(cmd, b_mtp_h_pending.buf, b_mtp_h_in.buf, 1, &ch);
                 transfer_barrier(); // [v1.2-mtp] prevent WAR hazard before overwriting b_mtp_h_pending
                 VkBufferCopy cp{0, 0, (VkDeviceSize)W * 4ULL};
                 vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_pending.buf, 1, &cp);
+                submit_and_wait();
+                mtp_forward_one(tok_ids[0], pos0, /*first_step=*/false, /*skip_lm=*/true, /*snapshot_d0_pool=*/false,
+                                nullptr, nullptr, restore_d0_pool, false, false);
             }
-            submit_and_wait();
-            mtp_forward_one(tok_ids[0], pos0, /*first_step=*/false, /*skip_lm=*/true, /*snapshot_d0_pool=*/false);
             mtp_synced_len = pos0 + 1;
             return;
         }
@@ -832,6 +987,11 @@
             transfer_barrier(); // [v1.2-mtp] prevent WAR hazard before overwriting b_mtp_h_pending
             VkBufferCopy cp{(VkDeviceSize)(B - 1) * W * 4ULL, 0, (VkDeviceSize)W * 4ULL};
             vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_pending.buf, 1, &cp);
+        }
+        if (restore_d0_pool && C.has_sparse_indexer && mtp_full_idx >= 0) {
+            const uint32_t idim = (uint32_t)C.indexer_key_length;
+            VkBufferCopy c_pr{0, (VkDeviceSize)mtp_full_idx * idim * 4ULL, (VkDeviceSize)idim * 4ULL};
+            vkCmdCopyBuffer(cmd, b_mtp_pool_acc_snap.buf, b_idx_pool_acc.buf, 1, &c_pr);
         }
         transfer_barrier();
 
@@ -895,11 +1055,8 @@
     // Advance MTP by 1 token right after standalone step() saved trunk h_pos into b_mtp_h_cur.
     void mtp_catchup_from_step(int tok_id, int pos) {
         if (!mtp_active || mtp_in_verify) return;
-        mtp_forward_one(tok_id, pos, /*first_step=*/true, /*skip_lm=*/true, /*snapshot_d0_pool=*/false);
-        begin_cmd();
-        VkBufferCopy cp{0, 0, (VkDeviceSize)model.cfg.hc_width() * 4ULL};
-        vkCmdCopyBuffer(cmd, b_mtp_h_cur.buf, b_mtp_h_pending.buf, 1, &cp);
-        submit_and_wait();
+        mtp_forward_one(tok_id, pos, /*first_step=*/true, /*skip_lm=*/true, /*snapshot_d0_pool=*/false,
+                        nullptr, nullptr, false, false, /*post_copy_h_cur=*/true);
         mtp_synced_len = pos + 1;
     }
 
@@ -918,6 +1075,19 @@
             return;
         }
 
+        static const bool prof_mtp = (std::getenv("OROCHI_PROF_MTP") && std::atoi(std::getenv("OROCHI_PROF_MTP")) != 0);
+        static const float mtp_pmin = []() {
+            const char* e = std::getenv("OROCHI_MTP_PMIN");
+            if (!e) return 0.0f;
+            float v = (float)std::atof(e);
+            return (std::isfinite(v) && v > 0.0f) ? std::min(v, 1.0f) : 0.0f;
+        }();
+        auto tp_now = []() { return std::chrono::steady_clock::now(); };
+        auto ms_diff = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        const auto t_d0 = prof_mtp ? tp_now() : std::chrono::steady_clock::time_point{};
+
         const bool is_sampled = (samp_temp > 1e-4f);
         int draft[MAX_MTP_DRAFT + 1];
         draft[0] = cur_tok;
@@ -927,19 +1097,24 @@
         int B = 1;
         for (int d = 0; d < max_k; ++d) {
             MtpDraftDist dd;
+            float top1_p = 1.0f;
             int dt = mtp_forward_one(draft[d], pos_cur + d, /*first_step=*/(d == 0),
                                      /*skip_lm=*/false, /*snapshot_d0_pool=*/(d == 0),
-                                     &draft_rec, is_sampled ? &dd : nullptr);
+                                     &draft_rec, is_sampled ? &dd : nullptr,
+                                     false, false, false, (!is_sampled && mtp_pmin > 0.0f) ? &top1_p : nullptr);
+            if (!is_sampled && mtp_pmin > 0.0f && top1_p < mtp_pmin && d > 0) break;
             draft[B++] = dt;
             if (is_sampled) draft_dists.push_back(std::move(dd));
             draft_rec.push_back(dt);
             bool eos = false;
             for (int e : C.eos_token_ids) if (dt == e) { eos = true; break; }
-            if (eos) break;
+            if (eos || (!is_sampled && mtp_pmin > 0.0f && top1_p < mtp_pmin)) break;
         }
+        const auto t_s0 = prof_mtp ? tp_now() : std::chrono::steady_clock::time_point{};
 
         // Verify [cur_tok, d_0, ..., d_{K-1}] in ONE trunk batched forward pass!
         if (C.has_deltanet) snapshot_state();
+        const auto t_v0 = prof_mtp ? tp_now() : std::chrono::steady_clock::time_point{};
         std::vector<int> base_recent = recent_toks;
         int exact_next[MAX_MTP_DRAFT + 1]{};
         int m_end = B - 1;
@@ -982,6 +1157,7 @@
         }
 
         for (int i = 0; i <= m_end; ++i) out_emitted.push_back(exact_next[i]);
+        const auto t_r0 = prof_mtp ? tp_now() : std::chrono::steady_clock::time_point{};
 
         // Rollback trunk DeltaNet/PLE/QSA on partial reject
         if (m_end < B - 1) {
@@ -995,29 +1171,51 @@
                 kv_tok_ids.resize((size_t)(pos_cur + m_end + 1));
             }
         }
+        const auto t_c0 = prof_mtp ? tp_now() : std::chrono::steady_clock::time_point{};
 
-        // Restore blk.40 QSA pool_acc strictly to exact pos_cur (d=0 snapshot)
-        if (C.has_sparse_indexer && mtp_full_idx >= 0) {
-            const uint32_t idim = (uint32_t)C.indexer_key_length;
-            begin_cmd();
-            VkBufferCopy c_pa{0, (VkDeviceSize)mtp_full_idx * idim * 4ULL, (VkDeviceSize)idim * 4ULL};
-            vkCmdCopyBuffer(cmd, b_mtp_pool_acc_snap.buf, b_idx_pool_acc.buf, 1, &c_pa);
-            submit_and_wait();
-        }
-
-        // Catch up blk.40 KV & QSA on accepted drafts (d_0..d_{m_end-1}) using trunk's exact h_verify[0..m_end-1],
-        // and advance b_mtp_h_pending <- h_verify[m_end].
+        // Restore blk.40 QSA pool_acc strictly to exact pos_cur (fused into catch-up or pending copy — saves 1 submit/cyc!)
+        const bool need_pool_restore = (C.has_sparse_indexer && mtp_full_idx >= 0);
         if (m_end > 0) {
-            mtp_forward_batch(draft + 1, m_end, pos_cur + 1, /*h_from_verify=*/true);
+            mtp_forward_batch(draft + 1, m_end, pos_cur + 1, /*h_from_verify=*/true, need_pool_restore);
         } else {
             begin_cmd();
+            if (need_pool_restore) {
+                const uint32_t idim = (uint32_t)C.indexer_key_length;
+                VkBufferCopy c_pa{0, (VkDeviceSize)mtp_full_idx * idim * 4ULL, (VkDeviceSize)idim * 4ULL};
+                vkCmdCopyBuffer(cmd, b_mtp_pool_acc_snap.buf, b_idx_pool_acc.buf, 1, &c_pa);
+            }
             VkBufferCopy cp{0, 0, (VkDeviceSize)C.hc_width() * 4ULL};
             vkCmdCopyBuffer(cmd, b_mtp_h_verify.buf, b_mtp_h_pending.buf, 1, &cp);
             submit_and_wait();
             mtp_synced_len = pos_cur + 1;
         }
+        const auto t_end = prof_mtp ? tp_now() : std::chrono::steady_clock::time_point{};
 
+        const int K_draft = B - 1;
+        for (int d = 0; d < K_draft && d < 7; ++d) {
+            mtp_pos_draft[d]++;
+            if (d < m_end) mtp_pos_acc[d]++;
+        }
         mtp_cycles++;
-        mtp_draft_tot += (uint64_t)(B - 1);
+        mtp_draft_tot += (uint64_t)K_draft;
         mtp_acc_tot   += (uint64_t)m_end;
+        if (prof_mtp) {
+            mtp_prof_draft_ms   += ms_diff(t_d0, t_s0);
+            mtp_prof_snap_ms    += ms_diff(t_s0, t_v0);
+            mtp_prof_verify_ms  += ms_diff(t_v0, t_r0);
+            mtp_prof_restore_ms += ms_diff(t_r0, t_c0);
+            mtp_prof_catchup_ms += ms_diff(t_c0, t_end);
+            mtp_prof_cyc++;
+            if (mtp_prof_cyc % 16 == 0) {
+                double n = (double)mtp_prof_cyc;
+                double tot = mtp_prof_draft_ms + mtp_prof_snap_ms + mtp_prof_verify_ms + mtp_prof_restore_ms + mtp_prof_catchup_ms;
+                fprintf(stderr, "\n[MTP PROF /%llu cyc] draft=%.2fms | snap=%.2fms | verify=%.2fms | restore=%.2fms | catchup=%.2fms | tot=%.2fms |",
+                        (unsigned long long)mtp_prof_cyc, mtp_prof_draft_ms / n, mtp_prof_snap_ms / n,
+                        mtp_prof_verify_ms / n, mtp_prof_restore_ms / n, mtp_prof_catchup_ms / n, tot / n);
+                for (int d = 0; d < mtp_draft_max && d < 7; ++d)
+                    if (mtp_pos_draft[d])
+                        fprintf(stderr, " d%d=%.0f%%", d, 100.0 * (double)mtp_pos_acc[d] / (double)mtp_pos_draft[d]);
+                fprintf(stderr, "\n");
+            }
+        }
     }

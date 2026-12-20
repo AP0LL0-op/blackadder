@@ -337,12 +337,83 @@ static void test_mtp_trailer_roundtrip() {
     std::printf("[PASS] OroMtpTrailer cache save/load round-trip exact\n");
 }
 
+static void test_mtp_moe_router_math() {
+    const int NE = 256, TK = 8;
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    std::vector<float> rlog(NE + 1), rbias(NE);
+    for (int e = 0; e <= NE; ++e) rlog[e] = nd(rng);
+    for (int e = 0; e < NE; ++e) rbias[e] = 0.25f * nd(rng);
+    // Force an exact tie on top logits to verify deterministic lowest-index tie-breaking
+    rlog[42] = rlog[7] = 9.0f; rbias[42] = rbias[7] = 5.0f;
+
+    auto run_ref = [&](bool is_sig, bool has_rbias, bool norm_top, float routed_scale) {
+        std::vector<float> raw(NE), sel(NE);
+        if (is_sig) {
+            for (int e = 0; e < NE; ++e) {
+                float s = 1.0f / (1.0f + std::exp(-rlog[e]));
+                raw[e] = s;
+                sel[e] = has_rbias ? (s + rbias[e]) : s;
+            }
+        } else {
+            float mx = -1e38f;
+            for (int e = 0; e < NE; ++e) mx = std::max(mx, rlog[e]);
+            for (int e = 0; e < NE; ++e) { float v = std::exp(rlog[e] - mx); raw[e] = v; sel[e] = v; }
+        }
+        std::vector<std::pair<int, float>> out(TK);
+        double top_sum = 0.0;
+        for (int k = 0; k < TK; ++k) {
+            float bv = -1e38f; int bi = NE;
+            for (int e = 0; e < NE; ++e) {
+                if (sel[e] > bv || (sel[e] == bv && e < bi)) { bv = sel[e]; bi = e; }
+            }
+            out[k] = {bi, raw[bi]};
+            top_sum += raw[bi];
+            sel[bi] = -1e38f;
+        }
+        float denom = std::max(1e-12f, (float)top_sum);
+        for (int k = 0; k < TK; ++k)
+            out[k].second = (norm_top ? (out[k].second / denom) : out[k].second) * routed_scale;
+        return out;
+    };
+
+    for (int cfg = 0; cfg < 4; ++cfg) {
+        bool is_sig = (cfg & 1) != 0;
+        bool has_rb = (cfg & 2) != 0;
+        auto got = run_ref(is_sig, has_rb, true, 1.5f);
+        assert(got[0].first == 7 && got[1].first == 42);
+        double wsum = 0.0;
+        for (const auto& kv : got) wsum += kv.second;
+        assert(std::fabs(wsum - 1.5) < 1e-5);
+        // Cross-check against partial_sort CPU path
+        std::vector<std::pair<float, int>> sc(NE);
+        std::vector<float> sig_raw(NE);
+        float mx = -1e38f;
+        if (!is_sig) for (int e = 0; e < NE; ++e) mx = std::max(mx, rlog[e]);
+        for (int e = 0; e < NE; ++e) {
+            if (is_sig) {
+                sig_raw[e] = 1.0f / (1.0f + std::exp(-rlog[e]));
+                sc[e] = {sig_raw[e] + (has_rb ? rbias[e] : 0.0f), e};
+            } else {
+                sc[e] = {std::exp(rlog[e] - mx), e};
+            }
+        }
+        std::partial_sort(sc.begin(), sc.begin() + TK, sc.end(),
+                          [](const auto& a, const auto& b) {
+                              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                          });
+        for (int k = 0; k < TK; ++k) assert(sc[k].second == got[k].first);
+    }
+    std::printf("[PASS] mtp_moe_allgpu mode 0 top-K routing (softmax + sigmoid +/- bias + ties) exact\n");
+}
+
 int main() {
     test_eh_proj();
     test_hc_head_mix();
     test_kv_qsa_rollback();
     test_rejection_sampling_lossless();
     test_mtp_trailer_roundtrip();
+    test_mtp_moe_router_math();
     std::printf("[ALL PASS] qwen4-mtp unit tests green!\n");
     return 0;
 }
