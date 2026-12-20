@@ -137,6 +137,7 @@
             q4_extra_vram += (uint64_t)(std::max(1, tmp_cfg.n_full_layers) + (mtp_want ? 1 : 0)) * mp * (uint64_t)std::max(1, tmp_cfg.indexer_key_length) * 2ULL;
         }
         if (mtp_want) q4_extra_vram += (24ULL << 20); // [v1.2-mtp] scratch buffers (covers B=128 moe_prefill_b)
+        if (!mmproj_path.empty()) q4_extra_vram += (640ULL << 20); // [v2.0-vision] mmproj S8 weights + aliased ViT scratch
         uint64_t reserve  = 340ULL * 1024 * 1024 + kv_bytes_vram + st_bytes + q4_extra_vram;
         uint64_t weight_budget = (total_vram_bytes > reserve) ? (total_vram_bytes - reserve) : (total_vram_bytes / 2);
         // Round down to 64 MiB boundary so .cache filenames remain stable across minor desktop VRAM jitter
@@ -1296,11 +1297,12 @@
 
         idx_top_pools = (C.has_sparse_indexer && C.indexer_compress_ratio > 0) ? std::max(1, C.indexer_top_k / C.indexer_compress_ratio) : 0;
         b_idx_sel = make_buf(idx_top_pools > 0 ? (batch_cap * (size_t)(1 + idx_top_pools) * 4ULL) : 256ULL, S, DL);
+        b_mrope_pos = make_buf(std::max<size_t>(16ULL, batch_cap * 16ULL), S, DL); // [v2.0-vision]
 
         p_rmsnorm     = make_pipe_mem(rmsnorm_spv, rmsnorm_spv_len, {b_x, b_misc, b_xn}, 16, false);
         p_rmsnorm_sub = make_pipe_mem(rmsnorm_spv, rmsnorm_spv_len, {b_sub, b_misc, b_xn}, 16, false);
         p_rmsnorm_f   = make_pipe_mem(rmsnorm_fused_spv, rmsnorm_fused_spv_len, {b_x, b_sub, b_misc, b_xn}, 32, true);
-        p_attn        = make_pipe_mem(attn_gqa_step_spv, attn_gqa_step_spv_len, {b_q, b_k, b_v, b_misc, b_qrot, b_kcache, b_vcache, b_aout, b_attn_split, b_idx_sel}, 92, true);
+        p_attn        = make_pipe_mem(attn_gqa_step_spv, attn_gqa_step_spv_len, {b_q, b_k, b_v, b_misc, b_qrot, b_kcache, b_vcache, b_aout, b_attn_split, b_idx_sel}, 96, true); // [v2.0-vision]
         p_conv1d      = make_pipe_mem(conv1d_silu_spv, conv1d_silu_spv_len, {b_qkv, b_misc, b_conv, b_qkv_act}, 12, false);
         p_deltanet    = make_pipe_mem(deltanet_off_spv, deltanet_off_spv_len, {b_state, b_qkv_act, b_z, b_xn, b_misc, b_aout}, 44, false);
         p_swiglu      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_gate, b_up, b_h}, 16, false);
@@ -1399,7 +1401,7 @@
             p_scale_xb      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_x_b, b_x_b, b_x_b}, 16, false);
             p_conv1d_b      = make_pipe_mem(conv1d_batch_spv, conv1d_batch_spv_len, {b_qkv_b, b_misc, b_conv, b_qkv_act_b}, 16, false);
             p_deltanet_b    = make_pipe_mem(deltanet_batch_spv, deltanet_batch_spv_len, {b_state, b_qkv_act_b, b_z_b, b_xn_b, b_misc, b_aout_b}, 56, false);
-            p_attn_prefill  = make_pipe_mem(attn_gqa_prefill_spv, attn_gqa_prefill_spv_len, {b_q_b, b_k_b, b_v_b, b_misc, b_qrot_b, b_kcache, b_vcache, b_aout_b, b_idx_sel}, 96, true);
+            p_attn_prefill  = make_pipe_mem(attn_gqa_prefill_spv, attn_gqa_prefill_spv_len, {b_q_b, b_k_b, b_v_b, b_misc, b_qrot_b, b_kcache, b_vcache, b_aout_b, b_idx_sel, b_mrope_pos}, 104, true); // [v2.0-vision]
             if (gpu_s2_active) {
                 VkBuf& s2_xn   = s2_use_fwht ? b_xn_rot   : b_xn;
                 VkBuf& s2_xn_b = s2_use_fwht ? b_xn_rot_b : b_xn_b;
@@ -1790,9 +1792,9 @@
                 p_idx_k_b[s] = make_pipe_mem(gemm_s4_batch_spv, gemm_s4_batch_spv_len, {sb, sb, b_xn_b, b_idx_k_b}, 32, true);
             }
             p_idx_ops   = make_pipe_mem(indexer_qsa_spv, indexer_qsa_spv_len,
-                                        {b_idx_k,   b_idx_q,   b_misc, b_idx_pool_acc, b_idx_pool_k, b_idx_qrot, b_idx_scores, b_idx_sel}, 64, false);
+                                        {b_idx_k,   b_idx_q,   b_misc, b_idx_pool_acc, b_idx_pool_k, b_idx_qrot, b_idx_scores, b_idx_sel}, 68, false); // [v2.0-vision]
             p_idx_ops_b = make_pipe_mem(indexer_qsa_spv, indexer_qsa_spv_len,
-                                        {b_idx_k_b, b_idx_q_b, b_misc, b_idx_pool_acc, b_idx_pool_k, b_idx_qrot, b_idx_scores, b_idx_sel}, 64, false);
+                                        {b_idx_k_b, b_idx_q_b, b_misc, b_idx_pool_acc, b_idx_pool_k, b_idx_qrot, b_idx_scores, b_idx_sel}, 68, false); // [v2.0-vision]
             begin_cmd();
             vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
             submit_and_wait();
@@ -1878,6 +1880,7 @@
             }
         }
         if (mtp_active_plan) init_mtp_vulkan(S, DL, batch_cap); // [v1.2-mtp]
+        if (!mmproj_path.empty()) init_vision_vulkan(mmproj_path); // [v2.0-vision]
 
         int max_h_dim = std::max(I, moe_tk * moe_mi);
         cpu_x.resize(H); cpu_x_rot.resize(H); cpu_h.resize(max_h_dim); cpu_sub.resize(H);

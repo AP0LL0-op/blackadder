@@ -147,6 +147,7 @@
             uint32_t ph, kv_base, pos, max_slots, nq, nkv, D, rd, flags, qn, kn, qb, kb, vb;
             float eps, theta, asc;
             uint32_t n_splits, win_len, write_slot, hot_len, recall_base, recall_len;
+            int32_t mrope_delta; // [v2.0-vision]
         };
         struct GemmBatchPC { uint32_t q, s, x_str_v4, y_str_f32, M, K, B; float sc; };
         auto emit_b = [&](const VkPipe* bl, const S4Matrix& m, uint32_t x_str_f32, uint32_t y_str_f32) {
@@ -281,6 +282,8 @@
                         uint32_t qn, kn, qb, kb, vb, q_ts, kv_ts, ao_ts;
                         float eps, theta, asc;
                         uint32_t win_len, slot0, qsa_sel_stride;
+                        uint32_t mrope_sec;   // [v2.0-vision]
+                        int32_t  mrope_delta; // [v2.0-vision]
                     };
                     uint32_t flags = (L.has_qk_norm ? 1u : 0u) | (C.one_plus_w_norm ? 2u : 0u)
                                    | (L.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
@@ -290,7 +293,7 @@
                                        (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                        L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                                        (uint32_t)q_proj_out, (uint32_t)kv_dim, (uint32_t)aout_dim,
-                                       C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, 0u};
+                                       C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, 0u, 0u, mrope_pos_delta}; // [v2.0-vision]
                     dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), (uint32_t)C.num_attention_heads + lnkv, (uint32_t)B);
                     barrier();
                     pfpc.ph = 1;
@@ -324,7 +327,7 @@
                                (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                                C.rms_norm_eps, l_theta, l_asc, n_splits, win_len,
-                               batch_slot0 + (uint32_t)b, batch_slot0 + (uint32_t)b + 1u, kv_vault.hot_limit, 0u};
+                               batch_slot0 + (uint32_t)b, batch_slot0 + (uint32_t)b + 1u, kv_vault.hot_limit, 0u, mrope_pos_delta}; // [v2.0-vision]
                     dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads + lnkv);
                     barrier();
                     apc.ph = 1;
@@ -505,6 +508,8 @@
                         uint32_t qn, kn, qb, kb, vb, q_ts, kv_ts, ao_ts;
                         float eps, theta, asc;
                         uint32_t win_len, slot0, qsa_sel_stride;
+                        uint32_t mrope_sec;   // [v2.0-vision]
+                        int32_t  mrope_delta; // [v2.0-vision]
                     };
                     uint32_t flags = (L.has_qk_norm ? 1u : 0u) | (C.one_plus_w_norm ? 2u : 0u)
                                    | (L.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
@@ -514,7 +519,7 @@
                                        (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                        L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                                        (uint32_t)q_proj_out, (uint32_t)kv_dim, (uint32_t)aout_dim,
-                                       C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, 0u};
+                                       C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, 0u, 0u, mrope_pos_delta}; // [v2.0-vision]
                     dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), (uint32_t)C.num_attention_heads + lnkv, (uint32_t)B);
                     barrier();
                     pfpc.ph = 1;
@@ -549,7 +554,7 @@
                                lhd, lrd, flags,
                                L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                                C.rms_norm_eps, l_theta, l_asc, n_splits, win_len,
-                               batch_slot0 + (uint32_t)b, batch_slot0 + (uint32_t)b + 1u, kv_vault.hot_limit, 0u};
+                               batch_slot0 + (uint32_t)b, batch_slot0 + (uint32_t)b + 1u, kv_vault.hot_limit, 0u, mrope_pos_delta}; // [v2.0-vision]
                     dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads + lnkv);
                     barrier();
                     apc.ph = 1;
@@ -926,13 +931,13 @@
                     VkBufferCopy ck{(VkDeviceSize)fi * (size_t)MAX_NGRAM_B * idim * 4ULL, 0, (VkDeviceSize)B_keep * idim * 4ULL};
                     vkCmdCopyBuffer(cmd, b_idx_k_save.buf, b_idx_k_b.buf, 1, &ck);
                     transfer_barrier();
-                    struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
+                    struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; int32_t mrope_delta; }; // [v2.0-vision]
                     uint32_t n_comp = ((uint32_t)(pos0 + B_keep)) / (uint32_t)std::max(1, C.indexer_compress_ratio);
                     IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos0, (uint32_t)B_keep,
                               idim, (uint32_t)C.indexer_head_count, (uint32_t)C.layer_rot_dim(li),
                               (uint32_t)C.indexer_compress_ratio, n_comp, (uint32_t)idx_top_pools,
                               L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps,
-                              C.layer_rope_theta(li), 1.0f / std::sqrt((float)idim)};
+                              C.layer_rope_theta(li), 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
                     dispatch(p_idx_ops_b, &ipc, sizeof(ipc), 1u);
                     transfer_barrier();
                 }
@@ -1042,10 +1047,20 @@
     // Fast Batched MoE Prefill & Verify (B=1..64):
     //   - DP4A gemm_s4_idp (B>=32) & Batched GPU GEMM for Attention / DeltaNet, Dense layers, and Shared Experts
     //   - Grouped GPU Hot Experts (each active expert weight read ONCE/batch!) || Zen 4 AVX-512 VNNI Batched CPU Cold Experts
+    // [v2.0-vision] Multimodal embedding + 3-axis M-RoPE prefill (reuses prefill_moe_batch with zero overhead when unused).
+    void prefill_multimodal_embeddings(const int* tok_ids, const float* img_embd_flat, const int* embd_slot_map,
+                                       const vision::VisionTokenCoord* mrope_coords, int B, int pos0,
+                                       bool skip_lm = true, int* out_next_toks = nullptr, int* out_match_end = nullptr) {
+        prefill_moe_batch(tok_ids, B, pos0, skip_lm, out_next_toks, out_match_end,
+                          img_embd_flat, embd_slot_map, mrope_coords);
+    }
+
     void prefill_moe_batch(const int* tok_ids, int B, int pos0,
-                           bool skip_lm = true, int* out_next_toks = nullptr, int* out_match_end = nullptr) {
+                           bool skip_lm = true, int* out_next_toks = nullptr, int* out_match_end = nullptr,
+                           const float* opt_img_embd = nullptr, const int* opt_embd_slot = nullptr,
+                           const vision::VisionTokenCoord* opt_mrope = nullptr) { // [v2.0-vision]
         const auto& C = model.cfg;
-        if (!C.is_moe || B <= 1) {
+        if (!C.is_moe || (B <= 1 && !opt_img_embd && !opt_mrope)) {
             int match_end = std::max(0, B - 1);
             for (int b = 0; b < B; ++b) {
                 int tok = step(tok_ids[b], pos0 + b, skip_lm);
@@ -1060,7 +1075,9 @@
             for (int off = 0; off < B; off += b_chunk) {
                 int bc = std::min(b_chunk, B - off);
                 prefill_moe_batch(tok_ids + off, bc, pos0 + off, skip_lm,
-                                  out_next_toks ? (out_next_toks + off) : nullptr, nullptr);
+                                  out_next_toks ? (out_next_toks + off) : nullptr, nullptr,
+                                  opt_img_embd, opt_embd_slot ? (opt_embd_slot + off) : nullptr,
+                                  opt_mrope ? (opt_mrope + off) : nullptr);
             }
             if (out_match_end) *out_match_end = B - 1;
             return;
@@ -1070,7 +1087,10 @@
         int SI = C.shared_expert_intermediate_size;
         if (pos0 == 0) { kv_tok_ids.clear(); kv_vault.reset(); }
         for (int b = 0; b < B; ++b) {
-            int tid = (tok_ids[b] >= 0 && tok_ids[b] < V) ? tok_ids[b] : 0;
+            bool is_img = (opt_img_embd && opt_embd_slot && opt_embd_slot[b] >= 0);
+            int tid = is_img
+                ? ((C.image_token_id >= 0) ? C.image_token_id : ((C.ple_eos_token_id >= 0) ? C.ple_eos_token_id : 0))
+                : ((tok_ids[b] >= 0 && tok_ids[b] < V) ? tok_ids[b] : 0);
             if (pos0 + b == (int)kv_tok_ids.size()) kv_tok_ids.push_back(tid);
         }
         if (kv_vault.active) {
@@ -1084,15 +1104,19 @@
         std::vector<std::vector<float>> Xn_b(B, std::vector<float>(H));
         std::vector<std::vector<float>> Sub_b(B, std::vector<float>(H));
         for (int b = 0; b < B; ++b) {
-            int tid = (tok_ids[b] >= 0 && tok_ids[b] < V) ? tok_ids[b] : 0;
-            const uint16_t* erow = model.embed_bf16.data() + (size_t)tid * H;
-            const float esc = C.embed_scale;
-            for (int i = 0; i < H; ++i) X_b[b][i] = bf16_to_f32(erow[i]) * esc;
-            if (C.embed_rms_norm) {
-                double ss = 0.0;
-                for (int i = 0; i < H; ++i) ss += (double)X_b[b][i] * (double)X_b[b][i];
-                float inv = 1.0f / std::sqrt((float)(ss / (double)H) + C.rms_norm_eps);
-                for (int i = 0; i < H; ++i) X_b[b][i] *= inv;
+            if (opt_img_embd && opt_embd_slot && opt_embd_slot[b] >= 0) { // [v2.0-vision]
+                std::memcpy(X_b[b].data(), opt_img_embd + (size_t)opt_embd_slot[b] * (size_t)H, (size_t)H * 4ULL);
+            } else {
+                int tid = (tok_ids[b] >= 0 && tok_ids[b] < V) ? tok_ids[b] : 0;
+                const uint16_t* erow = model.embed_bf16.data() + (size_t)tid * H;
+                const float esc = C.embed_scale;
+                for (int i = 0; i < H; ++i) X_b[b][i] = bf16_to_f32(erow[i]) * esc;
+                if (C.embed_rms_norm) {
+                    double ss = 0.0;
+                    for (int i = 0; i < H; ++i) ss += (double)X_b[b][i] * (double)X_b[b][i];
+                    float inv = 1.0f / std::sqrt((float)(ss / (double)H) + C.rms_norm_eps);
+                    for (int i = 0; i < H; ++i) X_b[b][i] *= inv;
+                }
             }
         }
 
@@ -1177,7 +1201,7 @@
         VecPC va_b{1, (uint32_t)(B * H), 1.0f, 0};
         struct HcPC  { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
         struct PlePC { uint32_t mode, B, H, n_hc, pos0, kern, dil, nk, nq, nc, cw; float eps; uint32_t save; };
-        struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
+        struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; int32_t mrope_delta; }; // [v2.0-vision]
         const float inv_nhc = C.has_hc ? (1.0f / (float)C.n_hc) : 1.0f;
         const uint32_t hc_lo_str = C.has_hc ? (uint32_t)(C.hc_low_rank + C.n_hc) : 0u;
         const uint32_t dn_nk = (uint32_t)C.lin_nk | (C.deltanet_tiled_v ? 0x80000000u : 0u) | (C.has_hc ? 0x40000000u : 0u);
@@ -1253,6 +1277,17 @@
                 vkCmdCopyBuffer(cmd, b_ple_emb_b_stg.buf, b_ple_emb_b.buf, 1, &c_ple);
             }
             submit_and_wait();
+        }
+        // [v2.0-vision] Upload 3-axis M-RoPE (t, y, x, 0) coordinates when multimodal prefill is active
+        const bool use_mrope_b = (opt_mrope != nullptr && b_mrope_pos.buf != VK_NULL_HANDLE);
+        if (use_mrope_b) {
+            VkBuf stg_mr = make_host_pinned_buf((VkDeviceSize)B * 16ULL, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memcpy(stg_mr.mapped, opt_mrope, (size_t)B * 16ULL);
+            begin_cmd();
+            VkBufferCopy c_mr{0, 0, (VkDeviceSize)B * 16ULL};
+            vkCmdCopyBuffer(cmd, stg_mr.buf, b_mrope_pos.buf, 1, &c_mr);
+            submit_and_wait();
+            free_buf(stg_mr);
         }
 
         static const bool prof_pf = (std::getenv("OROCHI_PROF_PREFILL") != nullptr); // [v1.2-turbo]
@@ -1381,7 +1416,7 @@
                     IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos0, (uint32_t)B,
                               idim, inh, lrd, kpool,
                               n_comp, (uint32_t)idx_top_pools, L.idx_k_norm_off, L.idx_q_norm_off,
-                              C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim)};
+                              C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
                     dispatch(p_idx_ops_b, &ipc, sizeof(ipc), 1u);
                     if (n_comp > (uint32_t)idx_top_pools) {
                         barrier();
@@ -1406,12 +1441,12 @@
                             if (n_comp_b <= (uint32_t)idx_top_pools) {
                                 IdxPC ipc3{3u, fi, (uint32_t)idx_max_pools, pb, (uint32_t)b * qsa_stride,
                                            idim, inh, lrd, kpool, n_comp_b, (uint32_t)idx_top_pools,
-                                           L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim)};
+                                           L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
                                 dispatch(p_idx_ops_b, &ipc3, sizeof(ipc3), 1u);
                             } else {
                                 IdxPC ipc1{1u, fi, (uint32_t)idx_max_pools, pb, (uint32_t)b,
                                            idim, inh, lrd, kpool, n_comp_b, (uint32_t)idx_top_pools,
-                                           L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim)};
+                                           L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
                                 dispatch(p_idx_ops_b, &ipc1, sizeof(ipc1), inh);
                                 barrier();
                                 IdxPC ipc2 = ipc1; ipc2.mode = 2u;
@@ -1435,17 +1470,24 @@
                     uint32_t qn, kn, qb, kb, vb, q_ts, kv_ts, ao_ts;
                     float eps, theta, asc;
                     uint32_t win_len, slot0, qsa_sel_stride;
+                    uint32_t mrope_sec;   // [v2.0-vision]
+                    int32_t  mrope_delta; // [v2.0-vision]
                 };
+                uint32_t m_sec_pack = (uint32_t)(C.mrope_sections[0] & 0xFF)
+                                    | ((uint32_t)(C.mrope_sections[1] & 0xFF) << 8u)
+                                    | ((uint32_t)(C.mrope_sections[2] & 0xFF) << 16u);
                 uint32_t flags = (L.has_qk_norm ? 1u : 0u) | (C.one_plus_w_norm ? 2u : 0u)
                                | (L.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
                                | (C.has_v_norm ? 16u : 0u) | (L.k_eq_v ? 32u : 0u)
                                | (C.layer_rope_prop(li) ? 64u : 0u)
-                               | (qsa_sel_stride > 0u ? 128u : 0u);
+                               | (qsa_sel_stride > 0u ? 128u : 0u)
+                               | (use_mrope_b ? 256u : 0u); // [v2.0-vision]
                 AttnPrefillPC pfpc{0, kv_layer_base_u32[li], (uint32_t)pos0, (uint32_t)B, kv_layer_max_slots[li],
                                    (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                    L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                                    (uint32_t)q_proj_out, (uint32_t)kv_dim, (uint32_t)aout_dim,
-                                   C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, qsa_sel_stride};
+                                   C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, qsa_sel_stride,
+                                   m_sec_pack, mrope_pos_delta}; // [v2.0-vision]
                 dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), (uint32_t)C.num_attention_heads + lnkv, (uint32_t)B);
                 barrier();
                 pfpc.ph = 1;
@@ -1851,7 +1893,11 @@
         }
         // [v1.2-mtp] Sync blk.<L> KV/QSA during prefill (when not inside MTP verify cycle)
         if (mtp_active && !mtp_in_verify) {
-            mtp_forward_batch(tok_ids, B, pos0, /*h_from_verify=*/false);
+            if (use_mrope_b) {
+                mtp_synced_len = pos0 + B; // [v2.0-vision] image chunk prefill bypasses blk.40 MTP sync
+            } else {
+                mtp_forward_batch(tok_ids, B, pos0, /*h_from_verify=*/false);
+            }
         }
         if (kv_vault.active) kv_vault.hot_len = batch_slot0 + (uint32_t)(skip_lm ? B : (match_end + 1));
         if (out_match_end) *out_match_end = match_end;

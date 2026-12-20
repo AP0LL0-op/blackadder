@@ -26,6 +26,7 @@ layout(std430, binding = 5) buffer          KCache { uint  k_cache[]; };
 layout(std430, binding = 6) buffer          VCache { uint  v_cache[]; };
 layout(std430, binding = 7) writeonly buffer AOut  { float a_out[]; };
 layout(std430, binding = 8) readonly buffer SelPools { uint sel_pools[]; };
+layout(std430, binding = 9) readonly buffer MRoPE    { ivec4 mrope_pos[]; }; // [v2.0-vision]
 
 layout(push_constant) uniform PC {
     uint phase;           // 0 = Q/K/V prep + KV write; 1 = Batched Causal Flash-Attention
@@ -37,7 +38,7 @@ layout(push_constant) uniform PC {
     uint n_kv;
     uint head_dim;        // 64, 128, 256, or 512
     uint rot_dim;
-    uint flags;           // b0:qk_norm b1:1+w_qk b2:qkv_bias b3:q_gate b4:v_norm b5:k_eq_v b6:rope_prop b7:qsa_sparse
+    uint flags;           // b0:qk_norm b1:1+w_qk b2:qkv_bias b3:q_gate b4:v_norm b5:k_eq_v b6:rope_prop b7:qsa_sparse b8:mrope_pos
     uint qn_off;
     uint kn_off;
     uint qb_off;
@@ -52,6 +53,8 @@ layout(push_constant) uniform PC {
     uint win_len;         // 0 = full context, >0 = sliding window ring buffer
     uint slot0;           // physical starting KV slot for batch (== pos0 when KvVault off)
     uint qsa_sel_stride;  // 0 = dense; >0 = 1 + top_pools stride in sel_pools (sel_pools[b*stride] = K)
+    uint mrope_sec;       // [v2.0-vision] packed sections: sec0 | (sec1<<8) | (sec2<<16)
+    int  mrope_delta;     // [v2.0-vision] rope pos delta for post-image pure-text batches
 } pc;
 
 // Aliased LDS: s_tile_k/s_tile_v double as s_knib/s_vnib in phase 0; s_red[0..15]/[16..31] + s_tile_k[0..511] merge D==128 warps (6,912 B total).
@@ -153,6 +156,11 @@ void main() {
         uint half_r = pc.rot_dim >> 1u;
         uint half_d = D >> 1u;
         uint qrot_base = b * (pc.n_q * D) + h * D;
+        bool use_mrope = ((pc.flags & 256u) != 0u); // [v2.0-vision]
+        ivec4 mp = use_mrope ? mrope_pos[b] : ivec4(int(pos) + pc.mrope_delta);
+        uint m_s0 = pc.mrope_sec & 0xFFu;
+        uint m_s1 = (pc.mrope_sec >> 8u) & 0xFFu;
+        uint m_s2 = (pc.mrope_sec >> 16u) & 0xFFu;
         for (uint pass = 0u; pass < 4u; ++pass) {
             if (pass * 128u >= D) break;
             uint e = tid + pass * 128u;
@@ -174,12 +182,26 @@ void main() {
                 } else {
                     if (e < half_r) {
                         float inv_f = pow(pc.rope_theta, -float(2u * e) / float(pc.rot_dim));
-                        float ang = float(pos) * inv_f;
+                        int p_e = mp.x;
+                        if (use_mrope) {
+                            uint r3 = e % 3u;
+                            if (r3 == 1u && e < 3u * m_s1)      p_e = mp.y;
+                            else if (r3 == 2u && e < 3u * m_s2) p_e = mp.z;
+                            else if (r3 == 0u && e < 3u * m_s0) p_e = mp.x;
+                        }
+                        float ang = float(p_e) * inv_f;
                         out_v = s_buf[e] * cos(ang) - s_buf[e + half_r] * sin(ang);
                     } else if (e < pc.rot_dim) {
                         uint j = e - half_r;
                         float inv_f = pow(pc.rope_theta, -float(2u * j) / float(pc.rot_dim));
-                        float ang = float(pos) * inv_f;
+                        int p_e = mp.x;
+                        if (use_mrope) {
+                            uint r3 = j % 3u;
+                            if (r3 == 1u && j < 3u * m_s1)      p_e = mp.y;
+                            else if (r3 == 2u && j < 3u * m_s2) p_e = mp.z;
+                            else if (r3 == 0u && j < 3u * m_s0) p_e = mp.x;
+                        }
+                        float ang = float(p_e) * inv_f;
                         out_v = s_buf[e] * cos(ang) + s_buf[e - half_r] * sin(ang);
                     }
                 }

@@ -10,7 +10,7 @@ static const char* OROCHI_CHAT_UI_HTML = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070a0e">
-<title>BLACKADDER v1.1 — Vulkan 1.2 Tactical Desk</title>
+<title>BLACKADDER v2.0 — Vulkan 1.2 Tactical Desk</title>
 <style>
 :root{
   --bg:#070a0e;
@@ -277,6 +277,7 @@ details.ch-box.commentary .ch-body{border-top-color:rgba(240,179,87,.22);color:#
 .att-chip .as{color:var(--dim)}
 .att-chip button{background:transparent;border:0;color:var(--dim);padding:0 2px;font-size:13px;line-height:1}
 .att-chip button:hover{color:var(--red)}
+.att-thumb{width:28px;height:28px;object-fit:cover;border-radius:4px;border:1px solid var(--line2);flex-shrink:0} /* [v2.0-vision] */
 .bar{display:flex;align-items:flex-end;gap:8px}
 #inp{
   flex:1;min-width:0;background:var(--bg);color:var(--fg);border:1px solid var(--line2);
@@ -448,7 +449,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
           <button class="stop-btn" id="stp" type="button">Stop</button>
         </form>
         <div class="comp-hint">
-          <span>Enter to send · Shift+Enter newline · Drag &amp; drop text/code files</span>
+          <span>Enter to send · Shift+Enter newline · Drag &amp; drop text/code files <span id="visHint" style="display:none">· Paste/drop images</span></span>
           <span id="gpuLbl"></span>
         </div>
       </div>
@@ -587,6 +588,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     cfg: { rs: 'high', temp: 0.2, top_p: 0.95, max_tokens: 8192, preset: 'default', sys: '' },
     health: { max_ctx: 32768, default_temp: 0.6, default_top_p: 0.95, supports_muse_rs: false, supports_thinking: true, vram_total_gib: 16 },
     attachments: [],
+    images: [], /* [v2.0-vision] */
+    visionEnabled: false,
     activeJob: 0,
     activeMsgId: '',
     activeThinkStarted: false,
@@ -1250,6 +1253,9 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     sCtx.textContent = fmtCtx(h.max_ctx);
     sKv.textContent = fmtKvMode(h.kv_mode);
     updateSpecHud(h.spec_enabled, h.spec_mode, h.spec_acc, h.spec_draft, h.spec_pct);
+    state.visionEnabled = !!h.vision; /* [v2.0-vision] */
+    const vh = $('visHint'); if (vh) vh.style.display = state.visionEnabled ? 'inline' : 'none';
+    if (fileIn) fileIn.accept = state.visionEnabled ? 'image/*,*/*' : '';
     syncControlsUI();
   }
 
@@ -1399,7 +1405,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   function renderHero() {
     const hero = document.createElement('div'); hero.className = 'hero';
     hero.innerHTML = '<div class="hero-badge"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#4ef2b0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v10l9 5 9-5V7z"/><path d="M8 12l4-4 4 4-4 4z"/></svg></div>' +
-      '<h1>BLACKADDER v1.1</h1>' +
+      '<h1>BLACKADDER v2.0</h1>' +
       '<p>Tactical pure Vulkan 1.2 inference desk — hot model switching, multi-channel reasoning drawers, and zero-dependency XSS-safe Markdown.</p>';
     const chips = document.createElement('div'); chips.className = 'hero-chips';
     const starters = [
@@ -1502,14 +1508,14 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     try {
       const r = await apiFetch('/api/start', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: JSON.stringify(Object.assign({
           messages: apiMsgs,
           max_tokens: state.cfg.max_tokens,
           temperature: state.cfg.temp,
           top_p: state.cfg.top_p,
           think: rsInfo.think,
           reasoning_strength: rsInfo.level
-        })
+        }, (state.lastImages && state.lastImages.length) ? { images: state.lastImages } : {})) /* [v2.0-vision] */
       });
       const d = await r.json();
       if (!r.ok || !d.job_id) throw new Error(d.error || ('HTTP ' + r.status));
@@ -1719,9 +1725,27 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   /* =====================================================================
    * File Attachments (Drag & Drop + Picker)
    * ===================================================================== */
+  function isSafeDataImageUri(u) { /* [v2.0-vision] strict XSS-safe allowlist */
+    return typeof u === 'string' && /^data:image\/(png|jpeg|jpg|webp|bmp|gif);base64,[A-Za-z0-9+/=\s]+$/.test(u);
+  }
+
   function renderAttachments() {
     attRow.innerHTML = '';
-    attRow.classList.toggle('show', state.attachments.length > 0);
+    const hasAny = state.attachments.length > 0 || state.images.length > 0;
+    attRow.classList.toggle('show', hasAny);
+    state.images.forEach((im, idx) => {
+      const ch = document.createElement('div'); ch.className = 'att-chip';
+      if (isSafeDataImageUri(im.dataUrl)) {
+        const img = document.createElement('img'); img.className = 'att-thumb'; img.src = im.dataUrl; img.alt = im.name || 'image';
+        ch.appendChild(img);
+      }
+      const an = document.createElement('span'); an.className = 'an'; an.textContent = im.name || 'image';
+      const as = document.createElement('span'); as.className = 'as'; as.textContent = fmtBytes(im.size || 0);
+      const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = '×';
+      rm.onclick = () => { state.images.splice(idx, 1); renderAttachments(); };
+      ch.appendChild(an); ch.appendChild(as); ch.appendChild(rm);
+      attRow.appendChild(ch);
+    });
     state.attachments.forEach((a, idx) => {
       const ch = document.createElement('div'); ch.className = 'att-chip';
       const an = document.createElement('span'); an.className = 'an'; an.textContent = a.name;
@@ -1736,6 +1760,27 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   function addFiles(fileList) {
     const files = Array.from(fileList || []);
     for (const f of files) {
+      if (f.type && f.type.startsWith('image/')) { /* [v2.0-vision] */
+        if (!state.visionEnabled) {
+          toast('Vision disabled (start server with --mmproj)', true); continue;
+        }
+        if (f.size > 10 * 1024 * 1024) {
+          toast('Skipped ' + f.name + ' (>10 MB image cap)', true); continue;
+        }
+        if (state.images.length >= 4) {
+          toast('Max 4 images per turn', true); continue;
+        }
+        const rd = new FileReader();
+        rd.onload = () => {
+          const url = String(rd.result || '');
+          if (!isSafeDataImageUri(url)) { toast('Unsupported image format: ' + f.name, true); return; }
+          state.images.push({ name: f.name || 'image', size: f.size, dataUrl: url });
+          renderAttachments();
+        };
+        rd.onerror = () => toast('Image read failed: ' + f.name, true);
+        rd.readAsDataURL(f);
+        continue;
+      }
       if (f.size > MAX_ATT_BYTES) {
         toast('Skipped ' + f.name + ' (>512 KB cap)', true); continue;
       }
@@ -1775,7 +1820,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   }
   function exportMarkdown() {
     const c = getActiveChat();
-    const lines = ['# ' + (c.title || 'BLACKADDER Chat'), '', '_Exported from BLACKADDER v1.1 (' + (state.health.model || 'unknown') + ')_', ''];
+    const lines = ['# ' + (c.title || 'BLACKADDER Chat'), '', '_Exported from BLACKADDER v2.0 (' + (state.health.model || 'unknown') + ')_', ''];
     if (state.cfg.sys) lines.push('> System: ' + state.cfg.sys.replace(/\n/g, '\n> '), '');
     for (const m of c.messages) {
       if (m.role === 'user') lines.push('## Operator', '', m.content || '', '');
@@ -1791,7 +1836,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   }
   function exportJson() {
     const c = getActiveChat();
-    const payload = { app: 'BLACKADDER v1.1', model: state.health.model || '', config: state.cfg, chat: c };
+    const payload = { app: 'BLACKADDER v2.0', model: state.health.model || '', config: state.cfg, chat: c };
     const slug = (c.title || 'chat').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'chat';
     downloadBlob('blackadder-' + slug + '.json', 'application/json;charset=utf-8', JSON.stringify(payload, null, 2));
   }
@@ -1903,6 +1948,16 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     e.preventDefault(); dragDepth = 0; dropOv.classList.remove('show');
     if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files);
   });
+  inp.addEventListener('paste', e => { /* [v2.0-vision] clipboard image paste */
+    if (!e.clipboardData || !e.clipboardData.items) return;
+    const imgFiles = [];
+    for (const it of e.clipboardData.items) {
+      if (it.kind === 'file' && it.type && it.type.startsWith('image/')) {
+        const f = it.getAsFile(); if (f) imgFiles.push(f);
+      }
+    }
+    if (imgFiles.length) { e.preventDefault(); addFiles(imgFiles); }
+  });
 
   // Composer
   function autoGrow() { inp.style.height = 'auto'; inp.style.height = Math.min(180, Math.max(42, inp.scrollHeight)) + 'px'; }
@@ -1916,15 +1971,18 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     if (state.activeJob || state.switching) return;
     const raw = inp.value.trim();
     const full = composeWithAttachments(raw);
-    if (!full) return;
+    const sendImgs = state.images.map(im => im.dataUrl).filter(isSafeDataImageUri); /* [v2.0-vision] */
+    if (!full && !sendImgs.length) return;
     inp.value = ''; autoGrow();
-    state.attachments = []; renderAttachments();
+    state.attachments = []; state.images = []; renderAttachments();
+    state.lastImages = sendImgs;
     const chat = getActiveChat();
-    if (!chat.messages.length) chat.title = (raw || 'Attached file').replace(/\s+/g, ' ').slice(0, 48);
+    if (!chat.messages.length) chat.title = (raw || (sendImgs.length ? 'Image prompt' : 'Attached file')).replace(/\s+/g, ' ').slice(0, 48);
     chat.ts = Date.now();
-    chat.messages.push({ id: uid(), role: 'user', content: full, ts: Date.now() });
+    const userDisp = sendImgs.length ? ((full ? full + '\n' : '') + '[' + sendImgs.length + ' image(s) attached]') : full;
+    chat.messages.push({ id: uid(), role: 'user', content: userDisp, ts: Date.now() });
     saveChats(); renderChatList(); renderMessages(true);
-    startGeneration(chat);
+    startGeneration(chat).finally(() => { state.lastImages = []; });
   });
 
   // Resume cleanly on iOS Safari wake

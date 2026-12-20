@@ -1,0 +1,310 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BLACKADDER v2.0 — Pure Vulkan 1.2 Vision Transformer (ViT) Compute Kernels [v2.0-vision]
+// Forced Wave32 (local_size_x = 128, 128 % 32 == 0, MaxVGPR <= 128, 0 spills, 0 B scratch).
+// Pure FP32 (no Float16 / shaderInt8 capability required).
+// Supports Qwen3-VL / Qwen4-35B-A3B mmproj (27L, H=1152, FFN=4304/4352-padded, 16 heads, D=72, merge=2x2).
+//
+// Modes (pc.mode):
+//   0: Patch embed + patch_bias + interpolated 2D pos_emb (FP32 exact)
+//        grid=(N_patches, 1, 1) x 128
+//        b0=patch_in[N, K] (K=768), b1=misc (patch_w[H, K] at off0, patch_b[H] at off1, pos_emb[N, H] at off2),
+//        b2=out_x[N, H], b3=unused
+//   1: LayerNorm (with weight + bias): (x - mean) * inversesqrt(var + eps) * w + b
+//        grid=(N_rows, 1, 1) x 128
+//        b0=in[N, D], b1=misc (w at off0, b at off1), b2=out[N, D], b3=unused
+//   2: Add bias (+ optional tanh GELU + optional zero-padding from valid_cols..stride)
+//        grid=(ceil(N_rows * stride / 128), 1, 1) x 128
+//        b0=x[N, stride] (in-place), b1=misc (bias[valid_cols] at off0), b2=x[N, stride], b3=unused
+//        flags: b0 = apply GELU (exact tanh matching GGML_OP_GELU), b1 = residual mode (b0=x_res, b2=y_add -> b0 += y_add + bias)
+//   3: Residual add: dst[i] += src[i]
+//        grid=(ceil(N_elem / 256), 1, 1) x 128
+//        b0=src, b1=unused, b2=dst (in-place), b3=unused
+//   4: 2D ViT RoPE (GGML_ROPE_TYPE_VISION) in-place on fused [N, 3 * H] QKV buffer
+//        grid=(n_head * 2, N_patches, 1) x 128  (even wg.x = Q, odd wg.x = K)
+//        b0=qkv[N, 3*H], b1=unused, b2=unused, b3=pos[N] (ivec2(y, x))
+//        Rotates pair (k, k + D/2) for k in [0..D/2-1]: k < D/4 uses y, k >= D/4 uses x;
+//        inv_freq = pow(rope_theta, -2.0 * (k % (D/4)) / (D/2)) = pow(10000.0, -(k % 18) / 18.0) for D=72.
+//   5: Bidirectional full ViT self-attention (O(1) memory online softmax, 4 query tokens/WG, D <= 128)
+//        grid=(n_head, ceil(N_patches / 4), 1) x 128
+//        b0=qkv[N, 3*H], b1=unused, b2=aout[N, H], b3=unused
+//   6: 2x2 Spatial merge reorder: [grid_h, grid_w, C] -> [ph*pw, 4*C] in (ty, tx, dy, dx) order
+//        grid=(ceil(N_patches * C / 128), 1, 1) x 128
+//        b0=in[grid_h*grid_w, C], b1=unused, b2=out[N_patches, C], b3=unused
+//        (dim0=pw, dim1=ph, dim2=merge_size, stride=C)
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer BufIn   { float buf_in[];  };
+layout(std430, binding = 1) readonly buffer BufMisc { float misc[]; };
+layout(std430, binding = 2) buffer BufOut  { float buf_out[]; };
+layout(std430, binding = 3) readonly buffer BufPos  { ivec2 pos_yx[]; };
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  N;          // rows / patches / elements
+    uint  dim0;       // H / D / pw / stride
+    uint  dim1;       // K / n_head / ph / valid_cols
+    uint  off0;       // misc offset 0 (w / patch_w / bias)
+    uint  off1;       // misc offset 1 (b / patch_b)
+    uint  off2;       // misc offset 2 (pos_emb)
+    uint  flags;      // mode-specific flags / merge_size / d_head
+    float eps_or_sc;  // ln_eps / attn_scale
+    float rope_theta; // 10000.0 for ViT RoPE
+} pc;
+
+// Shared memory budget: max 16 * 76 * 4 * 2 = 9,728 B for D=72 (or 16 * 128 * 4 * 2 = 16,384 B for D <= 128).
+// Single aliased scratch array keeps total LDS <= 16.5 KiB (high RDNA2 occupancy!).
+shared float s_kv[4096]; // mode 0: s_kv[0..K-1] patch input (K<=4096); mode 5: s_kv[0..2047] K tile, s_kv[2048..4095] V tile
+shared float s_red[16];  // subgroup reductions (max 4 warps on Wave32, headroom for Wave64)
+
+float wg_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_red[i];
+    barrier();
+    return tot;
+}
+
+float gelu_tanh(float x) {
+    // Matches GGML_OP_GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    // Clamped to avoid NaN/Inf in RADV tanh() for extreme magnitudes.
+    if (x >= 10.0) return x;
+    if (x <= -10.0) return 0.0;
+    float u = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    u = clamp(u, -10.0, 10.0);
+    return 0.5 * x * (1.0 + tanh(u));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // -------------------------------------------------------------------------
+    // mode 0: Patch embedding + patch_bias + interpolated 2D pos_emb
+    // -------------------------------------------------------------------------
+    if (pc.mode == 0u) {
+        uint p = gl_WorkGroupID.x;
+        if (p >= pc.N) return;
+        uint H = pc.dim0;
+        uint K = pc.dim1;
+        uint p_base = p * K;
+        for (uint k = tid; k < K; k += 128u) {
+            s_kv[k] = buf_in[p_base + k];
+        }
+        barrier();
+        uint o_base = p * H;
+        for (uint c = tid; c < H; c += 128u) {
+            uint w_base = pc.off0 + c * K;
+            float acc = misc[pc.off1 + c] + misc[pc.off2 + o_base + c];
+            for (uint k = 0u; k < K; ++k) {
+                acc = fma(s_kv[k], misc[w_base + k], acc);
+            }
+            buf_out[o_base + c] = acc;
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 1: LayerNorm (weight + bias)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 1u) {
+        uint row = gl_WorkGroupID.x;
+        if (row >= pc.N) return;
+        uint D = pc.dim0;
+        uint base = row * D;
+        float sum = 0.0;
+        for (uint d = tid; d < D; d += 128u) {
+            sum += buf_in[base + d];
+        }
+        float mean = wg_sum(sum) / float(D);
+        float var_sum = 0.0;
+        for (uint d = tid; d < D; d += 128u) {
+            float diff = buf_in[base + d] - mean;
+            var_sum = fma(diff, diff, var_sum);
+        }
+        float inv_std = inversesqrt(wg_sum(var_sum) / float(D) + pc.eps_or_sc);
+        for (uint d = tid; d < D; d += 128u) {
+            float v = (buf_in[base + d] - mean) * inv_std;
+            buf_out[base + d] = fma(v, misc[pc.off0 + d], misc[pc.off1 + d]);
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 2: Add bias (+ optional GELU + optional zero-pad + optional residual)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 2u) {
+        uint stride = pc.dim0;
+        uint valid  = pc.dim1;
+        uint total  = pc.N * stride;
+        uint idx    = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= total) return;
+        uint col = idx % stride;
+        bool do_gelu = ((pc.flags & 1u) != 0u);
+        bool do_res  = ((pc.flags & 2u) != 0u);
+        if (col >= valid) {
+            buf_out[idx] = 0.0;
+            return;
+        }
+        float v = do_res ? (buf_out[idx] + buf_in[idx] + misc[pc.off0 + col])
+                         : (buf_in[idx] + misc[pc.off0 + col]);
+        if (do_gelu) v = gelu_tanh(v);
+        buf_out[idx] = v;
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 3: Residual add (dst += src), 2 elements/thread
+    // -------------------------------------------------------------------------
+    if (pc.mode == 3u) {
+        uint idx0 = gl_WorkGroupID.x * 256u + tid;
+        if (idx0 < pc.N) buf_out[idx0] += buf_in[idx0];
+        uint idx1 = idx0 + 128u;
+        if (idx1 < pc.N) buf_out[idx1] += buf_in[idx1];
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 4: 2D ViT RoPE (GGML_ROPE_TYPE_VISION) in-place on [N, 3*H] QKV
+    // -------------------------------------------------------------------------
+    if (pc.mode == 4u) {
+        uint p = gl_WorkGroupID.y;
+        if (p >= pc.N) return;
+        uint n_head = pc.dim1;
+        uint H      = pc.dim0;
+        uint D      = pc.flags;       // d_head (e.g. 72)
+        uint half_d = D >> 1u;        // 36
+        uint sect   = half_d >> 1u;   // 18 (sections = {18, 18, 18, 18})
+        uint qk_blk = gl_WorkGroupID.x;
+        bool is_k   = (qk_blk >= n_head);
+        uint h      = is_k ? (qk_blk - n_head) : qk_blk;
+        if (h >= n_head || tid >= half_d) return;
+
+        ivec2 pyx = pos_yx[p]; // (.x = y, .y = x)
+        uint k    = tid;
+        float pos_f = (k < sect) ? float(pyx.x) : float(pyx.y);
+        uint s_idx  = (k < sect) ? k : (k - sect);
+        float ang   = pos_f * pow(pc.rope_theta, -2.0 * float(s_idx) / float(half_d));
+        float cs    = cos(ang);
+        float sn    = sin(ang);
+
+        uint base = p * (3u * H) + (is_k ? H : 0u) + h * D;
+        float x0  = buf_in[base + k];
+        float x1  = buf_in[base + k + half_d];
+        buf_in[base + k]          = x0 * cs - x1 * sn;
+        buf_in[base + k + half_d] = x0 * sn + x1 * cs;
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 5: Bidirectional Full ViT Self-Attention (O(1) memory flash tiling)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 5u) {
+        uint h      = gl_WorkGroupID.x;
+        uint q_blk  = gl_WorkGroupID.y;
+        uint n_head = pc.dim1;
+        uint H      = pc.dim0;
+        uint D      = pc.flags;
+        uint N      = pc.N;
+        if (h >= n_head || D == 0u || D > 128u) return;
+
+        uint warp   = gl_SubgroupID;          // 0..3 on Wave32
+        uint lane   = gl_SubgroupInvocationID; // 0..31 on Wave32
+        uint q_tok  = q_blk * gl_NumSubgroups + warp;
+        bool is_active = (q_tok < N);
+
+        const float LOG2E = 1.4426950408889634;
+        float scale_log2 = pc.eps_or_sc * LOG2E;
+        uint stride_qkv  = 3u * H;
+        uint h_off       = h * D;
+        uint q_base      = q_tok * stride_qkv + h_off;
+
+        float q0 = (is_active && lane < D)        ? buf_in[q_base + lane]        * scale_log2 : 0.0;
+        float q1 = (is_active && lane + 32u < D)  ? buf_in[q_base + lane + 32u]  * scale_log2 : 0.0;
+        float q2 = (is_active && lane + 64u < D)  ? buf_in[q_base + lane + 64u]  * scale_log2 : 0.0;
+        float q3 = (is_active && lane + 96u < D)  ? buf_in[q_base + lane + 96u]  * scale_log2 : 0.0;
+
+        float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+        float m_max = -1e30;
+        float l_sum = 0.0;
+
+        // Tile height: 16 tokens when D <= 128 (16 * 128 = 2048 floats for K + 2048 for V = 16 KiB LDS).
+        const uint T_TILE = 16u;
+        uint d_stride = D;
+        for (uint tb = 0u; tb < N; tb += T_TILE) {
+            uint nt = min(T_TILE, N - tb);
+            uint n_elem = nt * d_stride;
+            for (uint i = tid; i < n_elem; i += 128u) {
+                uint dt = i / d_stride;
+                uint d  = i - dt * d_stride;
+                uint kv_tok = tb + dt;
+                uint kv_base = kv_tok * stride_qkv + h_off + d;
+                s_kv[i]          = buf_in[kv_base + H];
+                s_kv[2048u + i]  = buf_in[kv_base + 2u * H];
+            }
+            barrier();
+
+            if (is_active) {
+                for (uint dt = 0u; dt < nt; ++dt) {
+                    uint lb = dt * d_stride;
+                    float dp = 0.0;
+                    if (lane < D)       dp = fma(q0, s_kv[lb + lane], dp);
+                    if (lane + 32u < D) dp = fma(q1, s_kv[lb + lane + 32u], dp);
+                    if (lane + 64u < D) dp = fma(q2, s_kv[lb + lane + 64u], dp);
+                    if (lane + 96u < D) dp = fma(q3, s_kv[lb + lane + 96u], dp);
+                    float sc    = subgroupAdd(dp);
+                    float m_new = max(m_max, sc);
+                    float alpha = exp2(m_max - m_new);
+                    float p_w   = exp2(sc - m_new);
+                    l_sum = l_sum * alpha + p_w;
+                    m_max = m_new;
+                    uint vb = 2048u + lb;
+                    if (lane < D)       o0 = fma(p_w, s_kv[vb + lane],       o0 * alpha);
+                    if (lane + 32u < D) o1 = fma(p_w, s_kv[vb + lane + 32u], o1 * alpha);
+                    if (lane + 64u < D) o2 = fma(p_w, s_kv[vb + lane + 64u], o2 * alpha);
+                    if (lane + 96u < D) o3 = fma(p_w, s_kv[vb + lane + 96u], o3 * alpha);
+                }
+            }
+            barrier();
+        }
+
+        if (is_active) {
+            float inv_l = 1.0 / (l_sum + 1e-12);
+            uint o_base = q_tok * H + h_off;
+            if (lane < D)       buf_out[o_base + lane]       = o0 * inv_l;
+            if (lane + 32u < D) buf_out[o_base + lane + 32u] = o1 * inv_l;
+            if (lane + 64u < D) buf_out[o_base + lane + 64u] = o2 * inv_l;
+            if (lane + 96u < D) buf_out[o_base + lane + 96u] = o3 * inv_l;
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 6: 2x2 Spatial Merge Reorder [grid_h, grid_w, C] -> [ph*pw*m*m, C]
+    // -------------------------------------------------------------------------
+    if (pc.mode == 6u) {
+        uint pw = pc.dim0;
+        uint ph = pc.dim1;
+        uint m  = max(1u, pc.flags);
+        uint C  = pc.off0;
+        uint total = pc.N * C;
+        uint idx = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= total) return;
+        uint ptr = idx / C;
+        uint c   = idx - ptr * C;
+        uint m2  = m * m;
+        uint blk = ptr / m2;
+        uint sub = ptr - blk * m2;
+        uint ty  = blk / pw;
+        uint tx  = blk - ty * pw;
+        uint dy  = sub / m;
+        uint dx  = sub - dy * m;
+        uint grid_w = pw * m;
+        uint src_p = (ty * m + dy) * grid_w + (tx * m + dx);
+        buf_out[idx] = buf_in[src_p * C + c];
+        return;
+    }
+}

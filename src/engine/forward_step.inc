@@ -76,6 +76,7 @@
             uint32_t ph, kv_base, pos, max_slots, nq, nkv, D, rd, flags, qn, kn, qb, kb, vb;
             float eps, theta, asc;
             uint32_t n_splits, win_len, write_slot, hot_len, recall_base, recall_len;
+            int32_t mrope_delta; // [v2.0-vision]
         };
 
         auto emit_s4 = [&](const VkPipe* sl, const S4Matrix& m) {
@@ -89,7 +90,7 @@
         };
         struct HcPC  { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
         struct PlePC { uint32_t mode, B, H, n_hc, pos0, kern, dil, nk, nq, nc, cw; float eps; uint32_t save; };
-        struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
+        struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; int32_t mrope_delta; }; // [v2.0-vision]
         const float inv_nhc = C.has_hc ? (1.0f / (float)C.n_hc) : 1.0f;
         const uint32_t hc_lo_str = C.has_hc ? (uint32_t)(C.hc_low_rank + C.n_hc) : 0u;
         auto emit_hc_mix_1 = [&](uint32_t norm_off, const S4Matrix& m_dn, const S4Matrix& m_up, uint32_t lo_str) {
@@ -183,14 +184,14 @@
                     IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 1u,
                               idim, inh, lrd_i, kpool,
                               n_comp, (uint32_t)idx_top_pools, L.idx_k_norm_off, L.idx_q_norm_off,
-                              C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
+                              C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
                     dispatch(p_idx_ops, &ipc, sizeof(ipc), 1u);
                     if (n_comp > (uint32_t)idx_top_pools) {
                         emit_w(p_idx_q, p_s8_idx_q, L.idx_q);
                         barrier();
                         IdxPC ipc1{1u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 0u,
                                    idim, inh, lrd_i, kpool, n_comp, (uint32_t)idx_top_pools,
-                                   L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
+                                   L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
                         dispatch(p_idx_ops, &ipc1, sizeof(ipc1), inh);
                         barrier();
                         IdxPC ipc2 = ipc1; ipc2.mode = 2u;
@@ -243,7 +244,7 @@
                            L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                            C.rms_norm_eps, l_theta, l_asc, n_splits, win_len,
                            kv_wslot, kv_hlen, qsa_active ? 1u : kv_vault.hot_limit,
-                           qsa_active ? (uint32_t)idx_top_pools : 0u};
+                           qsa_active ? (uint32_t)idx_top_pools : 0u, mrope_pos_delta}; // [v2.0-vision]
                 dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads + lnkv);
                 if (!qsa_active && win_len == 0u && kv_vault.has_vault_pages() && kv_vault.layer_to_vault[li] >= 0) {
                     uint32_t rlen = kv_vault_recall_for_layer(li, (uint32_t)C.num_attention_heads, lhd, kv_do_refresh);

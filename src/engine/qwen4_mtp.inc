@@ -482,12 +482,13 @@
         struct GemmBatchPC { uint32_t q, s, x_str_v4, y_str_f32, M, K, B; float sc; };
         struct VecPC       { uint32_t mode, N; float sc; uint32_t pad; };
         struct HcPC        { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
-        struct IdxPC       { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
+        struct IdxPC       { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; int32_t mrope_delta; }; // [v2.0-vision]
         struct MtpPrepPC   { uint32_t B, H, n_hc, enorm_off, hnorm_off, h_in_off_f32; float eps; };
         struct AttnPC {
             uint32_t ph, kv_base, pos, max_slots, nq, nkv, D, rd, flags, qn, kn, qb, kb, vb;
             float eps, theta, asc;
             uint32_t n_splits, win_len, write_slot, hot_len, recall_base, recall_len;
+            int32_t mrope_delta; // [v2.0-vision]
         };
 
         auto emit_w = [&](const VkPipe* sl, const VkPipe& s8p, const S4Matrix& m) {
@@ -564,7 +565,7 @@
             uint32_t n_comp = ((uint32_t)pos + 1u) / kpool;
             IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 1u,
                       idim, inh, lrd_i, kpool, n_comp, (uint32_t)idx_top_pools,
-                      ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
+                      ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
             dispatch(p_idx_ops, &ipc, sizeof(ipc), 1u);
             if (snapshot_d0_pool) {
                 transfer_barrier();
@@ -577,7 +578,7 @@
                 barrier();
                 IdxPC ipc1{1u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 0u,
                            idim, inh, lrd_i, kpool, n_comp, (uint32_t)idx_top_pools,
-                           ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
+                           ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
                 dispatch(p_idx_ops, &ipc1, sizeof(ipc1), inh);
                 barrier();
                 IdxPC ipc2 = ipc1; ipc2.mode = 2u;
@@ -623,7 +624,7 @@
                        ML.q_norm_off, ML.k_norm_off, ML.q_bias_off, ML.k_bias_off, ML.v_bias_off,
                        C.rms_norm_eps, l_theta, l_asc, n_splits, 0u,
                        (uint32_t)pos, (uint32_t)pos + 1u, qsa_active ? 1u : 0u,
-                       qsa_active ? (uint32_t)idx_top_pools : 0u};
+                       qsa_active ? (uint32_t)idx_top_pools : 0u, mrope_pos_delta}; // [v2.0-vision]
             dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads + lnkv);
             if (skip_lm) { // [v1.2-mtp] KV+QSA-only fast exit: post-ph=0 ops are dead outputs (pending_h comes from trunk)
                 if (post_copy_h_cur && b_mtp_h_cur.buf) {
@@ -934,13 +935,15 @@
 
         struct GemmBatchPC { uint32_t q, s, x_str_v4, y_str_f32, M, K, B; float sc; };
         struct HcPC        { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
-        struct IdxPC       { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
+        struct IdxPC       { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; int32_t mrope_delta; }; // [v2.0-vision]
         struct MtpPrepPC   { uint32_t B, H, n_hc, enorm_off, hnorm_off, h_in_off_f32; float eps; };
         struct AttnPrefillPC {
             uint32_t ph, kv_base, pos0, B, max_slots, nq, nkv, D, rd, flags;
             uint32_t qn, kn, qb, kb, vb, q_ts, kv_ts, ao_ts;
             float eps, theta, asc;
             uint32_t win_len, slot0, qsa_sel_stride;
+            uint32_t mrope_sec;   // [v2.0-vision]
+            int32_t  mrope_delta; // [v2.0-vision]
         };
 
         auto emit_bs8 = [&](const VkPipe* bl, const VkPipe& s8p, const S4Matrix& m, uint32_t x_str_f32, uint32_t y_str_f32) {
@@ -1022,7 +1025,7 @@
             float l_th_i = C.layer_rope_theta(kv_slot_idx);
             IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos0, (uint32_t)B,
                       idim, inh, lrd_i, kpool, n_comp, (uint32_t)idx_top_pools,
-                      ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim)};
+                      ML.idx_k_norm_off, ML.idx_q_norm_off, C.rms_norm_eps, l_th_i, 1.0f / std::sqrt((float)idim), mrope_pos_delta}; // [v2.0-vision]
             dispatch(p_idx_ops_b, &ipc, sizeof(ipc), 1u);
         }
 
@@ -1040,11 +1043,14 @@
                            | (ML.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
                            | (C.has_v_norm ? 16u : 0u) | (ML.k_eq_v ? 32u : 0u)
                            | (C.layer_rope_prop(kv_slot_idx) ? 64u : 0u);
+            uint32_t m_sec_pack = (uint32_t)(C.mrope_sections[0] & 0xFF)
+                                | ((uint32_t)(C.mrope_sections[1] & 0xFF) << 8u)
+                                | ((uint32_t)(C.mrope_sections[2] & 0xFF) << 16u);
             AttnPrefillPC pfpc{0u, kv_layer_base_u32[kv_slot_idx], (uint32_t)pos0, (uint32_t)B, kv_layer_max_slots[kv_slot_idx],
                                (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                ML.q_norm_off, ML.k_norm_off, ML.q_bias_off, ML.k_bias_off, ML.v_bias_off,
                                q_proj_out, kv_dim, aout_dim,
-                               C.rms_norm_eps, l_theta, l_asc, 0u, (uint32_t)pos0, 0u};
+                               C.rms_norm_eps, l_theta, l_asc, 0u, (uint32_t)pos0, 0u, m_sec_pack, mrope_pos_delta}; // [v2.0-vision]
             dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), (uint32_t)C.num_attention_heads + lnkv, (uint32_t)B);
         }
         submit_and_wait();

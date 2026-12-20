@@ -53,6 +53,7 @@ layout(push_constant) uniform PC {
     uint hot_len;     // active contiguous hot slots [0..hot_len-1] (== pos+1 when KvVault off)
     uint recall_base; // start slot of recalled Vault pages in VRAM (hot_limit)
     uint recall_len;  // number of recalled Vault tokens [recall_base..recall_base+recall_len-1]
+    int  mrope_delta; // [v2.0-vision] rope pos delta after multimodal image prefill
 } pc;
 
 // Aliased LDS: s_tile_k/s_tile_v double as s_knib/s_vnib in phase 0 and head-merge scratch for G<=8 in phase 1 (7,296 B total).
@@ -150,6 +151,7 @@ void main() {
         // RoPE (supports standard, partial, and Gemma-4 proportional pairing!)
         uint half_r = pc.rot_dim >> 1u;
         uint half_d = D >> 1u;
+        float rope_pos_f = float(int(pc.pos) + pc.mrope_delta); // [v2.0-vision]
         for (uint pass = 0u; pass < 4u; ++pass) {
             if (pass * 128u >= D) break;
             uint e = tid + pass * 128u;
@@ -160,23 +162,23 @@ void main() {
                 if (rope_prop) {
                     if (e < half_r) {
                         float inv_f = pow(pc.rope_theta, -float(2u * e) / float(D));
-                        float ang = float(pc.pos) * inv_f;
+                        float ang = rope_pos_f * inv_f;
                         out_v = s_buf[e] * cos(ang) - s_buf[e + half_d] * sin(ang);
                     } else if (e >= half_d && e < half_d + half_r) {
                         uint j = e - half_d;
                         float inv_f = pow(pc.rope_theta, -float(2u * j) / float(D));
-                        float ang = float(pc.pos) * inv_f;
+                        float ang = rope_pos_f * inv_f;
                         out_v = s_buf[e] * cos(ang) + s_buf[j] * sin(ang);
                     }
                 } else {
                     if (e < half_r) {
                         float inv_f = pow(pc.rope_theta, -float(2u * e) / float(pc.rot_dim));
-                        float ang = float(pc.pos) * inv_f;
+                        float ang = rope_pos_f * inv_f;
                         out_v = s_buf[e] * cos(ang) - s_buf[e + half_r] * sin(ang);
                     } else if (e < pc.rot_dim) {
                         uint j = e - half_r;
                         float inv_f = pow(pc.rope_theta, -float(2u * j) / float(pc.rot_dim));
-                        float ang = float(pc.pos) * inv_f;
+                        float ang = rope_pos_f * inv_f;
                         out_v = s_buf[e] * cos(ang) + s_buf[e - half_r] * sin(ang);
                     }
                 }

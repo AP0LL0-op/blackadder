@@ -226,10 +226,10 @@ int main(int argc, char** argv) {
         }
     }
     if (spec.empty()) {
-        printf("BLACKADDER v1.2 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% Python)\n");
+        printf("BLACKADDER v2.0 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% ROCm · 0%% Python)\n");
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
-        printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--lora <path[:scale]>] [--gpu <idx>] [--mtp-draft N] [--no-mtp]\n", argv[0]);
+        printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--mmproj <mmproj.gguf> --image <img.jpg>] [--lora <path[:scale]>] [--gpu <idx>] [--mtp-draft N] [--no-mtp]\n", argv[0]); // [v2.0-vision]
         printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144]\n", argv[0]);
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
@@ -250,6 +250,8 @@ int main(int argc, char** argv) {
     bool ngram_spec = (std::getenv("OROCHI_NGRAM_SPEC") != nullptr && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0);
     std::vector<std::string> lora_specs; // [v1.2-platform] repeatable --lora path[:scale]
     std::string dit_path, vae_path, te_path; // [v2.0-image]
+    std::string mmproj_path;                 // [v2.0-vision] --mmproj <path>
+    std::vector<std::string> image_paths;    // [v2.0-vision] repeatable --image <path>
     // [v1.2-mtp] Native NextN/MTP speculative drafting controls (default draft_max=2 + p_min=0.35 on Qwen4 blk.40)
     int  mtp_draft = std::getenv("OROCHI_MTP_DRAFT") ? std::max(0, std::min(DenseVulkanEngine::MAX_MTP_DRAFT, std::atoi(std::getenv("OROCHI_MTP_DRAFT")))) : 2;
     bool no_mtp    = (std::getenv("OROCHI_NO_MTP") != nullptr && std::atoi(std::getenv("OROCHI_NO_MTP")) != 0) || (mtp_draft == 0);
@@ -277,6 +279,8 @@ int main(int argc, char** argv) {
         else if (a == "--dit" && i + 1 < argc) dit_path = argv[++i]; // [v2.0-image]
         else if (a == "--vae" && i + 1 < argc) vae_path = argv[++i]; // [v2.0-image]
         else if (a == "--te" && i + 1 < argc) te_path = argv[++i];   // [v2.0-image]
+        else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];      // [v2.0-vision]
+        else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]); // [v2.0-vision]
         else if (a == "--spec") ngram_spec = true;
         else if (a == "--mtp-draft" && i + 1 < argc) { // [v1.2-mtp]
             mtp_draft = std::max(0, std::min(DenseVulkanEngine::MAX_MTP_DRAFT, std::atoi(argv[++i])));
@@ -298,7 +302,7 @@ int main(int argc, char** argv) {
                   a == "--cache-type-v" || a == "--parallel" || a == "--cache-ram" || a == "--batch-size" ||
                   a == "--ubatch-size" || a == "--cache-reuse" || a == "--ctx-checkpoints" || a == "--numa" ||
                   a == "--prio" || a == "--n-cpu-moe" || a == "--moe-cache-mib" || a == "--moe-cache-cpu-share" ||
-                  a == "--moe-cache" || a == "--spec-type" || a == "--spec-draft-model" || a == "--mmproj" ||
+                  a == "--moe-cache" || a == "--spec-type" || a == "--spec-draft-model" ||
                   a == "--tools" || a == "--chat-template" || a == "--chat-template-file" ||
                   a == "--chat-template-kwargs" || a == "-r" || a == "--tensor-split" || a == "--top-p" ||
                   a == "--top-k" || a == "--min-p" || a == "--presence-penalty" || a == "--frequency-penalty" ||
@@ -327,6 +331,7 @@ int main(int argc, char** argv) {
     eng_uptr->requested_gpu_idx = cli_gpu_idx;
     eng_uptr->ngram_spec_enabled = ngram_spec;
     eng_uptr->lora_specs = lora_specs;   // [v1.2-platform]
+    eng_uptr->mmproj_path = mmproj_path; // [v2.0-vision]
     eng_uptr->mtp_draft_max = mtp_draft; // [v1.2-mtp]
     eng_uptr->mtp_disabled = no_mtp;     // [v1.2-mtp]
     if (!eng_uptr->load_model(model_dir, hf_repo, ctx, threads, use_cache)) return 1;
@@ -414,6 +419,7 @@ int main(int argc, char** argv) {
         scfg.gpu_idx = cli_gpu_idx;
         scfg.ngram_spec = ngram_spec;
         scfg.lora_specs = lora_specs;   // [v1.2-platform]
+        scfg.mmproj_path = mmproj_path; // [v2.0-vision]
         scfg.mtp_draft_max = mtp_draft; // [v1.2-mtp]
         scfg.no_mtp = no_mtp;           // [v1.2-mtp]
         scfg.dit_path = dit_path;       // [v2.0-image]
@@ -432,7 +438,41 @@ int main(int argc, char** argv) {
 
     auto tp0 = std::chrono::steady_clock::now();
     int nxt = 0;
-    if ((eng.dual_brain_active && eng.spec_k > 0) || eng.all_gpu_batch_active) {
+    bool saved_mtp = eng.mtp_active;
+    if (!image_paths.empty()) { // [v2.0-vision]
+        if (!eng.vision_active) {
+            fprintf(stderr, "[BLACKADDER VISION ERR] --image requires --mmproj <mmproj.gguf>!\n");
+            return 1;
+        }
+        std::vector<vision::EncodedImage> enc_imgs;
+        enc_imgs.reserve(image_paths.size());
+        double vit_ms_tot = 0.0;
+        for (const auto& ip : image_paths) {
+            vision::EncodedImage ei;
+            std::string verr;
+            if (!eng.encode_image_file(ip, ei, verr)) {
+                fprintf(stderr, "[BLACKADDER VISION ERR] %s\n", verr.c_str());
+                return 1;
+            }
+            vit_ms_tot += ei.encode_ms;
+            printf("[OROCHI VISION] Encoded %s -> %dx%d = %d img tokens in %.1f ms\n",
+                   ip.c_str(), ei.pw, ei.ph, ei.n_tokens, ei.encode_ms);
+            fflush(stdout);
+            enc_imgs.push_back(std::move(ei));
+        }
+        auto plan = vision::build_multimodal_prompt_plan(tok, eng.model.cfg, chat, enc_imgs, eng.model.cfg.hidden_size);
+        if (plan.tok_ids.empty()) { fprintf(stderr, "[BLACKADDER VISION ERR] Empty multimodal prompt\n"); return 1; }
+        ids = plan.tok_ids;
+        eng.mrope_pos_delta = plan.mrope_pos_delta;
+        eng.mtp_active = false; // [v2.0-vision] vision turn bypasses blk.40 MTP (keeps KV/RoPE 100% aligned)
+        int n_pf = (int)ids.size() - 1;
+        if (n_pf > 0) {
+            eng.prefill_multimodal_embeddings(ids.data(), plan.img_embd_flat.data(),
+                                              plan.embd_slot.data(), plan.mrope.data(), n_pf, 0, true);
+        }
+        nxt = eng.step(ids.back(), (int)ids.size() - 1, false);
+        (void)vit_ms_tot;
+    } else if ((eng.dual_brain_active && eng.spec_k > 0) || eng.all_gpu_batch_active) {
         int BMAX = eng.all_gpu_batch_active ? orochi::DenseVulkanEngine::MAX_PREFILL_B : orochi::DenseVulkanEngine::MAX_SPEC_B;
         int n_pf = (int)ids.size() - 1;
         int batch_end = eng.kv_vault.active ? std::max(0, n_pf - 64) : n_pf;
@@ -589,5 +629,6 @@ int main(int argc, char** argv) {
            eng.model.loaded_from_cache ? "Cache Boot" : "JIT Compress",
            eng.model.jit_compress_sec, ids.size(), (double)ids.size() / std::max(1e-6, dt_pf),
            n_gen, dt_dec, (double)n_gen / dt_dec, 1000.0 * dt_dec / std::max(1, n_gen), eng.vram_used_gib);
+    eng.mtp_active = saved_mtp;
     return 0;
 }
