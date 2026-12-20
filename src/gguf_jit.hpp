@@ -1441,6 +1441,16 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         }
     }
 
+    if (has_out_hc) {
+        out.has_output_hc      = true;
+        out.output_hc_norm_off = alloc_misc(hc_w);
+        out.output_hc_down     = alloc_gpu(C.hc_low_rank, hc_w);
+        out.output_hc_up       = alloc_gpu(hc_w, C.hc_low_rank);
+        misc_targets["output_hc_norm.weight"] = out.output_hc_norm_off;
+        mat_targets["output_hc_down.weight"]  = &out.output_hc_down;
+        mat_targets["output_hc_up.weight"]    = &out.output_hc_up;
+    }
+
     if (C.is_moe) {
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             auto& L = out.layers[li];
@@ -1464,15 +1474,6 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     if (slab_overflow) return false;
     out.final_norm_off = alloc_misc(H);
     misc_targets["output_norm.weight"] = out.final_norm_off;
-    if (has_out_hc) {
-        out.has_output_hc      = true;
-        out.output_hc_norm_off = alloc_misc(hc_w);
-        out.output_hc_down     = alloc_gpu(C.hc_low_rank, hc_w);
-        out.output_hc_up       = alloc_gpu(hc_w, C.hc_low_rank);
-        misc_targets["output_hc_norm.weight"] = out.output_hc_norm_off;
-        mat_targets["output_hc_down.weight"]  = &out.output_hc_down;
-        mat_targets["output_hc_up.weight"]    = &out.output_hc_up;
-    }
 
     out.gpu_slab0.assign(std::max<uint64_t>(256, cur0), 0);
     out.gpu_slab1.assign(std::max<uint64_t>(256, cur1), 0);
