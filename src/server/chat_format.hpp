@@ -149,6 +149,70 @@ static bool parse_json_bool_field(const std::string& body, const char* key, bool
     return false;
 }
 
+static bool parse_json_raw_field(const std::string& body, const char* key, std::string& out) {
+    size_t vp = 0;
+    if (!cf_find_top_level_key(body, key, vp)) return false;
+    size_t endp = vp;
+    if (!cf_skip_json_value(body, endp, 0)) return false;
+    out = body.substr(vp, endp - vp);
+    return true;
+}
+
+static bool parse_json_string_array_field(const std::string& body, const char* key,
+                                          std::vector<std::string>& out, size_t max_items = 16) {
+    out.clear();
+    size_t vp = 0;
+    if (!cf_find_top_level_key(body, key, vp)) return false;
+    if (vp < body.size() && body[vp] == '"') {
+        std::string s;
+        if (!BpeTokenizer::parse_json_str(body, vp, s)) return false;
+        if (!s.empty()) out.push_back(std::move(s));
+        return true;
+    }
+    if (vp >= body.size() || body[vp] != '[') return false;
+    size_t p = vp + 1;
+    while (p < body.size() && out.size() < max_items) {
+        cf_skip_ws(body, p);
+        if (p >= body.size() || body[p] == ']') break;
+        if (body[p] == ',') { ++p; continue; }
+        if (body[p] == '"') {
+            std::string s;
+            if (!BpeTokenizer::parse_json_str(body, p, s)) break;
+            if (!s.empty()) out.push_back(std::move(s));
+        } else {
+            if (!cf_skip_json_value(body, p, 1)) break;
+        }
+    }
+    return true;
+}
+
+static bool constant_time_eq(const std::string& a, const std::string& b) {
+    size_t max_len = std::max(a.size(), b.size());
+    unsigned char diff = (a.size() == b.size()) ? 0 : 1;
+    for (size_t i = 0; i < max_len; ++i) {
+        unsigned char ca = (i < a.size()) ? (unsigned char)a[i] : 0;
+        unsigned char cb = (i < b.size()) ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+static void inject_tools_system_prompt(std::vector<std::pair<std::string, std::string>>& msgs,
+                                       const std::string& tools_raw,
+                                       const std::string& tool_choice_raw) {
+    if (tools_raw.empty() || tools_raw == "null" || tools_raw == "[]") return;
+    if (tool_choice_raw == "\"none\"") return;
+    std::string note = "Available tools (JSON schemas):\n" + tools_raw;
+    if (!tool_choice_raw.empty() && tool_choice_raw != "null" && tool_choice_raw != "\"auto\"") {
+        note += "\nTool choice preference: " + tool_choice_raw;
+    }
+    if (!msgs.empty() && (msgs[0].first == "system" || msgs[0].first == "developer")) {
+        msgs[0].second += "\n\n" + note;
+    } else {
+        msgs.insert(msgs.begin(), {"system", note});
+    }
+}
+
 static void parse_reasoning_params(const std::string& body, bool& out_think, int& out_rs) {
     bool has_think = false;
     bool think_val = false;
@@ -477,6 +541,245 @@ static std::string strip_think_block(const std::string& x) {
     if (p_g != std::string::npos) return trim_ws(cur.substr(p_g + 10));
     return trim_ws(cur);
 }
+
+static std::string strip_trailing_ctl_tags(std::string s) {
+    static const char* const TAGS[] = {"<|eot|>", "<|eom|>", "<|end_of_text|>", "<|im_end|>", "<turn|>"};
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\n' || s.back() == '\r' || s.back() == '\t')) {
+            s.pop_back();
+            changed = true;
+        }
+        for (const char* t : TAGS) {
+            size_t tl = std::strlen(t);
+            if (s.size() >= tl && s.compare(s.size() - tl, tl, t) == 0) {
+                s.resize(s.size() - tl);
+                changed = true;
+                break;
+            }
+        }
+    }
+    return s;
+}
+
+struct SplitReasoning {
+    std::string reasoning;
+    std::string content;
+};
+
+struct ReasoningStreamSplitter {
+    bool in_reasoning = false;
+    bool saw_transition = false;
+    bool leading_ws_trimmed = false;
+    std::string pending;
+
+    explicit ReasoningStreamSplitter(bool think_started = false) : in_reasoning(think_started) {}
+
+    // Returns {match_pos, match_len, next_in_reasoning} or match_pos == npos.
+    static bool find_next_marker(const std::string& s, bool allow_bare_close,
+                                 size_t& out_pos, size_t& out_len, bool& out_next_reason) {
+        size_t best_pos = std::string::npos, best_len = 0;
+        bool best_reason = false;
+        auto consider = [&](size_t p, size_t l, bool r) {
+            if (p != std::string::npos && p < best_pos) { best_pos = p; best_len = l; best_reason = r; }
+        };
+
+        // Qwen / Gemma 4 tags
+        consider(s.find("<think>"), 7, true);
+        consider(s.find("<|channel>thought"), 17, true);
+        if (allow_bare_close) {
+            consider(s.find("</think>"), 8, false);
+            consider(s.find("<channel|>"), 10, false);
+        }
+
+        // Muse / Pliny: (?:<|eom|>\s*)?<|start|>\s*assistant(?:\s+to=([a-zA-Z0-9_-]+))?\s*<|message|>
+        size_t search_from = 0;
+        while (search_from < s.size()) {
+            size_t st = s.find("<|start|>", search_from);
+            if (st == std::string::npos) break;
+            size_t mstart = st;
+            // Include preceding "<|eom|>" + optional whitespace if present
+            size_t b = st;
+            while (b > 0 && (s[b - 1] == ' ' || s[b - 1] == '\n' || s[b - 1] == '\r' || s[b - 1] == '\t')) --b;
+            if (b >= 7 && s.compare(b - 7, 7, "<|eom|>") == 0) mstart = b - 7;
+
+            size_t p = st + 9;
+            while (p < s.size() && (s[p] == ' ' || s[p] == '\n' || s[p] == '\r' || s[p] == '\t')) ++p;
+            if (s.compare(p, 9, "assistant") != 0) { search_from = st + 9; continue; }
+            p += 9;
+            while (p < s.size() && (s[p] == ' ' || s[p] == '\n' || s[p] == '\r' || s[p] == '\t')) ++p;
+            std::string to = "user";
+            if (s.compare(p, 3, "to=") == 0) {
+                p += 3;
+                size_t ts = p;
+                while (p < s.size() && (std::isalnum((unsigned char)s[p]) || s[p] == '_' || s[p] == '-')) ++p;
+                if (p > ts) {
+                    to = s.substr(ts, p - ts);
+                    for (char& c : to) c = (char)std::tolower((unsigned char)c);
+                }
+                while (p < s.size() && (s[p] == ' ' || s[p] == '\n' || s[p] == '\r' || s[p] == '\t')) ++p;
+            }
+            if (s.compare(p, 11, "<|message|>") == 0) {
+                size_t mlen = (p + 11) - mstart;
+                bool next_r = (to == "self" || to == "commentary");
+                consider(mstart, mlen, next_r);
+                break;
+            }
+            search_from = st + 9;
+        }
+
+        if (best_pos == std::string::npos) return false;
+        out_pos = best_pos; out_len = best_len; out_next_reason = best_reason;
+        return true;
+    }
+
+    static size_t partial_marker_tail_len(const std::string& s) {
+        size_t hold = 0;
+        size_t lt = s.rfind('<');
+        if (lt != std::string::npos) {
+            size_t tail_len = s.size() - lt;
+            if (tail_len <= 64) {
+                std::string tail = s.substr(lt);
+                static const char* const PREFIXES[] = {
+                    "<think>", "</think>", "<|channel>thought", "<channel|>",
+                    "<|eom|>", "<|eot|>", "<|start|>", "<|message|>", "<|end_of_text|>", "<|im_end|>", "<turn|>"
+                };
+                for (const char* pfx : PREFIXES) {
+                    size_t pl = std::strlen(pfx);
+                    size_t cmp = std::min(tail.size(), pl);
+                    if (tail.compare(0, cmp, pfx, cmp) == 0) { hold = std::max(hold, tail_len); break; }
+                }
+                if (tail.rfind("<|eom|>", 0) == 0 || tail.rfind("<|start|>", 0) == 0) {
+                    hold = std::max(hold, tail_len);
+                }
+            }
+        }
+        // Always hold back from an incomplete <|eom|>... or <|start|>... sequence (never flush prefix early!)
+        size_t eom_lt = s.rfind("<|eom|>");
+        if (eom_lt != std::string::npos && s.size() - eom_lt <= 72) hold = std::max(hold, s.size() - eom_lt);
+        size_t st_lt = s.rfind("<|start|>");
+        if (st_lt != std::string::npos && s.size() - st_lt <= 64) hold = std::max(hold, s.size() - st_lt);
+        return hold;
+    }
+
+    void emit_slice(const std::string& slice, bool to_reason, SplitReasoning& out) {
+        if (slice.empty()) return;
+        if (to_reason) {
+            out.reasoning += slice;
+        } else {
+            if (!leading_ws_trimmed) {
+                size_t k = 0;
+                while (k < slice.size() && (slice[k] == ' ' || slice[k] == '\n' || slice[k] == '\r' || slice[k] == '\t')) ++k;
+                if (k < slice.size()) {
+                    leading_ws_trimmed = true;
+                    out.content.append(slice, k, slice.size() - k);
+                }
+            } else {
+                out.content += slice;
+            }
+        }
+    }
+
+    SplitReasoning push(const std::string& chunk) {
+        SplitReasoning out;
+        pending += chunk;
+        while (!pending.empty()) {
+            size_t pos = 0, len = 0;
+            bool next_r = false;
+            bool allow_close = in_reasoning;
+            if (!find_next_marker(pending, allow_close, pos, len, next_r)) {
+                size_t hold = partial_marker_tail_len(pending);
+                if (pending.size() > hold) {
+                    emit_slice(pending.substr(0, pending.size() - hold), in_reasoning, out);
+                    pending.erase(0, pending.size() - hold);
+                }
+                break;
+            }
+            emit_slice(pending.substr(0, pos), in_reasoning, out);
+            pending.erase(0, pos + len);
+            in_reasoning = next_r;
+            saw_transition = true;
+            if (!in_reasoning) leading_ws_trimmed = false;
+        }
+        return out;
+    }
+
+    SplitReasoning finish() {
+        SplitReasoning out;
+        if (!pending.empty()) {
+            std::string tail = strip_trailing_ctl_tags(std::move(pending));
+            pending.clear();
+            emit_slice(tail, in_reasoning, out);
+        }
+        out.reasoning = trim_ws(out.reasoning);
+        out.content = strip_trailing_ctl_tags(std::move(out.content));
+        return out;
+    }
+};
+
+static SplitReasoning split_reasoning_text(const std::string& raw, bool think_started = false) {
+    bool eff_start = think_started;
+    if (!eff_start) {
+        // Infer start-in-reasoning if output opens with a Muse/Pliny user transition or bare closing tag
+        size_t pos = 0, len = 0; bool nr = false;
+        if (ReasoningStreamSplitter::find_next_marker(raw, true, pos, len, nr)) {
+            std::string tag = raw.substr(pos, len);
+            if (tag == "</think>" || tag == "<channel|>" ||
+                (!nr && tag.find("<|start|>") != std::string::npos && pos > 0)) {
+                eff_start = true;
+            }
+        }
+    }
+    ReasoningStreamSplitter sp(eff_start);
+    SplitReasoning a = sp.push(raw);
+    SplitReasoning b = sp.finish();
+    SplitReasoning out;
+    out.reasoning = trim_ws(a.reasoning + b.reasoning);
+    out.content = strip_trailing_ctl_tags(a.content + b.content);
+    return out;
+}
+
+struct StopSeqFilter {
+    std::vector<std::string> stops;
+    size_t max_len = 0;
+    std::string pending;
+    bool hit = false;
+
+    explicit StopSeqFilter(std::vector<std::string> s) : stops(std::move(s)) {
+        for (const auto& x : stops) if (x.size() > max_len) max_len = x.size();
+    }
+
+    std::string push(const std::string& chunk) {
+        if (stops.empty()) return chunk;
+        if (hit) return "";
+        pending += chunk;
+        size_t best_pos = std::string::npos;
+        for (const auto& st : stops) {
+            if (st.empty()) continue;
+            size_t p = pending.find(st);
+            if (p != std::string::npos && p < best_pos) best_pos = p;
+        }
+        if (best_pos != std::string::npos) {
+            hit = true;
+            std::string emit = pending.substr(0, best_pos);
+            pending.clear();
+            return emit;
+        }
+        size_t hold = (max_len > 1) ? (max_len - 1) : 0;
+        if (pending.size() <= hold) return "";
+        std::string emit = pending.substr(0, pending.size() - hold);
+        pending.erase(0, pending.size() - hold);
+        return emit;
+    }
+
+    std::string finish() {
+        if (hit) return "";
+        std::string out = std::move(pending);
+        pending.clear();
+        return out;
+    }
+};
 
 static std::string format_chat(const BpeTokenizer& tok, const ModelConfig& C, const std::string& user_msg) {
     return format_chat_msgs(tok, C, {{"user", user_msg}}, false);

@@ -51,6 +51,7 @@ static inline void oro_set_recv_timeout(oro_sock_t fd, int ms) {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -70,7 +71,14 @@ static constexpr size_t ORO_MAX_BODY_BYTES = 16ULL * 1024ULL * 1024ULL; // 16 Mi
 static constexpr size_t ORO_MAX_SCAN_MODELS = 256ULL;
 
 struct HttpServerConfig {
+    std::string host = "0.0.0.0";
     int port = 8080;
+    std::string alias;
+    std::string api_key;
+    bool has_default_temp = false;
+    float default_temp = 0.0f;
+    bool has_default_think = false;
+    bool default_think = false;
     std::string display_name;
     std::string initial_model_spec;
     std::string models_dir; // optional explicit --models-dir / OROCHI_MODELS_DIR override
@@ -86,6 +94,7 @@ static const char* http_reason(int code) {
         case 200: return "OK";
         case 204: return "No Content";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 409: return "Conflict";
@@ -94,6 +103,77 @@ static const char* http_reason(int code) {
         case 503: return "Service Unavailable";
         default:  return "OK";
     }
+}
+
+static std::string iso_now_utc() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tmv{};
+#ifdef _WIN32
+    gmtime_s(&tmv, &tt);
+#else
+    gmtime_r(&tt, &tmv);
+#endif
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    return buf;
+}
+
+static bool resolve_host_ipv4(const std::string& host, in_addr& out_addr) {
+    if (host.empty() || host == "0.0.0.0" || host == "*") {
+        out_addr.s_addr = htonl(INADDR_ANY);
+        return true;
+    }
+    if (host == "localhost") {
+        out_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return true;
+    }
+    return inet_pton(AF_INET, host.c_str(), &out_addr) == 1;
+}
+
+static std::string extract_http_header(const std::string& hdrs_raw, const std::string& hdrs_low, const std::string& name_low) {
+    std::string pat = "\r\n" + name_low + ":";
+    size_t p = hdrs_low.find(pat);
+    if (p == std::string::npos) return "";
+    size_t v0 = p + pat.size();
+    while (v0 < hdrs_raw.size() && (hdrs_raw[v0] == ' ' || hdrs_raw[v0] == '\t')) ++v0;
+    size_t v1 = hdrs_raw.find("\r\n", v0);
+    if (v1 == std::string::npos) v1 = hdrs_raw.size();
+    while (v1 > v0 && (hdrs_raw[v1 - 1] == ' ' || hdrs_raw[v1 - 1] == '\t')) --v1;
+    return hdrs_raw.substr(v0, v1 - v0);
+}
+
+static bool check_api_key_auth(const std::string& hdrs_raw, const std::string& hdrs_low, const std::string& expected_key) {
+    if (expected_key.empty()) return true;
+    std::string auth = extract_http_header(hdrs_raw, hdrs_low, "authorization");
+    if (auth.size() >= 7) {
+        std::string pfx = auth.substr(0, 7);
+        for (char& c : pfx) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (pfx == "bearer ") {
+            std::string tok = trim_ws(auth.substr(7));
+            if (constant_time_eq(tok, expected_key)) return true;
+        }
+    }
+    std::string xk = extract_http_header(hdrs_raw, hdrs_low, "x-api-key");
+    if (!xk.empty() && constant_time_eq(xk, expected_key)) return true;
+    return false;
+}
+
+static std::string ollama_fake_digest(const std::string& id, double size_gib) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : id) { h ^= c; h *= 1099511628211ULL; }
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "sha256:%016llx%016llx",
+                  (unsigned long long)h, (unsigned long long)(size_gib * 1048576.0));
+    return buf;
+}
+
+static std::string sse_cors_headers() {
+    return "Access-Control-Allow-Origin: *\r\n"
+           "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n"
+           "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n";
 }
 
 static bool send_all(oro_sock_t fd, const char* data, size_t len) {
@@ -178,7 +258,8 @@ static bool is_excluded_gguf_name(const std::string& fname_low, int* out_shards 
     if (!ends_with_ascii(fname_low, ".gguf")) return true;
     if (starts_with_ascii(fname_low, "mmproj") ||
         fname_low.find("-mmproj") != std::string::npos ||
-        fname_low.find("_mmproj") != std::string::npos) return true;
+        fname_low.find("_mmproj") != std::string::npos ||
+        fname_low.find(".mmproj") != std::string::npos) return true;
     int part = 0, total = 0;
     std::string stem;
     if (parse_gguf_shard_info(fname_low, part, total, stem)) {
@@ -659,13 +740,47 @@ static inline const char* read_quant_label(const DenseVulkanEngine& eng) {
     return "4-bit S4";
 }
 
-static std::string format_health_json(const HealthSnapshot& hs, bool switching) {
+static bool match_model_in_catalog(const std::vector<ScannedModel>& list, const std::string& req_model,
+                                   ScannedModel& out_match, bool& out_traversal) {
+    out_traversal = false;
+    if (req_model.empty()) return false;
+    if (req_model.size() > 4096 || has_ctrl_chars(req_model) || has_dotdot_segment(req_model)) {
+        out_traversal = true;
+        return false;
+    }
+    std::string rl = to_lower_ascii(req_model);
+    if (ends_with_ascii(rl, ":latest")) rl.resize(rl.size() - 7);
+    auto strip_gguf = [](std::string s) {
+        if (ends_with_ascii(s, ".gguf")) s.resize(s.size() - 5);
+        return s;
+    };
+    std::string rl_stem = strip_gguf(rl);
+    for (const auto& m : list) {
+        if (m.id == req_model || m.name == req_model || m.canon_path == req_model) {
+            out_match = m; return true;
+        }
+    }
+    for (const auto& m : list) {
+        std::string nl = to_lower_ascii(m.name);
+        std::string il = to_lower_ascii(m.id);
+        if (il == rl || nl == rl || strip_gguf(nl) == rl_stem || strip_gguf(il) == rl_stem) {
+            out_match = m; return true;
+        }
+    }
+    return false;
+}
+
+static std::string format_health_json(const HealthSnapshot& hs, bool switching, const std::string& alias, bool auth_req) {
     std::ostringstream os;
     os.setf(std::ios::fixed);
     os.precision(3);
-    os << "{\"ok\":" << (hs.loaded ? "true" : "false")
+    const char* st_str = switching ? "loading model" : (hs.loaded ? "ok" : "no model loaded");
+    os << "{\"status\":\"" << st_str << "\""
+       << ",\"ok\":" << ((hs.loaded && !switching) ? "true" : "false")
        << ",\"switching\":" << (switching ? "true" : "false")
+       << ",\"auth_required\":" << (auth_req ? "true" : "false")
        << ",\"model\":\"" << json_escape(hs.model) << "\""
+       << ",\"alias\":\"" << json_escape(alias) << "\""
        << ",\"id\":\"" << json_escape(hs.id) << "\""
        << ",\"arch\":\"" << json_escape(hs.arch) << "\""
        << ",\"gpu_name\":\"" << json_escape(hs.gpu_name) << "\""
@@ -717,14 +832,18 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
 #else
     signal(SIGPIPE, SIG_IGN);
 #endif
+    in_addr bind_addr{};
+    if (!resolve_host_ipv4(cfg.host, bind_addr)) {
+        fprintf(stderr, "[OROCHI ERR] Invalid --host IPv4 address '%s'\n", cfg.host.c_str()); std::exit(1);
+    }
     oro_sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv == ORO_INVALID_SOCK) {
         fprintf(stderr, "[OROCHI ERR] Cannot create socket\n"); std::exit(1);
     }
     int opt = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
-    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons((uint16_t)cfg.port);
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr = bind_addr; addr.sin_port = htons((uint16_t)cfg.port);
     if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(srv, 32) != 0) {
-        fprintf(stderr, "[OROCHI ERR] Cannot bind port %d\n", cfg.port); std::exit(1);
+        fprintf(stderr, "[OROCHI ERR] Cannot bind %s:%d\n", cfg.host.c_str(), cfg.port); std::exit(1);
     }
 
     const char* env_models_dir = std::getenv("OROCHI_MODELS_DIR");
@@ -737,9 +856,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
     std::string current_rel_id = (!current_canon.empty() && !models_root.empty() && is_path_within_root(current_canon, models_root))
                                ? path_to_posix_rel(current_canon, models_root) : model_name;
     bool can_hot_switch = !models_root.empty() && fs::is_directory(models_root, ec0) && !ec0;
+    const bool auth_enabled = !cfg.api_key.empty();
 
-    printf("[BLACKADDER HTTP] Live on http://127.0.0.1:%d | model=%s | root=%s | 0%% Python · 0%% CUDA\n",
-           cfg.port, model_name.c_str(), can_hot_switch ? models_root.string().c_str() : "(disabled)");
+    printf("[BLACKADDER HTTP] Live on http://%s:%d | model=%s | alias=%s | auth=%s | root=%s | 0%% Python · 0%% CUDA\n",
+           cfg.host.c_str(), cfg.port, model_name.c_str(),
+           cfg.alias.empty() ? "-" : cfg.alias.c_str(),
+           auth_enabled ? "ON" : "OFF",
+           can_hot_switch ? models_root.string().c_str() : "(disabled)");
     fflush(stdout);
 
     std::mutex gpu_mu;
@@ -860,23 +983,152 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         return true;
     };
 
+    auto perform_model_switch = [&](const fs::path& target_canon, std::string& out_err, bool& out_restored,
+                                    double& out_sw_sec, std::string& out_prev_name) -> bool {
+        // Cancel and join any running generation thread BEFORE locking gpu_mu (zero UAF / deadlock!)
+        bg.cancel_req.store(true);
+        if (bg_worker.joinable()) bg_worker.join();
+
+        auto t_sw0 = std::chrono::steady_clock::now();
+        is_switching.store(true);
+        {
+            std::lock_guard<std::mutex> lk(bg.state_mu);
+            bg.phase = "switching";
+            bg.error.clear();
+        }
+
+        fs::path prev_canon = current_canon;
+        out_prev_name = model_name;
+        std::string prev_rel = current_rel_id;
+        out_err.clear();
+        out_restored = false;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> glk(gpu_mu);
+            cached_msgs.clear();
+            cached_tok_ids.clear();
+            cached_rs = -1;
+            cached_think = false;
+
+            if (eng_ptr) {
+                teardown_vulkan_engine(*eng_ptr);
+                eng_ptr.reset();
+            }
+            tok_ptr.reset();
+
+            printf("[BLACKADDER SWITCH] Unloaded '%s' -> loading '%s' ...\n",
+                   out_prev_name.c_str(), target_canon.string().c_str());
+            fflush(stdout);
+
+            std::unique_ptr<DenseVulkanEngine> next_eng;
+            std::unique_ptr<BpeTokenizer> next_tok;
+            if (load_model_pair(target_canon, next_eng, next_tok, out_err)) {
+                eng_ptr = std::move(next_eng);
+                tok_ptr = std::move(next_tok);
+                current_canon = target_canon;
+                current_rel_id = path_to_posix_rel(current_canon, models_root);
+                model_name = !cfg.alias.empty() && current_canon == fs::path(cfg.initial_model_spec) ? cfg.alias : current_rel_id;
+                ok = true;
+            } else {
+                fprintf(stderr, "[BLACKADDER SWITCH ERR] %s — attempting rollback to '%s'\n",
+                        out_err.c_str(), prev_canon.string().c_str());
+                if (!prev_canon.empty()) {
+                    std::string rb_err;
+                    std::unique_ptr<DenseVulkanEngine> rb_eng;
+                    std::unique_ptr<BpeTokenizer> rb_tok;
+                    if (load_model_pair(prev_canon, rb_eng, rb_tok, rb_err)) {
+                        eng_ptr = std::move(rb_eng);
+                        tok_ptr = std::move(rb_tok);
+                        current_canon = prev_canon;
+                        current_rel_id = prev_rel;
+                        model_name = out_prev_name;
+                        out_restored = true;
+                    }
+                }
+            }
+            refresh_health_locked();
+        }
+        out_sw_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sw0).count();
+        {
+            std::lock_guard<std::mutex> lk(bg.state_mu);
+            bg.phase = "idle";
+            bg.job_id = 0;
+            bg.pf_done = 0; bg.pf_total = 0; bg.pf_cached = 0;
+            bg.pf_ms = 0.0; bg.pf_tps = 0.0;
+            bg.tok_count = 0; bg.tps = 0.0; bg.sec = 0.0;
+            bg.text.clear();
+            bg.error = ok ? "" : out_err;
+            if (eng_ptr) {
+                bool sp_en = false; const char* sp_m = "off"; uint64_t sp_a = 0, sp_d = 0;
+                read_spec_stats(*eng_ptr, sp_en, sp_m, sp_a, sp_d);
+                bg.vram_gib = eng_ptr->vram_used_gib;
+                bg.vram_total_gib = (double)eng_ptr->total_vram_bytes / 1073741824.0;
+                bg.max_ctx = eng_ptr->max_ctx;
+                bg.kv_mode = read_kv_mode(*eng_ptr);
+                bg.spec_enabled = sp_en;
+                bg.spec_mode = sp_m;
+                bg.spec_acc = sp_a;
+                bg.spec_draft = sp_d;
+            }
+        }
+        is_switching.store(false);
+        return ok;
+    };
+
+    auto maybe_autoswitch_model = [&](const std::string& req_model, int& out_err_code, std::string& out_err_json) -> bool {
+        if (req_model.empty()) return true;
+        if (req_model == model_name || req_model == current_rel_id || (!cfg.alias.empty() && req_model == cfg.alias)) return true;
+        if (!current_canon.empty() && req_model == current_canon.filename().string()) return true;
+        if (!can_hot_switch) return true;
+        std::vector<ScannedModel> catalog = scan_models_dir(models_root, current_canon);
+        ScannedModel hit; bool is_trav = false;
+        if (!match_model_in_catalog(catalog, req_model, hit, is_trav)) {
+            if (is_trav) {
+                out_err_code = 403;
+                out_err_json = "{\"error\":{\"message\":\"Invalid model identifier\",\"type\":\"invalid_request_error\"}}";
+                return false;
+            }
+            return true; // unknown external name (e.g. "gpt-4") -> serve on active model
+        }
+        if (hit.active) return true;
+        fs::path target_canon;
+        std::string val_err;
+        if (!validate_switch_target(models_root, hit.id, "", target_canon, val_err)) {
+            out_err_code = 403;
+            out_err_json = "{\"error\":{\"message\":\"" + json_escape(val_err) + "\",\"type\":\"invalid_request_error\"}}";
+            return false;
+        }
+        std::string sw_err, prev_name; bool restored = false; double sw_sec = 0.0;
+        if (!perform_model_switch(target_canon, sw_err, restored, sw_sec, prev_name)) {
+            out_err_code = 500;
+            out_err_json = "{\"error\":{\"message\":\"Auto-switch failed: " + json_escape(sw_err) + "\",\"type\":\"server_error\"}}";
+            return false;
+        }
+        printf("[BLACKADDER AUTO-SWITCH] Switched to '%s' in %.2fs\n", model_name.c_str(), sw_sec);
+        fflush(stdout);
+        return true;
+    };
+
     while (true) {
         oro_sock_t cli = accept(srv, nullptr, nullptr);
         if (cli == ORO_INVALID_SOCK) continue;
         int nd = 1; setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
         oro_set_recv_timeout(cli, 15000);
 
-        auto reply_raw = [&](int code, const char* ctype, const std::string& body) {
+        auto reply_raw = [&](int code, const char* ctype, const std::string& body, bool head_only = false) {
             std::ostringstream os;
             os << "HTTP/1.1 " << code << " " << http_reason(code)
                << "\r\nContent-Type: " << ctype
-               << "\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
-               << body.size() << "\r\nConnection: close\r\n\r\n" << body;
+               << "\r\nCache-Control: no-store\r\n" << sse_cors_headers()
+               << "Content-Length: " << body.size() << "\r\nConnection: close\r\n\r\n";
+            if (!head_only) os << body;
             std::string s = os.str();
             send_all(cli, s.data(), s.size());
             oro_close_sock(cli);
         };
-        auto reply_http = [&](int code, const std::string& body) { reply_raw(code, "application/json", body); };
+        auto reply_http = [&](int code, const std::string& body, bool head_only = false) {
+            reply_raw(code, "application/json", body, head_only);
+        };
 
         std::string req;
         char buf[8192];
@@ -898,9 +1150,10 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         }
 
         std::string body_str;
+        std::string hdrs_raw = req.substr(0, hdr_end);
+        std::string hdrs_low = to_lower_ascii(hdrs_raw);
         bool body_too_large = false;
         {
-            std::string hdrs_low = to_lower_ascii(req.substr(0, hdr_end));
             size_t clp = hdrs_low.find("\r\ncontent-length:");
             if (clp != std::string::npos) {
                 const char* nump = hdrs_low.c_str() + clp + 17;
@@ -967,22 +1220,173 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         }
 
         if (method == "OPTIONS") {
-            std::string r = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
+            std::string r = "HTTP/1.1 204 No Content\r\n" + sse_cors_headers() + "Connection: close\r\n\r\n";
             send_all(cli, r.data(), r.size()); oro_close_sock(cli); continue;
         }
-        if (method == "GET" && (req_path == "/" || req_path == "/index.html")) {
-            reply_raw(200, "text/html; charset=utf-8", OROCHI_CHAT_UI_HTML); continue;
+        bool is_head = (method == "HEAD");
+        if ((method == "GET" || is_head) && (req_path == "/" || req_path == "/index.html")) {
+            reply_raw(200, "text/html; charset=utf-8", OROCHI_CHAT_UI_HTML, is_head); continue;
         }
-        if (method == "GET" && req_path == "/health") {
+        if ((method == "GET" || is_head) && req_path == "/health") {
             HealthSnapshot hs;
             { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
-            reply_http(200, format_health_json(hs, is_switching.load()));
+            bool sw = is_switching.load();
+            int hcode = (!sw && hs.loaded) ? 200 : 503;
+            reply_http(hcode, format_health_json(hs, sw, cfg.alias, auth_enabled), is_head);
             continue;
         }
-        if (method == "GET" && req_path == "/v1/models") {
+        // Optional --api-key bearer enforcement on /v1/* and /api/* routes (keeps / and /health open for probes)
+        if (auth_enabled && (starts_with_ascii(req_path, "/v1/") || starts_with_ascii(req_path, "/api/"))) {
+            if (!check_api_key_auth(hdrs_raw, hdrs_low, cfg.api_key)) {
+                reply_http(401, "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"authentication_error\"}}", is_head);
+                continue;
+            }
+        }
+        if (method == "GET" && req_path == "/props") {
             HealthSnapshot hs;
             { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
-            reply_http(200, "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(hs.model) + "\",\"object\":\"model\",\"owned_by\":\"blackadder\"}]}");
+            std::ostringstream os;
+            os.setf(std::ios::fixed);
+            os.precision(2);
+            os << "{\"default_generation_settings\":{\"n_ctx\":" << hs.max_ctx
+               << ",\"params\":{\"temperature\":" << (cfg.has_default_temp ? cfg.default_temp : hs.default_temp)
+               << ",\"top_p\":" << hs.default_top_p
+               << ",\"top_k\":" << hs.default_top_k
+               << "}},\"total_slots\":1,\"model_path\":\"" << json_escape(hs.id)
+               << "\",\"model_alias\":\"" << json_escape(cfg.alias.empty() ? hs.model : cfg.alias)
+               << "\",\"chat_template_caps\":{\"supports_thinking\":" << (hs.supports_thinking ? "true" : "false")
+               << ",\"supports_tools\":true},\"build_info\":\"BLACKADDER v1.1 (Vulkan 1.2)\"}";
+            reply_http(200, os.str());
+            continue;
+        }
+        if (method == "GET" && req_path == "/slots") {
+            HealthSnapshot hs;
+            { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
+            bool busy = false; uint64_t tid = 0; int n_dec = 0;
+            {
+                std::lock_guard<std::mutex> lk(bg.state_mu);
+                busy = (bg.phase == "prefill" || bg.phase == "stream" || bg.phase == "switching");
+                tid = bg.job_id;
+                n_dec = bg.tok_count;
+            }
+            std::ostringstream os;
+            os << "[{\"id\":0,\"n_ctx\":" << hs.max_ctx
+               << ",\"is_processing\":" << (busy ? "true" : "false")
+               << ",\"id_task\":" << tid
+               << ",\"next_token\":[{\"has_next_token\":" << (busy ? "true" : "false")
+               << ",\"n_decoded\":" << n_dec << "}]}]";
+            reply_http(200, os.str());
+            continue;
+        }
+        if ((method == "GET" || is_head) && req_path == "/v1/models") {
+            HealthSnapshot hs;
+            { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
+            std::set<std::string> emitted;
+            std::ostringstream os;
+            os << "{\"object\":\"list\",\"data\":[";
+            bool first = true;
+            auto emit_model = [&](const std::string& id, bool is_active) {
+                if (id.empty() || !emitted.insert(id).second) return;
+                if (!first) os << ',';
+                first = false;
+                os << "{\"id\":\"" << json_escape(id) << "\",\"object\":\"model\",\"owned_by\":\"blackadder\"";
+                if (is_active) {
+                    os << ",\"meta\":{\"n_ctx_train\":" << hs.max_ctx << "}";
+                }
+                os << "}";
+            };
+            emit_model(hs.model, true);
+            if (!cfg.alias.empty()) emit_model(cfg.alias, true);
+            emit_model(current_rel_id, true);
+            if (can_hot_switch) {
+                for (const auto& m : scan_models_dir(models_root, current_canon)) {
+                    emit_model(m.id, m.active);
+                }
+            }
+            os << "]}";
+            reply_http(200, os.str(), is_head);
+            continue;
+        }
+        // Ollama Drop-In REST Compatibility (zero collision with /api/start|poll|stop|models|switch|reset_cache)
+        if ((method == "GET" || is_head) && req_path == "/api/version") {
+            reply_http(200, "{\"version\":\"0.6.8-blackadder-1.1\"}", is_head);
+            continue;
+        }
+        if ((method == "GET" || is_head) && req_path == "/api/tags") {
+            HealthSnapshot hs;
+            { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
+            std::string now_s = iso_now_utc();
+            std::set<std::string> emitted;
+            std::ostringstream os;
+            os << "{\"models\":[";
+            bool first = true;
+            auto emit_tag = [&](const std::string& name, double sz_gib, const std::string& fam, const std::string& quant) {
+                if (name.empty() || !emitted.insert(name).second) return;
+                if (!first) os << ',';
+                first = false;
+                uint64_t sz_b = (uint64_t)std::max(0.0, sz_gib * 1073741824.0);
+                os << "{\"name\":\"" << json_escape(name) << "\""
+                   << ",\"model\":\"" << json_escape(name) << "\""
+                   << ",\"modified_at\":\"" << now_s << "\""
+                   << ",\"size\":" << sz_b
+                   << ",\"digest\":\"" << ollama_fake_digest(name, sz_gib) << "\""
+                   << ",\"details\":{\"format\":\"gguf\",\"family\":\"" << json_escape(fam)
+                   << "\",\"quantization_level\":\"" << json_escape(quant) << "\"}}";
+            };
+            if (hs.loaded) emit_tag(cfg.alias.empty() ? hs.model : cfg.alias, hs.vram_gib, hs.arch.empty() ? "llm" : hs.arch, hs.quant);
+            if (can_hot_switch) {
+                for (const auto& m : scan_models_dir(models_root, current_canon)) {
+                    emit_tag(m.id, m.size_gib, hs.arch.empty() ? "llm" : hs.arch, m.active ? hs.quant : "GGUF");
+                }
+            }
+            os << "]}";
+            reply_http(200, os.str(), is_head);
+            continue;
+        }
+        if (method == "GET" && req_path == "/api/ps") {
+            HealthSnapshot hs;
+            { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
+            std::ostringstream os;
+            os << "{\"models\":[";
+            if (hs.loaded && !is_switching.load()) {
+                uint64_t vram_b = (uint64_t)std::max(0.0, hs.vram_gib * 1073741824.0);
+                std::string nm = cfg.alias.empty() ? hs.model : cfg.alias;
+                os << "{\"name\":\"" << json_escape(nm) << "\""
+                   << ",\"model\":\"" << json_escape(nm) << "\""
+                   << ",\"size\":" << vram_b
+                   << ",\"size_vram\":" << vram_b
+                   << ",\"context_length\":" << hs.max_ctx
+                   << ",\"expires_at\":\"2099-01-01T00:00:00Z\""
+                   << ",\"details\":{\"format\":\"gguf\",\"family\":\"" << json_escape(hs.arch.empty() ? "llm" : hs.arch)
+                   << "\",\"quantization_level\":\"" << json_escape(hs.quant) << "\"}}";
+            }
+            os << "]}";
+            reply_http(200, os.str());
+            continue;
+        }
+        if (method == "POST" && req_path == "/api/show") {
+            HealthSnapshot hs;
+            { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
+            std::string req_m;
+            parse_json_string_field(body_str, "model", req_m);
+            if (req_m.empty()) parse_json_string_field(body_str, "name", req_m);
+            std::string shown = req_m.empty() ? hs.model : req_m;
+            if (can_hot_switch && !req_m.empty()) {
+                ScannedModel hit; bool is_trav = false;
+                auto cat = scan_models_dir(models_root, current_canon);
+                if (match_model_in_catalog(cat, req_m, hit, is_trav)) shown = hit.id;
+                else if (is_trav) { reply_http(403, "{\"error\":\"Invalid model name\"}"); continue; }
+            }
+            std::ostringstream os;
+            os << "{\"modelfile\":\"FROM " << json_escape(shown) << "\""
+               << ",\"parameters\":\"num_ctx " << hs.max_ctx << "\\ntemperature " << hs.default_temp << "\""
+               << ",\"template\":\"BLACKADDER native multi-family chat formatter\""
+               << ",\"details\":{\"format\":\"gguf\",\"family\":\"" << json_escape(hs.arch.empty() ? "llm" : hs.arch)
+               << "\",\"quantization_level\":\"" << json_escape(hs.quant) << "\"}"
+               << ",\"model_info\":{\"general.architecture\":\"" << json_escape(hs.arch.empty() ? "llm" : hs.arch)
+               << "\",\"context_length\":" << hs.max_ctx << "}"
+               << ",\"capabilities\":[\"completion\",\"tools\"" << (hs.supports_thinking ? ",\"thinking\"" : "") << "]}";
+            reply_http(200, os.str());
             continue;
         }
         if (method == "GET" && req_path == "/api/models") {
@@ -1036,93 +1440,10 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 continue;
             }
 
-            // 1. Cancel and join any running generation thread BEFORE locking gpu_mu (zero UAF / deadlock!)
-            bg.cancel_req.store(true);
-            if (bg_worker.joinable()) bg_worker.join();
-
-            auto t_sw0 = std::chrono::steady_clock::now();
-            is_switching.store(true);
-            {
-                std::lock_guard<std::mutex> lk(bg.state_mu);
-                bg.phase = "switching";
-                bg.error.clear();
-            }
-
-            fs::path prev_canon = current_canon;
-            std::string prev_name = model_name;
-            std::string prev_rel = current_rel_id;
-            std::string load_err;
-            bool ok = false;
+            std::string load_err, prev_name;
             bool restored = false;
-            {
-                std::lock_guard<std::mutex> glk(gpu_mu);
-                cached_msgs.clear();
-                cached_tok_ids.clear();
-                cached_rs = -1;
-                cached_think = false;
-
-                if (eng_ptr) {
-                    teardown_vulkan_engine(*eng_ptr);
-                    eng_ptr.reset();
-                }
-                tok_ptr.reset();
-
-                printf("[BLACKADDER SWITCH] Unloaded '%s' -> loading '%s' ...\n",
-                       prev_name.c_str(), target_canon.string().c_str());
-                fflush(stdout);
-
-                std::unique_ptr<DenseVulkanEngine> next_eng;
-                std::unique_ptr<BpeTokenizer> next_tok;
-                if (load_model_pair(target_canon, next_eng, next_tok, load_err)) {
-                    eng_ptr = std::move(next_eng);
-                    tok_ptr = std::move(next_tok);
-                    current_canon = target_canon;
-                    current_rel_id = path_to_posix_rel(current_canon, models_root);
-                    model_name = current_rel_id;
-                    ok = true;
-                } else {
-                    fprintf(stderr, "[BLACKADDER SWITCH ERR] %s — attempting rollback to '%s'\n",
-                            load_err.c_str(), prev_canon.string().c_str());
-                    if (!prev_canon.empty()) {
-                        std::string rb_err;
-                        std::unique_ptr<DenseVulkanEngine> rb_eng;
-                        std::unique_ptr<BpeTokenizer> rb_tok;
-                        if (load_model_pair(prev_canon, rb_eng, rb_tok, rb_err)) {
-                            eng_ptr = std::move(rb_eng);
-                            tok_ptr = std::move(rb_tok);
-                            current_canon = prev_canon;
-                            current_rel_id = prev_rel;
-                            model_name = prev_name;
-                            restored = true;
-                        }
-                    }
-                }
-                refresh_health_locked();
-            }
-            double sw_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sw0).count();
-            {
-                std::lock_guard<std::mutex> lk(bg.state_mu);
-                bg.phase = "idle";
-                bg.job_id = 0;
-                bg.pf_done = 0; bg.pf_total = 0; bg.pf_cached = 0;
-                bg.pf_ms = 0.0; bg.pf_tps = 0.0;
-                bg.tok_count = 0; bg.tps = 0.0; bg.sec = 0.0;
-                bg.text.clear();
-                bg.error = ok ? "" : load_err;
-                if (eng_ptr) {
-                    bool sp_en = false; const char* sp_m = "off"; uint64_t sp_a = 0, sp_d = 0;
-                    read_spec_stats(*eng_ptr, sp_en, sp_m, sp_a, sp_d);
-                    bg.vram_gib = eng_ptr->vram_used_gib;
-                    bg.vram_total_gib = (double)eng_ptr->total_vram_bytes / 1073741824.0;
-                    bg.max_ctx = eng_ptr->max_ctx;
-                    bg.kv_mode = read_kv_mode(*eng_ptr);
-                    bg.spec_enabled = sp_en;
-                    bg.spec_mode = sp_m;
-                    bg.spec_acc = sp_a;
-                    bg.spec_draft = sp_d;
-                }
-            }
-            is_switching.store(false);
+            double sw_sec = 0.0;
+            bool ok = perform_model_switch(target_canon, load_err, restored, sw_sec, prev_name);
             if (ok) {
                 HealthSnapshot hs;
                 { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
@@ -1133,7 +1454,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                    << ",\"model\":\"" << json_escape(hs.model) << "\""
                    << ",\"id\":\"" << json_escape(hs.id) << "\""
                    << ",\"warm_cache\":" << (hs.warm_cache ? "true" : "false")
-                   << ",\"health\":" << format_health_json(hs, false) << "}";
+                   << ",\"health\":" << format_health_json(hs, false, cfg.alias, auth_enabled) << "}";
                 printf("[BLACKADDER SWITCH] Ready '%s' in %.2fs (VRAM %.2f GiB)\n",
                        hs.model.c_str(), sw_sec, hs.vram_gib);
                 fflush(stdout);
@@ -1483,42 +1804,113 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             continue;
         }
 
-        if (method == "POST" && req_path == "/v1/chat/completions") {
+        const bool is_oai_chat = (method == "POST" && req_path == "/v1/chat/completions");
+        const bool is_oai_comp = (method == "POST" && req_path == "/v1/completions");
+        const bool is_oll_chat = (method == "POST" && req_path == "/api/chat");
+        const bool is_oll_gen  = (method == "POST" && req_path == "/api/generate");
+
+        if (is_oai_chat || is_oai_comp || is_oll_chat || is_oll_gen) {
             if (is_switching.load()) {
-                reply_http(503, "{\"error\":\"Model switch in progress\"}");
+                reply_http(503, "{\"error\":{\"message\":\"Model switch in progress\",\"type\":\"server_error\"}}");
                 continue;
             }
-            std::string body = body_str;
-            auto msgs = parse_messages(body);
-            if (msgs.empty()) {
-                std::string prompt;
-                if (!parse_json_string_field(body, "prompt", prompt)) {
-                    size_t cp = body.rfind("\"content\"");
-                    if (cp != std::string::npos) {
-                        size_t colon = body.find(':', cp + 9);
-                        if (colon != std::string::npos) {
-                            size_t q = body.find('"', colon + 1);
-                            if (q != std::string::npos) BpeTokenizer::parse_json_str(body, q, prompt);
+            const std::string& body = body_str;
+
+            // Optional auto-hot-switch when requested model matches a GGUF in models_dir
+            std::string req_model;
+            parse_json_string_field(body, "model", req_model);
+            {
+                int sw_code = 200; std::string sw_err;
+                if (!maybe_autoswitch_model(req_model, sw_code, sw_err)) {
+                    reply_http(sw_code, sw_err);
+                    continue;
+                }
+            }
+
+            // Parse prompt / messages + tools + options (supporting both OpenAI & Ollama schemas)
+            std::vector<std::pair<std::string, std::string>> msgs;
+            std::string raw_prompt;
+            bool is_raw_mode = is_oai_comp;
+            std::vector<std::string> stop_seqs;
+            int max_tok_req = 0; bool has_max_tok = false;
+            double temp_req = cfg.has_default_temp ? (double)cfg.default_temp : 0.2;
+            bool has_temp = cfg.has_default_temp;
+            double top_p_req = 0.95; bool has_top_p = false;
+            bool think = cfg.has_default_think ? cfg.default_think : false;
+            int rs = -1;
+            bool stream = (is_oll_chat || is_oll_gen); // Ollama defaults stream=true; OpenAI defaults stream=false
+            parse_json_bool_field(body, "stream", stream);
+
+            std::string tools_raw, tool_choice_raw;
+            parse_json_raw_field(body, "tools", tools_raw);
+            parse_json_raw_field(body, "tool_choice", tool_choice_raw);
+
+            parse_json_string_array_field(body, "stop", stop_seqs);
+            if (parse_json_int_field(body, "max_completion_tokens", max_tok_req)) has_max_tok = true;
+            else if (parse_json_int_field(body, "max_tokens", max_tok_req)) has_max_tok = true;
+            { double tv = 0.0; if (parse_json_double_field(body, "temperature", tv)) { temp_req = tv; has_temp = true; } }
+            { double tpv = 0.0; if (parse_json_double_field(body, "top_p", tpv)) { top_p_req = tpv; has_top_p = true; } }
+            parse_reasoning_params(body, think, rs);
+            {
+                size_t dummy_vp = 0;
+                if (cfg.has_default_think &&
+                    !cf_find_top_level_key(body, "think", dummy_vp) &&
+                    !cf_find_top_level_key(body, "enable_thinking", dummy_vp) &&
+                    !cf_find_top_level_key(body, "reasoning_strength", dummy_vp)) {
+                    think = cfg.default_think;
+                }
+            }
+
+            // Ollama nested "options": { temperature, top_p, num_predict, stop }
+            if (is_oll_chat || is_oll_gen) {
+                std::string opts_raw;
+                if (parse_json_raw_field(body, "options", opts_raw) && !opts_raw.empty() && opts_raw[0] == '{') {
+                    double tv = 0.0; if (parse_json_double_field(opts_raw, "temperature", tv)) { temp_req = tv; has_temp = true; }
+                    double tpv = 0.0; if (parse_json_double_field(opts_raw, "top_p", tpv)) { top_p_req = tpv; has_top_p = true; }
+                    int np = 0; if (parse_json_int_field(opts_raw, "num_predict", np) && np > 0) { max_tok_req = np; has_max_tok = true; }
+                    std::vector<std::string> ostops;
+                    if (parse_json_string_array_field(opts_raw, "stop", ostops) && !ostops.empty()) stop_seqs = std::move(ostops);
+                }
+            }
+
+            if (is_oai_comp) {
+                if (!parse_json_string_field(body, "prompt", raw_prompt)) {
+                    std::vector<std::string> parr;
+                    if (parse_json_string_array_field(body, "prompt", parr, 1) && !parr.empty()) raw_prompt = parr[0];
+                }
+                if (raw_prompt.empty()) { reply_http(400, "{\"error\":\"Missing or empty prompt\"}"); continue; }
+            } else if (is_oll_gen) {
+                parse_json_string_field(body, "prompt", raw_prompt);
+                bool raw_flag = false;
+                parse_json_bool_field(body, "raw", raw_flag);
+                is_raw_mode = raw_flag;
+                if (raw_prompt.empty()) { reply_http(400, "{\"error\":\"Missing or empty prompt\"}"); continue; }
+                if (!is_raw_mode) {
+                    std::string sys_txt;
+                    parse_json_string_field(body, "system", sys_txt);
+                    if (!sys_txt.empty()) msgs.push_back({"system", sys_txt});
+                    msgs.push_back({"user", raw_prompt});
+                    inject_tools_system_prompt(msgs, tools_raw, tool_choice_raw);
+                }
+            } else {
+                msgs = parse_messages(body);
+                if (msgs.empty()) {
+                    std::string prompt;
+                    if (!parse_json_string_field(body, "prompt", prompt)) {
+                        size_t cp = body.rfind("\"content\"");
+                        if (cp != std::string::npos) {
+                            size_t colon = body.find(':', cp + 9);
+                            if (colon != std::string::npos) {
+                                size_t q = body.find('"', colon + 1);
+                                if (q != std::string::npos) BpeTokenizer::parse_json_str(body, q, prompt);
+                            }
                         }
                     }
+                    if (!prompt.empty()) msgs.push_back({"user", prompt});
                 }
-                if (!prompt.empty()) msgs.push_back({"user", prompt});
+                if (msgs.empty()) { reply_http(400, "{\"error\":\"Missing or empty messages\"}"); continue; }
+                inject_tools_system_prompt(msgs, tools_raw, tool_choice_raw);
             }
-            if (msgs.empty()) {
-                reply_http(400, "{\"error\":\"Missing or empty messages\"}");
-                continue;
-            }
-            bool think = false;
-            int rs = -1;
-            parse_reasoning_params(body, think, rs);
-            int max_tok_req = 0;
-            bool has_max_tok = parse_json_int_field(body, "max_tokens", max_tok_req);
-            double temp_req = 0.2;
-            bool has_temp = parse_json_double_field(body, "temperature", temp_req);
-            double top_p_req = 0.95;
-            bool has_top_p = parse_json_double_field(body, "top_p", top_p_req);
-            bool stream = false;
-            parse_json_bool_field(body, "stream", stream);
 
             std::lock_guard<std::mutex> lk(gpu_mu);
             if (!eng_ptr || !tok_ptr) { reply_http(503, "{\"error\":\"No model loaded\"}"); continue; }
@@ -1530,7 +1922,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             eng.samp_temp = (float)(has_temp ? std::max(0.0, std::min(2.5, temp_req)) : 0.2);
             eng.samp_top_p = (float)(has_top_p ? std::max(0.01, std::min(1.0, top_p_req)) : def_tp);
 
-            std::vector<int> ids = build_prompt_ids_locked(msgs, think, rs);
+            std::vector<int> ids = is_raw_mode ? tok.encode(raw_prompt) : build_prompt_ids_locked(msgs, think, rs);
             if (ids.empty()) { reply_http(400, "{\"error\":\"Prompt tokenized to 0 tokens\"}"); continue; }
             if ((int)ids.size() >= eng.max_ctx - 64) {
                 int drop = (int)ids.size() - std::max(64, eng.max_ctx - 256);
@@ -1604,10 +1996,19 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (do_probe) eng.maybe_recycle_from_probe();
             };
 
+            const std::string created_at = iso_now_utc();
+            const std::string resp_model = !req_model.empty() ? req_model : model_name;
+            const bool is_ollama = (is_oll_chat || is_oll_gen);
+            const bool split_think = !is_raw_mode;
+
+            StopSeqFilter stop_flt(stop_seqs);
+            ReasoningStreamSplitter rsplit(split_think && think);
+
             if (stream) {
-                std::string sh = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                                 "X-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-                if (!send_all(cli, sh.data(), sh.size())) { oro_close_sock(cli); continue; }
+                std::string hdr = is_ollama
+                    ? ("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n" + sse_cors_headers() + "Connection: close\r\n\r\n")
+                    : ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n" + sse_cors_headers() + "Connection: close\r\n\r\n");
+                if (!send_all(cli, hdr.data(), hdr.size())) { oro_close_sock(cli); continue; }
                 bool alive = true;
                 bool cancelled = false;
                 auto t_pf0 = std::chrono::steady_clock::now();
@@ -1624,28 +2025,76 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 double pf_ms = std::chrono::duration<double, std::milli>(t0 - t_pf0).count();
                 double pf_tps = (double)(ids.size() - pf_start) / std::max(1e-4, pf_ms / 1000.0);
                 int n_gen = 0;
-                std::string final_gen;
-                auto send_tok_chunk = [&](int tid) -> bool {
-                    std::string piece = tok.decode_token(tid);
-                    final_gen += piece;
-                    n_gen++;
+                bool hit_length = false;
+                std::string final_raw;
+
+                auto send_split_delta = [&](const std::string& d_reason, const std::string& d_cont) -> bool {
+                    if (d_reason.empty() && d_cont.empty()) return true;
                     double dt = std::max(1e-4, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                    if (is_oll_chat) {
+                        std::string line = "{\"model\":\"" + json_escape(resp_model) + "\",\"created_at\":\"" + created_at +
+                                           "\",\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(d_cont) + "\"";
+                        if (!d_reason.empty()) line += ",\"thinking\":\"" + json_escape(d_reason) + "\"";
+                        line += "},\"done\":false}\n";
+                        return send_all(cli, line.data(), line.size());
+                    }
+                    if (is_oll_gen) {
+                        std::string line = "{\"model\":\"" + json_escape(resp_model) + "\",\"created_at\":\"" + created_at +
+                                           "\",\"response\":\"" + json_escape(d_cont) + "\"";
+                        if (!d_reason.empty()) line += ",\"thinking\":\"" + json_escape(d_reason) + "\"";
+                        line += ",\"done\":false}\n";
+                        return send_all(cli, line.data(), line.size());
+                    }
+                    if (is_oai_comp) {
+                        char tail[320];
+                        std::snprintf(tail, sizeof(tail),
+                                      "\"}],\"orochi_tps\":%.2f,\"orochi_tok\":%d,\"orochi_vram_gib\":%.3f,\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f}\n\n",
+                                      (double)n_gen / dt, n_gen, eng.vram_used_gib, pf_start, pf_ms, pf_tps);
+                        std::string ev = "data: {\"id\":\"cmpl-blackadder\",\"object\":\"text_completion\",\"model\":\"" + json_escape(resp_model) +
+                                         "\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"text\":\"" + json_escape(d_cont) + tail;
+                        return send_all(cli, ev.data(), ev.size());
+                    }
+                    // OpenAI chat SSE chunk
+                    std::string delta = "{";
+                    bool need_comma = false;
+                    if (!d_reason.empty()) {
+                        delta += "\"reasoning_content\":\"" + json_escape(d_reason) + "\"";
+                        need_comma = true;
+                    }
+                    if (!d_cont.empty()) {
+                        if (need_comma) delta += ',';
+                        delta += "\"content\":\"" + json_escape(d_cont) + "\"";
+                    }
+                    delta += "}";
                     char tail[384];
                     std::snprintf(tail, sizeof(tail),
-                                  "\"},\"finish_reason\":null}],\"orochi_tps\":%.2f,\"orochi_tok\":%d,\"orochi_vram_gib\":%.3f,\"orochi_cached_tokens\":%zu,\"orochi_prompt_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_kv_mode\":\"%s\",\"orochi_max_ctx\":%d}\n\n",
+                                  "},\"finish_reason\":null}],\"orochi_tps\":%.2f,\"orochi_tok\":%d,\"orochi_vram_gib\":%.3f,\"orochi_cached_tokens\":%zu,\"orochi_prompt_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_kv_mode\":\"%s\",\"orochi_max_ctx\":%d}\n\n",
                                   (double)n_gen / dt, n_gen, eng.vram_used_gib, pf_start, ids.size(), pf_ms, pf_tps, read_kv_mode(eng), eng.max_ctx);
-                    std::string ev = "data: {\"id\":\"chatcmpl-orochi\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
-                                   + json_escape(piece) + tail;
+                    std::string ev = "data: {\"id\":\"chatcmpl-blackadder\",\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape(resp_model) +
+                                     "\",\"choices\":[{\"index\":0,\"delta\":" + delta + tail;
                     return send_all(cli, ev.data(), ev.size());
                 };
+
+                auto send_tok_chunk = [&](int tid) -> bool {
+                    std::string piece = tok.decode_token(tid);
+                    final_raw += piece;
+                    n_gen++;
+                    std::string safe = stop_flt.push(piece);
+                    if (split_think) {
+                        SplitReasoning sr = rsplit.push(safe);
+                        return send_split_delta(sr.reasoning, sr.content);
+                    }
+                    return send_split_delta("", safe);
+                };
+
                 int pos_cur = (int)ids.size();
                 if (eng.dual_brain_active && eng.spec_k > 0) {
                     std::vector<int> emitted;
                     bool stop_hit = false;
                     while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
                         if (is_eos(eng.model.cfg, nxt)) break;
-                        if (!send_tok_chunk(nxt)) { alive = false; break; }
-                        if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) break;
+                        if (!send_tok_chunk(nxt) || stop_flt.hit) { alive = !stop_flt.hit ? false : alive; break; }
+                        if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = (n_gen >= max_tok); break; }
                         eng.step_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
                         if (emitted.empty()) break;
                         pos_cur += (int)emitted.size();
@@ -1653,7 +2102,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             int t_em = emitted[ei];
                             if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
                             if (!send_tok_chunk(t_em)) { alive = false; stop_hit = true; break; }
-                            if (n_gen >= max_tok) { stop_hit = true; break; }
+                            if (stop_flt.hit) { stop_hit = true; break; }
+                            if (n_gen >= max_tok) { hit_length = true; stop_hit = true; break; }
                         }
                         nxt = emitted.back();
                     }
@@ -1662,8 +2112,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     bool stop_hit = false;
                     while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
                         if (is_eos(eng.model.cfg, nxt)) break;
-                        if (!send_tok_chunk(nxt)) { alive = false; break; }
-                        if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) break;
+                        if (!send_tok_chunk(nxt) || stop_flt.hit) { alive = !stop_flt.hit ? false : alive; break; }
+                        if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = (n_gen >= max_tok); break; }
                         eng.step_ngram_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
                         if (emitted.empty()) break;
                         pos_cur += (int)emitted.size();
@@ -1671,7 +2121,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             int t_em = emitted[ei];
                             if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
                             if (!send_tok_chunk(t_em)) { alive = false; stop_hit = true; break; }
-                            if (n_gen >= max_tok) { stop_hit = true; break; }
+                            if (stop_flt.hit) { stop_hit = true; break; }
+                            if (n_gen >= max_tok) { hit_length = true; stop_hit = true; break; }
                         }
                         nxt = emitted.back();
                     }
@@ -1679,24 +2130,56 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     for (int k = 0; k < max_tok && pos_cur < eng.max_ctx - 1; ++k) {
                         if (is_eos(eng.model.cfg, nxt)) break;
                         if (!send_tok_chunk(nxt)) { alive = false; break; }
+                        if (stop_flt.hit) break;
+                        if (n_gen >= max_tok) { hit_length = true; break; }
                         nxt = eng.step(nxt, pos_cur++, false);
                     }
                 }
                 if (alive) {
+                    std::string tail_s = stop_flt.finish();
+                    if (split_think) {
+                        SplitReasoning f1 = rsplit.push(tail_s);
+                        SplitReasoning f2 = rsplit.finish();
+                        send_split_delta(f1.reasoning + f2.reasoning, f1.content + f2.content);
+                    } else if (!tail_s.empty()) {
+                        send_split_delta("", tail_s);
+                    }
                     double dt = std::max(1e-4, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-                    char fin[448];
-                    std::snprintf(fin, sizeof(fin),
-                                  "data: {\"id\":\"chatcmpl-orochi\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d},\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f}\n\ndata: [DONE]\n\n",
-                                  ids.size(), n_gen, pf_start, pf_ms, pf_tps, (double)n_gen / dt, eng.vram_used_gib);
-                    send_all(cli, fin, std::strlen(fin));
+                    const char* freason = hit_length ? "length" : "stop";
+                    if (is_ollama) {
+                        uint64_t pf_ns = (uint64_t)(pf_ms * 1e6);
+                        uint64_t ev_ns = (uint64_t)(dt * 1e9);
+                        char fin[512];
+                        if (is_oll_chat) {
+                            std::snprintf(fin, sizeof(fin),
+                                          "{\"model\":\"%s\",\"created_at\":\"%s\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"%s\",\"total_duration\":%llu,\"prompt_eval_count\":%zu,\"prompt_eval_duration\":%llu,\"eval_count\":%d,\"eval_duration\":%llu}\n",
+                                          json_escape(resp_model).c_str(), created_at.c_str(), freason,
+                                          (unsigned long long)(pf_ns + ev_ns), ids.size(), (unsigned long long)pf_ns, n_gen, (unsigned long long)ev_ns);
+                        } else {
+                            std::snprintf(fin, sizeof(fin),
+                                          "{\"model\":\"%s\",\"created_at\":\"%s\",\"response\":\"\",\"done\":true,\"done_reason\":\"%s\",\"total_duration\":%llu,\"prompt_eval_count\":%zu,\"prompt_eval_duration\":%llu,\"eval_count\":%d,\"eval_duration\":%llu}\n",
+                                          json_escape(resp_model).c_str(), created_at.c_str(), freason,
+                                          (unsigned long long)(pf_ns + ev_ns), ids.size(), (unsigned long long)pf_ns, n_gen, (unsigned long long)ev_ns);
+                        }
+                        send_all(cli, fin, std::strlen(fin));
+                    } else if (is_oai_comp) {
+                        char fin[448];
+                        std::snprintf(fin, sizeof(fin),
+                                      "data: {\"id\":\"cmpl-blackadder\",\"object\":\"text_completion\",\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f}\n\ndata: [DONE]\n\n",
+                                      json_escape(resp_model).c_str(), freason, ids.size(), n_gen, ids.size() + (size_t)n_gen, (double)n_gen / dt, eng.vram_used_gib);
+                        send_all(cli, fin, std::strlen(fin));
+                    } else {
+                        char fin[480];
+                        std::snprintf(fin, sizeof(fin),
+                                      "data: {\"id\":\"chatcmpl-blackadder\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f}\n\ndata: [DONE]\n\n",
+                                      json_escape(resp_model).c_str(), freason, ids.size(), n_gen, ids.size() + (size_t)n_gen, pf_start, pf_ms, pf_tps, (double)n_gen / dt, eng.vram_used_gib);
+                        send_all(cli, fin, std::strlen(fin));
+                    }
                 }
                 oro_close_sock(cli);
-                if (alive && !final_gen.empty()) {
-                    cached_msgs = msgs;
-                    cached_msgs.push_back({"assistant", final_gen});
-                    cached_tok_ids = eng.kv_tok_ids;
-                    cached_think = think;
-                    cached_rs = rs;
+                if (alive && !is_raw_mode && !final_raw.empty()) {
+                    cached_msgs = msgs; cached_msgs.push_back({"assistant", final_raw});
+                    cached_tok_ids = eng.kv_tok_ids; cached_think = think; cached_rs = rs;
                 } else {
                     cached_msgs.clear(); cached_tok_ids.clear(); cached_rs = -1;
                 }
@@ -1705,6 +2188,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 continue;
             }
 
+            // Non-streaming path
             bool cancelled = false;
             auto t_pf0 = std::chrono::steady_clock::now();
             prefill_prompt(cli, ids, pf_start, cancelled);
@@ -1717,23 +2201,32 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 nxt = eng.step(ids.back(), (int)ids.size() - 1, false);
             }
             std::vector<int> gen;
+            std::string raw_acc;
+            bool hit_length = false;
             auto t0 = std::chrono::steady_clock::now();
+            auto push_nonstream_tok = [&](int tid) -> bool {
+                gen.push_back(tid);
+                std::string piece = tok.decode_token(tid);
+                raw_acc += piece;
+                stop_flt.push(piece);
+                return !stop_flt.hit;
+            };
             if (eng.dual_brain_active && eng.spec_k > 0) {
                 std::vector<int> emitted;
                 int pos_cur = (int)ids.size();
                 bool stop_hit = false;
                 while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && !stop_hit) {
                     if (is_eos(eng.model.cfg, nxt)) break;
-                    gen.push_back(nxt);
-                    if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) break;
+                    if (!push_nonstream_tok(nxt)) break;
+                    if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = ((int)gen.size() >= max_tok); break; }
                     eng.step_speculative(nxt, pos_cur, max_tok - (int)gen.size() + 1, emitted);
                     if (emitted.empty()) break;
                     pos_cur += (int)emitted.size();
                     for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
                         int t_em = emitted[ei];
                         if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
-                        gen.push_back(t_em);
-                        if ((int)gen.size() >= max_tok) { stop_hit = true; break; }
+                        if (!push_nonstream_tok(t_em)) { stop_hit = true; break; }
+                        if ((int)gen.size() >= max_tok) { hit_length = true; stop_hit = true; break; }
                     }
                     nxt = emitted.back();
                 }
@@ -1743,47 +2236,90 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 bool stop_hit = false;
                 while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && !stop_hit) {
                     if (is_eos(eng.model.cfg, nxt)) break;
-                    gen.push_back(nxt);
-                    if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) break;
+                    if (!push_nonstream_tok(nxt)) break;
+                    if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = ((int)gen.size() >= max_tok); break; }
                     eng.step_ngram_speculative(nxt, pos_cur, max_tok - (int)gen.size() + 1, emitted);
                     if (emitted.empty()) break;
                     pos_cur += (int)emitted.size();
                     for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
                         int t_em = emitted[ei];
                         if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
-                        gen.push_back(t_em);
-                        if ((int)gen.size() >= max_tok) { stop_hit = true; break; }
+                        if (!push_nonstream_tok(t_em)) { stop_hit = true; break; }
+                        if ((int)gen.size() >= max_tok) { hit_length = true; stop_hit = true; break; }
                     }
                     nxt = emitted.back();
                 }
             } else {
                 for (int k = 0; k < max_tok && (int)(ids.size() + k) < eng.max_ctx - 1; ++k) {
                     if (is_eos(eng.model.cfg, nxt)) break;
-                    gen.push_back(nxt);
+                    if (!push_nonstream_tok(nxt)) break;
+                    if ((int)gen.size() >= max_tok) { hit_length = true; break; }
                     nxt = eng.step(nxt, (int)ids.size() + k, false);
                 }
             }
             double dt = std::max(1e-6, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             double pf_ms = std::chrono::duration<double, std::milli>(t0 - t_pf0).count();
             double pf_tps = (double)(ids.size() - pf_start) / std::max(1e-4, pf_ms / 1000.0);
-            std::string text = tok.decode(gen);
+            if (!stop_seqs.empty()) {
+                size_t best_pos = std::string::npos;
+                for (const auto& st : stop_seqs) {
+                    if (st.empty()) continue;
+                    size_t p = raw_acc.find(st);
+                    if (p != std::string::npos && p < best_pos) best_pos = p;
+                }
+                if (best_pos != std::string::npos) raw_acc.resize(best_pos);
+            }
+            SplitReasoning sr = split_think ? split_reasoning_text(raw_acc, think) : SplitReasoning{"", raw_acc};
             bool sp_en = false; const char* sp_m = "off"; uint64_t sp_a = 0, sp_d = 0;
             read_spec_stats(eng, sp_en, sp_m, sp_a, sp_d);
-            char meta[448];
-            std::snprintf(meta, sizeof(meta),
-                          ",\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu},\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f,\"orochi_spec_acc\":%llu,\"orochi_spec_draft\":%llu}",
-                          ids.size(), gen.size(), pf_start, pf_ms, pf_tps, (double)gen.size() / dt, eng.vram_used_gib,
-                          (unsigned long long)sp_a, (unsigned long long)sp_d);
-            std::string resp = "{\"id\":\"chatcmpl-orochi\",\"object\":\"chat.completion\",\"model\":\"" + json_escape(model_name) +
-                               "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(text) +
-                               "\"},\"finish_reason\":\"stop\"}]" + meta;
+            const char* freason = hit_length ? "length" : "stop";
+
+            std::string resp;
+            if (is_oll_chat) {
+                uint64_t pf_ns = (uint64_t)(pf_ms * 1e6), ev_ns = (uint64_t)(dt * 1e9);
+                std::ostringstream os;
+                os << "{\"model\":\"" << json_escape(resp_model) << "\",\"created_at\":\"" << created_at
+                   << "\",\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(sr.content) << "\"";
+                if (!sr.reasoning.empty()) os << ",\"thinking\":\"" << json_escape(sr.reasoning) << "\"";
+                os << "},\"done\":true,\"done_reason\":\"" << freason << "\",\"total_duration\":" << (pf_ns + ev_ns)
+                   << ",\"prompt_eval_count\":" << ids.size() << ",\"prompt_eval_duration\":" << pf_ns
+                   << ",\"eval_count\":" << gen.size() << ",\"eval_duration\":" << ev_ns << "}";
+                resp = os.str();
+            } else if (is_oll_gen) {
+                uint64_t pf_ns = (uint64_t)(pf_ms * 1e6), ev_ns = (uint64_t)(dt * 1e9);
+                std::ostringstream os;
+                os << "{\"model\":\"" << json_escape(resp_model) << "\",\"created_at\":\"" << created_at
+                   << "\",\"response\":\"" << json_escape(sr.content) << "\"";
+                if (!sr.reasoning.empty()) os << ",\"thinking\":\"" << json_escape(sr.reasoning) << "\"";
+                os << ",\"done\":true,\"done_reason\":\"" << freason << "\",\"total_duration\":" << (pf_ns + ev_ns)
+                   << ",\"prompt_eval_count\":" << ids.size() << ",\"prompt_eval_duration\":" << pf_ns
+                   << ",\"eval_count\":" << gen.size() << ",\"eval_duration\":" << ev_ns << "}";
+                resp = os.str();
+            } else if (is_oai_comp) {
+                char meta[448];
+                std::snprintf(meta, sizeof(meta),
+                              ",\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu},\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f}",
+                              ids.size(), gen.size(), ids.size() + gen.size(), pf_start, pf_ms, pf_tps, (double)gen.size() / dt, eng.vram_used_gib);
+                resp = "{\"id\":\"cmpl-blackadder\",\"object\":\"text_completion\",\"model\":\"" + json_escape(resp_model) +
+                       "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(sr.content) +
+                       "\",\"finish_reason\":\"" + freason + "\"}]" + meta;
+            } else {
+                char meta[448];
+                std::snprintf(meta, sizeof(meta),
+                              ",\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu},\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f,\"orochi_spec_acc\":%llu,\"orochi_spec_draft\":%llu}",
+                              ids.size(), gen.size(), ids.size() + gen.size(), pf_start, pf_ms, pf_tps, (double)gen.size() / dt, eng.vram_used_gib,
+                              (unsigned long long)sp_a, (unsigned long long)sp_d);
+                std::string msg_json = "{\"role\":\"assistant\",\"content\":\"" + json_escape(sr.content) + "\"";
+                if (!sr.reasoning.empty()) msg_json += ",\"reasoning_content\":\"" + json_escape(sr.reasoning) + "\"";
+                msg_json += "}";
+                resp = "{\"id\":\"chatcmpl-blackadder\",\"object\":\"chat.completion\",\"model\":\"" + json_escape(resp_model) +
+                       "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
+                       ",\"finish_reason\":\"" + freason + "\"}]" + meta;
+            }
             reply_http(200, resp);
-            if (!text.empty()) {
-                cached_msgs = msgs;
-                cached_msgs.push_back({"assistant", text});
-                cached_tok_ids = eng.kv_tok_ids;
-                cached_think = think;
-                cached_rs = rs;
+            if (!is_raw_mode && !raw_acc.empty()) {
+                cached_msgs = msgs; cached_msgs.push_back({"assistant", raw_acc});
+                cached_tok_ids = eng.kv_tok_ids; cached_think = think; cached_rs = rs;
             } else {
                 cached_msgs.clear(); cached_tok_ids.clear(); cached_rs = -1;
             }

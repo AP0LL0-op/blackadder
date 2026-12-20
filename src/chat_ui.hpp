@@ -529,7 +529,30 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   const LS_CFG   = 'blackadder_cfg_v1';
   const LS_ACTIVE= 'blackadder_active_v1';
   const LS_JOB   = 'blackadder_job_v1';
+  const LS_KEY   = 'blackadder_api_key_v1';
   const MAX_ATT_BYTES = 512 * 1024;
+  function authHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    try {
+      const k = sessionStorage.getItem(LS_KEY) || localStorage.getItem(LS_KEY) || '';
+      if (k) h['Authorization'] = 'Bearer ' + k;
+    } catch (_) {}
+    return h;
+  }
+  async function apiFetch(url, opts) {
+    const o = Object.assign({}, opts || {});
+    o.headers = authHeaders(o.headers);
+    let r = await fetch(url, o);
+    if (r.status === 401) {
+      const k = prompt('BLACKADDER API key required:');
+      if (k !== null && k.trim()) {
+        try { sessionStorage.setItem(LS_KEY, k.trim()); } catch (_) {}
+        o.headers = authHeaders((opts && opts.headers) || {});
+        r = await fetch(url, o);
+      }
+    }
+    return r;
+  }
 
   const RS_MAP = {
     off:   { level: 0,  think: false, label: 'OFF · 0' },
@@ -1477,7 +1500,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     setRunning(true); sSt.textContent = 'START'; sTok.textContent = '0 tok';
 
     try {
-      const r = await fetch('/api/start', {
+      const r = await apiFetch('/api/start', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: apiMsgs,
@@ -1562,7 +1585,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   async function pollOnce() {
     if (!state.activeJob) return;
     try {
-      const r = await fetch('/api/poll?id=' + state.activeJob, { cache: 'no-store' });
+      const r = await apiFetch('/api/poll?id=' + state.activeJob, { cache: 'no-store' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const j = await r.json();
       const chat = getActiveChat();
@@ -1585,7 +1608,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
 
   async function stopJob() {
     if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
-    await fetch('/api/stop', { method: 'POST' }).catch(() => {});
+    await apiFetch('/api/stop', { method: 'POST' }).catch(() => {});
   }
 
   /* =====================================================================
@@ -1593,7 +1616,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
    * ===================================================================== */
   async function loadModels() {
     try {
-      const r = await fetch('/api/models', { cache: 'no-store' });
+      const r = await apiFetch('/api/models', { cache: 'no-store' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const d = await r.json();
       renderModels(d);
@@ -1668,7 +1691,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     }, 100);
 
     try {
-      const r = await fetch('/api/switch', {
+      const r = await apiFetch('/api/switch', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: m.id })
       });
@@ -1857,7 +1880,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   $('expJsonBtn').onclick = exportJson;
   $('drExpJson').onclick = exportJson;
   $('resetSrvBtn').onclick = async () => {
-    await fetch('/api/reset_cache', { method: 'POST' }).catch(() => {});
+    await apiFetch('/api/reset_cache', { method: 'POST' }).catch(() => {});
     sCache.textContent = 'IDLE'; sCache.className = 'v dim'; cCache.classList.remove('hit');
     toast('Server KV cache cleared');
   };
@@ -1932,7 +1955,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     const saved = lsGet(LS_JOB, null);
     if (saved && saved.job_id) {
       try {
-        const r = await fetch('/api/poll?id=' + saved.job_id, { cache: 'no-store' });
+        const r = await apiFetch('/api/poll?id=' + saved.job_id, { cache: 'no-store' });
         const j = await r.json();
         if (j.job_id === saved.job_id && (j.phase === 'prefill' || j.phase === 'stream' || ((j.phase === 'done' || j.phase === 'stopped') && j.text))) {
           state.activeId = saved.chat_id || state.activeId;
