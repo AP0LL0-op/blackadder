@@ -52,97 +52,46 @@
         }
         max_ctx = std::min(1048576, std::max(256, ctx));
         auto est_kv_bytes_fn = [&](const ModelConfig& cfg, int mctx) -> uint64_t {
-            uint64_t tot = 0;
-            for (int li = 0; li < cfg.num_hidden_layers; ++li) {
-                if (cfg.is_linear_layer(li)) continue;
-                int d = cfg.layer_head_dim(li);
-                int nkv = cfg.layer_n_kv(li);
-                int slots = (cfg.is_sliding_layer(li) && cfg.sliding_window > 0) ? (cfg.sliding_window + MAX_PREFILL_B) : mctx;
-                uint64_t hb = (uint64_t)((d / 8) + (d / 64)) * 4ULL;
-                tot += (uint64_t)slots * (uint64_t)nkv * hb * 2ULL;
-            }
-            if (mtp_cfg_ok) { // [v1.2-mtp] Reserve 1 extra FullAttn KV slot for blk.<L>
-                int d = cfg.layer_head_dim(cfg.num_hidden_layers);
-                int nkv = cfg.layer_n_kv(cfg.num_hidden_layers);
-                uint64_t hb = (uint64_t)((d / 8) + (d / 64)) * 4ULL;
-                tot += (uint64_t)mctx * (uint64_t)nkv * hb * 2ULL;
-            }
-            return std::max<uint64_t>(512ULL, tot);
+            return KvVault::build_kv_layer_layout(cfg, (uint32_t)mctx, mtp_cfg_ok, 0ULL).total_kv_bytes;
         };
-        // Configure KV-Vault env flags before clamping max_ctx against maxStorageBufferRange so
-        // models whose raw KV exceeds a single SSBO (e.g. Qwen3.8-27B @ 1M) still run via KV-Vault!
-        uint64_t max_ssbo = std::min<uint64_t>(calc_max_slab_bytes(), 3800ULL * 1048576ULL);
+        const uint64_t max_slab_b = calc_max_slab_bytes();
+        const uint64_t max_ssbo = std::min<uint64_t>(max_slab_b, 3800ULL * 1048576ULL);
         kv_vault.active = false;
         kv_vault.configure_from_env(max_ctx);
-        bool allow_vault = true;
-        bool force_vault = false;
+        KvVault::ContextVramInputs cv_in;
+        cv_in.total_vram_bytes = total_vram_bytes;
+        cv_in.max_slab_bytes   = max_slab_b;
+        cv_in.requested_ctx    = max_ctx;
+        cv_in.moe_batch_cap    = (tmp_cfg.is_moe && total_vram_bytes >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 128u : 64u;
+        cv_in.mtp_cfg_ok       = mtp_cfg_ok;
+        cv_in.has_mmproj       = !mmproj_path.empty();
+        cv_in.vault_hot_limit  = kv_vault.hot_limit;
+        cv_in.vault_hot_cap    = kv_vault.hot_cap;
         if (const char* kvv = std::getenv("OROCHI_KV_VAULT")) {
             int v = std::atoi(kvv);
-            allow_vault = (v != 0);
-            force_vault = (v != 0);
+            cv_in.allow_vault = (v != 0);
+            cv_in.force_vault = (v != 0);
         }
-        kv_on_host = false;
-        bool kvh_env_set = false;
         if (const char* kvh = std::getenv("OROCHI_KV_HOST")) {
-            kvh_env_set = true;
-            kv_on_host = (std::atoi(kvh) != 0);
-            if (kv_on_host) { allow_vault = false; force_vault = false; }
+            cv_in.kvh_env_set    = true;
+            cv_in.kv_on_host_req = (std::atoi(kvh) != 0);
         }
-        uint64_t vault_vram = KvVault::estimate_vram_bytes(tmp_cfg, kv_vault.hot_cap);
-        uint64_t vault_cap  = std::min<uint64_t>(384ULL * 1048576ULL, total_vram_bytes / 12ULL);
-        bool vault_eligible = !kvh_env_set && !tmp_cfg.is_decision_model && allow_vault &&
-                              (uint32_t)max_ctx > kv_vault.hot_limit &&
-                              vault_vram <= (force_vault ? (total_vram_bytes / 4ULL) : vault_cap) &&
-                              (vault_vram / 2ULL) <= max_ssbo;
-        if (force_vault && vault_eligible) {
-            kv_vault.active = true;
-            kv_on_host = false;
-        } else if (!vault_eligible) {
-            // Clamp max_ctx cleanly against Vulkan maxStorageBufferRange so single K/V buffer never overflows
-            while (max_ctx > 2048 && (est_kv_bytes_fn(tmp_cfg, max_ctx) / 2ULL) > max_ssbo) {
-                max_ctx = (max_ctx * 3) / 4;
-                max_ctx = (max_ctx / 256) * 256;
-            }
-            kv_vault.configure_from_env(max_ctx);
-            vault_vram = KvVault::estimate_vram_bytes(tmp_cfg, kv_vault.hot_cap);
+        const KvVault::ContextVramPlan cv_plan = KvVault::plan_context_vram(tmp_cfg, cv_in);
+        max_ctx         = cv_plan.max_ctx;
+        kv_vault.active = cv_plan.kv_vault_active;
+        kv_on_host      = cv_plan.kv_on_host;
+        kv_vault.configure_from_env(max_ctx);
+        if (cv_plan.qsa_blocked_vault) {
+            printf("[OROCHI QSA] Ignoring OROCHI_KV_VAULT=1 (QSA sparse indexer requires contiguous physical KV slots).\n");
+            fflush(stdout);
         }
-        uint64_t kv_bytes = est_kv_bytes_fn(tmp_cfg, max_ctx);
-        if (!kv_vault.active && !kvh_env_set && !tmp_cfg.is_decision_model) {
-            uint64_t vram_kv_cap = total_vram_bytes / 6ULL; // up to ~1.33 GiB on 8 GB, ~2.66 GiB on 16 GB
-            bool tight_dense = (!tmp_cfg.is_moe && (est_mlp_s4 + kv_bytes + 1200ULL * 1048576ULL > total_vram_bytes));
-            bool needs_offload = (kv_bytes > vram_kv_cap || (tight_dense && kv_bytes > 512ULL * 1048576ULL) ||
-                                  (kv_bytes / 2ULL) > max_ssbo);
-            if (needs_offload) {
-                if (allow_vault && (uint32_t)max_ctx > kv_vault.hot_limit && vault_vram <= vault_cap &&
-                    (vault_vram / 2ULL) <= max_ssbo) {
-                    kv_vault.active = true;
-                    kv_on_host = false;
-                } else {
-                    kv_on_host = true;
-                }
-            }
+        if (cv_plan.ctx_clamped_for_ssbo) {
+            printf("[OROCHI KV-CACHE] Clamped ctx %d -> %d to stay within Vulkan maxSSBO (%.0f MiB) & uint32 index limits.\n",
+                   cv_in.requested_ctx, max_ctx, (double)max_ssbo / 1048576.0);
+            fflush(stdout);
         }
-        uint64_t kv_bytes_vram = kv_vault.active
-            ? KvVault::estimate_vram_bytes(tmp_cfg, kv_vault.hot_cap)
-            : (kv_on_host ? 0ULL : kv_bytes);
-        uint64_t st_bytes = tmp_cfg.has_deltanet
-            ? ((uint64_t)tmp_cfg.n_lin_layers * tmp_cfg.lin_nv * 128ULL * 128ULL * 4ULL
-               + (uint64_t)tmp_cfg.n_lin_layers * tmp_cfg.lin_nv * tmp_cfg.hidden_size * 8ULL + 32ULL * 1024 * 1024)
-            : 0ULL;
-        const bool mtp_want = mtp_cfg_ok && !kv_vault.active; // [v1.2-mtp]
-        uint64_t q4_extra_vram = 0ULL;
-        if (tmp_cfg.has_hc) q4_extra_vram += (96ULL << 20);
-        if (tmp_cfg.has_sparse_indexer && tmp_cfg.indexer_compress_ratio > 0) {
-            uint64_t mp = (uint64_t)std::max(1, (max_ctx + tmp_cfg.indexer_compress_ratio - 1) / tmp_cfg.indexer_compress_ratio);
-            q4_extra_vram += (uint64_t)(std::max(1, tmp_cfg.n_full_layers) + (mtp_want ? 1 : 0)) * mp * (uint64_t)std::max(1, tmp_cfg.indexer_key_length) * 2ULL;
-        }
-        if (mtp_want) q4_extra_vram += (24ULL << 20); // [v1.2-mtp] scratch buffers (covers B=128 moe_prefill_b)
-        if (!mmproj_path.empty()) q4_extra_vram += (640ULL << 20); // [v2.0-vision] mmproj S8 weights + aliased ViT scratch
-        uint64_t reserve  = 340ULL * 1024 * 1024 + kv_bytes_vram + st_bytes + q4_extra_vram;
-        uint64_t weight_budget = (total_vram_bytes > reserve) ? (total_vram_bytes - reserve) : (total_vram_bytes / 2);
-        // Round down to 64 MiB boundary so .cache filenames remain stable across minor desktop VRAM jitter
-        if (weight_budget >= (128ULL << 20)) weight_budget &= ~((64ULL << 20) - 1ULL);
-        const uint64_t max_slab_b = calc_max_slab_bytes();
+        const bool mtp_want = cv_plan.mtp_want; // [v1.2-mtp]
+        const uint64_t weight_budget = cv_plan.weight_budget;
 
         bool ok = is_gguf
             ? gguf::jit_load_gguf(meta_dir, weight_budget, n_threads, use_cache, model, max_slab_b, lora_specs, mtp_want)
@@ -1142,32 +1091,20 @@
         }
 
         const bool mtp_active_plan = model.mtp.present && !kv_vault.active && !mtp_disabled && mtp_draft_max > 0; // [v1.2-mtp]
-        kv_layer_base_u32.assign(C.num_hidden_layers + (mtp_active_plan ? 1 : 0), 0u);
-        kv_layer_max_slots.assign(C.num_hidden_layers + (mtp_active_plan ? 1 : 0), (uint32_t)max_ctx);
-        uint64_t kv_tot_u32 = 0;
         static_assert((uint32_t)MAX_PREFILL_B <= KvVault::SWA_RING_PAD, "KvVault::SWA_RING_PAD must cover MAX_PREFILL_B");
-        for (int li = 0; li < C.num_hidden_layers; ++li) {
-            if (C.is_linear_layer(li)) continue;
-            int d = C.layer_head_dim(li);
-            int nkv = C.layer_n_kv(li);
-            uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
-                           ? ((uint32_t)C.sliding_window + (uint32_t)MAX_PREFILL_B)
-                           : (kv_vault.active ? kv_vault.hot_cap : (uint32_t)max_ctx);
-            uint64_t hs = (uint64_t)((d / 8) + (d / 64));
-            kv_layer_base_u32[li] = (uint32_t)kv_tot_u32;
-            kv_layer_max_slots[li] = slots;
-            kv_tot_u32 += (uint64_t)nkv * (uint64_t)slots * hs;
+        const uint32_t full_kv_slots = kv_vault.active ? kv_vault.hot_cap : (uint32_t)max_ctx;
+        const int mtp_d_ov   = mtp_active_plan ? model.mtp.layer.head_dim : 0;
+        const int mtp_nkv_ov = mtp_active_plan ? model.mtp.layer.n_kv     : 0;
+        const KvVault::KvLayerLayout kv_lay = KvVault::build_kv_layer_layout(C, full_kv_slots, mtp_active_plan, max_ssbo, mtp_d_ov, mtp_nkv_ov);
+        if (kv_lay.u32_overflow || kv_lay.ssbo_overflow) {
+            fprintf(stderr, "[OROCHI ERR] KV cache layout overflow (tot_u32=%llu, per_buf=%.1f MiB, max_ssbo=%.1f MiB, ctx=%d)!\n",
+                    (unsigned long long)kv_lay.total_u32, (double)kv_lay.per_buf_bytes / 1048576.0,
+                    (double)max_ssbo / 1048576.0, max_ctx);
+            return false;
         }
-        if (mtp_active_plan) { // [v1.2-mtp] Dedicated (n_full_layers + 1)-th FullAttn KV slot for blk.<L>
-            int d = model.mtp.layer.head_dim > 0 ? model.mtp.layer.head_dim : C.layer_head_dim(C.num_hidden_layers);
-            int nkv = model.mtp.layer.n_kv > 0 ? model.mtp.layer.n_kv : C.layer_n_kv(C.num_hidden_layers);
-            uint32_t slots = (uint32_t)max_ctx;
-            uint64_t hs = (uint64_t)((d / 8) + (d / 64));
-            kv_layer_base_u32[C.num_hidden_layers] = (uint32_t)kv_tot_u32;
-            kv_layer_max_slots[C.num_hidden_layers] = slots;
-            kv_tot_u32 += (uint64_t)nkv * (uint64_t)slots * hs;
-        }
-        uint64_t kv_sz = std::max<uint64_t>(256, kv_tot_u32 * 4ULL);
+        kv_layer_base_u32  = kv_lay.base_u32;
+        kv_layer_max_slots = kv_lay.max_slots;
+        uint64_t kv_sz = kv_lay.per_buf_bytes;
         b_kcache = kv_on_host ? make_host_pinned_buf(kv_sz, S) : make_buf(kv_sz, S, DL);
         b_vcache = kv_on_host ? make_host_pinned_buf(kv_sz, S) : make_buf(kv_sz, S, DL);
         if (kv_vault.active) {
@@ -1768,11 +1705,18 @@
             mtp_trunk_n_full = n_full; // [v1.2-mtp]
             mtp_full_idx = mtp_active_plan ? n_full : -1;
             const int n_full_alloc = n_full + (mtp_active_plan ? 1 : 0);
-            const int idim = std::max(1, C.indexer_key_length);
+            const int idim = std::max(2, C.indexer_key_length);
             const int inh  = std::max(1, C.indexer_head_count);
             const int kpl  = std::max(1, C.indexer_compress_ratio);
-            idx_max_pools  = std::max(1, (max_ctx + kpl - 1) / kpl);
+            idx_max_pools  = std::max(1, max_ctx / kpl); // exact completed pools: p*kpl+(kpl-1) < max_ctx
             idx_top_pools  = std::max(1, C.indexer_top_k / kpl);
+            const uint64_t pool_k_u32   = (uint64_t)n_full_alloc * (uint64_t)idx_max_pools * (uint64_t)(idim / 2);
+            const uint64_t pool_k_bytes = pool_k_u32 * 4ULL;
+            if (pool_k_u32 > (uint64_t)UINT32_MAX || pool_k_bytes > max_ssbo) {
+                fprintf(stderr, "[OROCHI QSA ERR] pool_k buffer %.1f MiB exceeds Vulkan maxSSBO %.1f MiB (ctx=%d, pools=%d)!\n",
+                        (double)pool_k_bytes / 1048576.0, (double)max_ssbo / 1048576.0, max_ctx, idx_max_pools);
+                return false;
+            }
             b_idx_q        = make_buf((size_t)inh * idim * 4ULL, S, DL);
             b_idx_k        = make_buf((size_t)idim * 4ULL, S, DL);
             b_idx_q_b      = make_buf(batch_cap * (size_t)inh * idim * 4ULL, S, DL);
@@ -1781,8 +1725,8 @@
             b_idx_pool_acc = make_buf((size_t)n_full_alloc * idim * 4ULL, S, DL);
             b_idx_pool_acc_snap = make_buf(need_spec_save ? ((size_t)n_full * idim * 4ULL) : 256ULL, S, DL);
             b_idx_k_save   = make_buf(need_spec_save ? ((size_t)n_full * (size_t)MAX_NGRAM_B * idim * 4ULL) : 256ULL, S, DL);
-            b_idx_pool_k   = make_buf((size_t)n_full_alloc * (size_t)idx_max_pools * (size_t)(idim / 2) * 4ULL, S, DL);
-            b_idx_scores   = make_buf((size_t)idx_max_pools * 4ULL, S, DL);
+            b_idx_pool_k   = make_buf((VkDeviceSize)pool_k_bytes, S, DL);
+            b_idx_scores   = make_buf((VkDeviceSize)((uint64_t)idx_max_pools * 4ULL), S, DL);
             // b_idx_sel already allocated upfront before p_attn / p_attn_prefill creation!
             for (int s = 0; s < n_s4_slabs; ++s) {
                 const VkBuf& sb = b_slabs[s];
@@ -1798,8 +1742,10 @@
             begin_cmd();
             vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
             submit_and_wait();
-            printf("[OROCHI QSA] Sparse indexer pools allocated: %dL x %d pools x %d FP16 (%.1f MiB VRAM, top_k=%d)\n",
-                   n_full, idx_max_pools, idim, (double)b_idx_pool_k.size / 1048576.0, C.indexer_top_k);
+            printf("[OROCHI QSA] Sparse indexer pools allocated: %dL%s x %d pools x %d FP16 (%.1f MiB pool_k + %.2f MiB scratch, top_k=%d)\n",
+                   n_full, mtp_active_plan ? "+1MTP" : "", idx_max_pools, idim,
+                   (double)b_idx_pool_k.size / 1048576.0,
+                   (double)(b_idx_scores.size + b_idx_sel.size) / 1048576.0, C.indexer_top_k);
             fflush(stdout);
         }
 

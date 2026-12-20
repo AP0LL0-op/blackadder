@@ -54,7 +54,11 @@ windows: $(BUILD)/orochi.exe
 verify:
 	python3 -u scripts/regression_gate.py http://127.0.0.1:8080
 
+test_qsa_256k: $(BUILD)/embedded_spv.hpp tests/test_qsa_256k.cpp src/engine/kv_vault.hpp src/server/bouncer_compat.hpp
+	$(CXX) -O2 -g -std=c++17 $(ARCH_FLAGS) -pthread -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined -fno-omit-frame-pointer -I$(BUILD) -Isrc tests/test_qsa_256k.cpp -o $(BUILD)/test_qsa_256k -lpthread
+	$(BUILD)/test_qsa_256k
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify clean
+.PHONY: all windows verify test_qsa_256k clean

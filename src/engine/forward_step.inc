@@ -171,7 +171,7 @@
                 emit_w(p_sl_o, p_s8_o, L.wout);
             } else {
                 bool qsa_active = false;
-                if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
+                if (!kv_vault.active && C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
                     emit_w(p_idx_k, p_s8_idx_k, L.idx_k);
                     barrier();
                     uint32_t fi = (uint32_t)layer_to_full_idx[li];
@@ -180,7 +180,7 @@
                     uint32_t inh = (uint32_t)C.indexer_head_count;
                     uint32_t lrd_i = (uint32_t)C.layer_rot_dim(li);
                     float l_th_i = C.layer_rope_theta(li);
-                    uint32_t n_comp = ((uint32_t)pos + 1u) / kpool;
+                    uint32_t n_comp = std::min<uint32_t>(((uint32_t)pos + 1u) / kpool, (uint32_t)idx_max_pools);
                     IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 1u,
                               idim, inh, lrd_i, kpool,
                               n_comp, (uint32_t)idx_top_pools, L.idx_k_norm_off, L.idx_q_norm_off,
@@ -195,7 +195,7 @@
                         dispatch(p_idx_ops, &ipc1, sizeof(ipc1), inh);
                         barrier();
                         IdxPC ipc2 = ipc1; ipc2.mode = 2u;
-                        dispatch(p_idx_ops, &ipc2, sizeof(ipc2), (n_comp + 3u) / 4u);
+                        dispatch(p_idx_ops, &ipc2, sizeof(ipc2), std::min<uint32_t>((n_comp + 3u) / 4u, KvVault::MAX_QSA_DISPATCH_X));
                         barrier();
                         // mode 3 writes cnt=top_pools at sel_p[0] and unique pool IDs at sel_p[1..top_pools]
                         IdxPC ipc3 = ipc1; ipc3.mode = 3u; ipc3.B = 0u;

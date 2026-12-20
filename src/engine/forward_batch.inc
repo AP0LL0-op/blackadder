@@ -924,7 +924,7 @@
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
             if (!L.is_lin) {
-                if (C.has_sparse_indexer && L.has_indexer && pos0 >= 0 && b_idx_k_save.buf && p_idx_ops_b.pipe &&
+                if (!kv_vault.active && C.has_sparse_indexer && L.has_indexer && pos0 >= 0 && b_idx_k_save.buf && p_idx_ops_b.pipe &&
                     li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
                     uint32_t fi = (uint32_t)layer_to_full_idx[li];
                     uint32_t idim = (uint32_t)C.indexer_key_length;
@@ -932,7 +932,7 @@
                     vkCmdCopyBuffer(cmd, b_idx_k_save.buf, b_idx_k_b.buf, 1, &ck);
                     transfer_barrier();
                     struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; int32_t mrope_delta; }; // [v2.0-vision]
-                    uint32_t n_comp = ((uint32_t)(pos0 + B_keep)) / (uint32_t)std::max(1, C.indexer_compress_ratio);
+                    uint32_t n_comp = std::min<uint32_t>(((uint32_t)(pos0 + B_keep)) / (uint32_t)std::max(1, C.indexer_compress_ratio), (uint32_t)idx_max_pools);
                     IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos0, (uint32_t)B_keep,
                               idim, (uint32_t)C.indexer_head_count, (uint32_t)C.layer_rot_dim(li),
                               (uint32_t)C.indexer_compress_ratio, n_comp, (uint32_t)idx_top_pools,
@@ -1387,7 +1387,7 @@
                 uint32_t win_len = (L.is_sliding && C.sliding_window > 0) ? (uint32_t)C.sliding_window : 0u;
                 uint32_t qsa_sel_stride = 0u;
                 bool xn_quantized_b = false; // [v1.2-turbo] reuse b_xq_b across idx_k, idx_q, and wq/wk/wv
-                if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
+                if (!kv_vault.active && C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
                     uint32_t fi = (uint32_t)layer_to_full_idx[li];
                     uint32_t idim = (uint32_t)C.indexer_key_length;
                     uint32_t inh  = (uint32_t)C.indexer_head_count;
@@ -1412,7 +1412,7 @@
                     } else {
                         barrier();
                     }
-                    uint32_t n_comp = ((uint32_t)(pos0 + B)) / kpool;
+                    uint32_t n_comp = std::min<uint32_t>(((uint32_t)(pos0 + B)) / kpool, (uint32_t)idx_max_pools);
                     IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos0, (uint32_t)B,
                               idim, inh, lrd, kpool,
                               n_comp, (uint32_t)idx_top_pools, L.idx_k_norm_off, L.idx_q_norm_off,
@@ -1437,7 +1437,7 @@
                         const uint32_t qsa_stride = 1u + (uint32_t)idx_top_pools;
                         for (int b = 0; b < B; ++b) {
                             uint32_t pb = (uint32_t)(pos0 + b);
-                            uint32_t n_comp_b = (pb + 1u) / kpool;
+                            uint32_t n_comp_b = std::min<uint32_t>((pb + 1u) / kpool, (uint32_t)idx_max_pools);
                             if (n_comp_b <= (uint32_t)idx_top_pools) {
                                 IdxPC ipc3{3u, fi, (uint32_t)idx_max_pools, pb, (uint32_t)b * qsa_stride,
                                            idim, inh, lrd, kpool, n_comp_b, (uint32_t)idx_top_pools,
@@ -1450,7 +1450,7 @@
                                 dispatch(p_idx_ops_b, &ipc1, sizeof(ipc1), inh);
                                 barrier();
                                 IdxPC ipc2 = ipc1; ipc2.mode = 2u;
-                                dispatch(p_idx_ops_b, &ipc2, sizeof(ipc2), (n_comp_b + 3u) / 4u);
+                                dispatch(p_idx_ops_b, &ipc2, sizeof(ipc2), std::min<uint32_t>((n_comp_b + 3u) / 4u, KvVault::MAX_QSA_DISPATCH_X));
                                 barrier();
                                 IdxPC ipc3 = ipc1; ipc3.mode = 3u; ipc3.B = (uint32_t)b * qsa_stride;
                                 dispatch(p_idx_ops_b, &ipc3, sizeof(ipc3), 1u);
