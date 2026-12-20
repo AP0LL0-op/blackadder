@@ -13,9 +13,14 @@
                 VkBufferCopy cp{0, 0, b_ple_conv.size};
                 vkCmdCopyBuffer(cmd, b_ple_conv.buf, b_ple_conv_snap.buf, 1, &cp);
             }
-            if (model.cfg.has_sparse_indexer && b_idx_pool_acc_snap.size >= b_idx_pool_acc.size) {
-                VkBufferCopy ci{0, 0, b_idx_pool_acc.size};
-                vkCmdCopyBuffer(cmd, b_idx_pool_acc.buf, b_idx_pool_acc_snap.buf, 1, &ci);
+            if (model.cfg.has_sparse_indexer && b_idx_pool_acc_snap.size > 0 && b_idx_pool_acc.buf) { // [v1.2-mtp] copy trunk slots only
+                VkDeviceSize trunk_pa = mtp_trunk_n_full > 0
+                    ? (VkDeviceSize)mtp_trunk_n_full * (VkDeviceSize)std::max(1, model.cfg.indexer_key_length) * 4ULL
+                    : b_idx_pool_acc.size;
+                if (b_idx_pool_acc_snap.size >= trunk_pa) {
+                    VkBufferCopy ci{0, 0, trunk_pa};
+                    vkCmdCopyBuffer(cmd, b_idx_pool_acc.buf, b_idx_pool_acc_snap.buf, 1, &ci);
+                }
             }
             submit_and_wait();
         }
@@ -35,9 +40,14 @@
                 VkBufferCopy cp{0, 0, b_ple_conv.size};
                 vkCmdCopyBuffer(cmd, b_ple_conv_snap.buf, b_ple_conv.buf, 1, &cp);
             }
-            if (model.cfg.has_sparse_indexer && b_idx_pool_acc_snap.size >= b_idx_pool_acc.size) {
-                VkBufferCopy ci{0, 0, b_idx_pool_acc.size};
-                vkCmdCopyBuffer(cmd, b_idx_pool_acc_snap.buf, b_idx_pool_acc.buf, 1, &ci);
+            if (model.cfg.has_sparse_indexer && b_idx_pool_acc_snap.size > 0 && b_idx_pool_acc.buf) { // [v1.2-mtp] restore trunk slots only
+                VkDeviceSize trunk_pa = mtp_trunk_n_full > 0
+                    ? (VkDeviceSize)mtp_trunk_n_full * (VkDeviceSize)std::max(1, model.cfg.indexer_key_length) * 4ULL
+                    : b_idx_pool_acc.size;
+                if (b_idx_pool_acc_snap.size >= trunk_pa) {
+                    VkBufferCopy ci{0, 0, trunk_pa};
+                    vkCmdCopyBuffer(cmd, b_idx_pool_acc_snap.buf, b_idx_pool_acc.buf, 1, &ci);
+                }
             }
             submit_and_wait();
         }
@@ -1212,6 +1222,10 @@
             if (pos0 == 0) {
                 if (C.has_ple) vkCmdFillBuffer(cmd, b_ple_conv.buf, 0, b_ple_conv.size, 0);
                 if (C.has_sparse_indexer && b_idx_pool_acc.buf) vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
+                if (mtp_active && b_mtp_h_pending.buf) { // [v1.2-mtp]
+                    vkCmdFillBuffer(cmd, b_mtp_h_pending.buf, 0, b_mtp_h_pending.size, 0);
+                    mtp_synced_len = 0;
+                }
             }
             std::vector<VkBufferCopy> hc_emb_copies;
             hc_emb_copies.reserve((size_t)B * (size_t)C.n_hc);
@@ -1744,6 +1758,22 @@
                     B, pos0, pf_p1, pf_rt, pf_sub, pf_cpu, pf_wt, pf_add, pf_tot, 1000.0 * B / std::max(1e-3, pf_tot));
         }
         int match_end = B - 1;
+        // [v1.2-mtp] Finalize trunk layer-L-1 HC combine & capture h_nextn BEFORE output_hc / skip_lm
+        if (mtp_active && C.has_hc && b_mtp_h_verify.buf) {
+            for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);
+            begin_cmd();
+            if (pending_hc_moe_combine) {
+                VkBufferCopy c_fin_in{0, 0, (VkDeviceSize)B * H * 4};
+                vkCmdCopyBuffer(cmd, b_io.buf, b_x_b.buf, 1, &c_fin_in);
+                transfer_barrier();
+                emit_hc_combine_b(p_hc_ops_moe_b, hc_lo_str);
+                pending_hc_moe_combine = false;
+            }
+            transfer_barrier();
+            VkBufferCopy c_hv{0, 0, (VkDeviceSize)B * (VkDeviceSize)C.hc_width() * 4ULL};
+            vkCmdCopyBuffer(cmd, b_hc_x_b.buf, b_mtp_h_verify.buf, 1, &c_hv);
+            submit_and_wait();
+        }
         if (!skip_lm && out_next_toks) {
             for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);
             begin_cmd();
@@ -1768,13 +1798,14 @@
             VkBufferCopy c_rb_fn{0, 0, (VkDeviceSize)B * H * 4};
             vkCmdCopyBuffer(cmd, b_xn_b.buf, b_rb.buf, 1, &c_rb_fn);
             const bool use_gpu_blm = gpu_lm_active && p_lm_s4_b.pipe && p_lm_topk_b.pipe && B <= MAX_NGRAM_B && !lm_full_rerank;
+            const uint32_t topk_k = (samp_temp <= 1e-4f) ? 64u : (uint32_t)std::min(256, std::max(128, samp_top_k * 2)); // [v1.2-mtp]
+            const uint32_t k_loc  = (topk_k <= 64u) ? 16u : 32u;
             if (use_gpu_blm) {
                 GemmBatchPC lpc{(uint32_t)(lm_s4_mat.off_q >> 4), (uint32_t)(lm_s4_mat.off_s >> 2),
                                 (uint32_t)(H >> 2), (uint32_t)V, (uint32_t)V, (uint32_t)H, (uint32_t)B, 1.0f};
                 dispatch2d(p_lm_s4_b, &lpc, sizeof(lpc), ((uint32_t)V + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
                 barrier();
                 struct TopKPC { uint32_t phase, V, K, K_loc, logits_off, tmp_off, out_off; };
-                const uint32_t topk_k = 64u, k_loc = 16u;
                 for (int b = 0; b < B; ++b) {
                     TopKPC tk0{0u, (uint32_t)V, topk_k, k_loc, (uint32_t)(b * V), (uint32_t)(b * 128 * 32 * 2), (uint32_t)(b * 256 * 2)};
                     dispatch(p_lm_topk_b, &tk0, sizeof(tk0), 128u);
@@ -1786,20 +1817,26 @@
                 }
             }
             submit_and_wait();
-            if (use_gpu_blm) {
-                const uint32_t* topk_rb = (const uint32_t*)b_lm_topk_rb.mapped;
-                for (int b = 0; b < B; ++b) {
-                    int tok = cpu_lm_sample_gpu_topk(rb + (size_t)b * H, topk_rb + (size_t)b * 512u, 64);
-                    out_next_toks[b] = tok;
-                    if (b + 1 < B && tok != tok_ids[b + 1]) { match_end = b; break; }
-                }
-            } else {
-                for (int b = 0; b < B; ++b) {
-                    int tok = cpu_lm_sample(rb + (size_t)b * H, nullptr);
-                    out_next_toks[b] = tok;
-                    if (b + 1 < B && tok != tok_ids[b + 1]) { match_end = b; break; }
+            if (!mtp_defer_sample) { // [v1.2-mtp] sampled rejection sampling runs in step_mtp_speculative()
+                if (use_gpu_blm) {
+                    const uint32_t* topk_rb = (const uint32_t*)b_lm_topk_rb.mapped;
+                    for (int b = 0; b < B; ++b) {
+                        int tok = cpu_lm_sample_gpu_topk(rb + (size_t)b * H, topk_rb + (size_t)b * 512u, (int)topk_k);
+                        out_next_toks[b] = tok;
+                        if (b + 1 < B && tok != tok_ids[b + 1]) { match_end = b; break; }
+                    }
+                } else {
+                    for (int b = 0; b < B; ++b) {
+                        int tok = cpu_lm_sample(rb + (size_t)b * H, nullptr);
+                        out_next_toks[b] = tok;
+                        if (b + 1 < B && tok != tok_ids[b + 1]) { match_end = b; break; }
+                    }
                 }
             }
+        }
+        // [v1.2-mtp] Sync blk.<L> KV/QSA during prefill (when not inside MTP verify cycle)
+        if (mtp_active && !mtp_in_verify) {
+            mtp_forward_batch(tok_ids, B, pos0, /*h_from_verify=*/false);
         }
         if (kv_vault.active) kv_vault.hot_len = batch_slot0 + (uint32_t)(skip_lm ? B : (match_end + 1));
         if (out_match_end) *out_match_end = match_end;

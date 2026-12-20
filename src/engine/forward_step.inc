@@ -46,6 +46,10 @@
         if (pos == 0) {
             if (C.has_ple) vkCmdFillBuffer(cmd, b_ple_conv.buf, 0, b_ple_conv.size, 0);
             if (C.has_sparse_indexer && b_idx_pool_acc.buf) vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
+            if (mtp_active && b_mtp_h_pending.buf) { // [v1.2-mtp]
+                vkCmdFillBuffer(cmd, b_mtp_h_pending.buf, 0, b_mtp_h_pending.size, 0);
+                mtp_synced_len = 0;
+            }
         }
         if (C.has_hc) {
             for (int s = 0; s < C.n_hc; ++s) {
@@ -861,11 +865,27 @@
             }
         }
         if (skip_lm) {
+            if (mtp_active && !mtp_in_verify && b_mtp_h_cur.buf) { // [v1.2-mtp]
+                transfer_barrier(); // also drains any pending_hc_moe_combine_1 before reading b_hc_x
+                pending_hc_moe_combine_1 = false;
+                VkBufferCopy c_mh{0, 0, (VkDeviceSize)C.hc_width() * 4ULL};
+                vkCmdCopyBuffer(cmd, b_hc_x.buf, b_mtp_h_cur.buf, 1, &c_mh);
+            }
             submit_and_wait();
+            if (mtp_active && !mtp_in_verify) mtp_catchup_from_step(tok_id, pos);
             return 0;
         }
         if (C.has_hc) {
-            if (pending_hc_moe_combine_1) { barrier(); pending_hc_moe_combine_1 = false; } // [v1.2-turbo]
+            if (mtp_active && !mtp_in_verify && b_mtp_h_cur.buf) { // [v1.2-mtp]
+                transfer_barrier(); // also drains any pending_hc_moe_combine_1 before reading b_hc_x
+                pending_hc_moe_combine_1 = false;
+                VkBufferCopy c_mh{0, 0, (VkDeviceSize)C.hc_width() * 4ULL};
+                vkCmdCopyBuffer(cmd, b_hc_x.buf, b_mtp_h_cur.buf, 1, &c_mh);
+                transfer_barrier();
+            } else if (pending_hc_moe_combine_1) {
+                barrier(); // [v1.2-turbo]
+                pending_hc_moe_combine_1 = false;
+            }
             emit_output_hc_to_xn();
             transfer_barrier();
         } else if (!xn_ready) {
@@ -902,6 +922,7 @@
         int tok_out = (gpu_lm_active && !lm_full_rerank)
             ? cpu_lm_sample_gpu_topk((const float*)b_rb.mapped, (const uint32_t*)b_lm_topk_rb.mapped, topk_k)
             : cpu_lm_sample((const float*)b_rb.mapped, gpu_lm_active ? (const float*)b_lm_rb.mapped : nullptr);
+        if (mtp_active && !mtp_in_verify) mtp_catchup_from_step(tok_id, pos); // [v1.2-mtp]
         if (std::getenv("OROCHI_PROF_STEP")) {
             static int pc = 0; static double sg = 0, sl = 0;
             sg += std::chrono::duration<double, std::milli>(ts1 - ts0).count();

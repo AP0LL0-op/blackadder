@@ -198,6 +198,26 @@ public:
     uint64_t ngram_cycles = 0, ngram_draft_tot = 0, ngram_acc_tot = 0, ngram_step_fallbacks = 0;
     VkBuf b_xn_lin_save{}, b_qkv_lin_save{}, b_z_lin_save{};
 
+    // [v1.2-mtp] Native Qwen4 blk.40 NextN/MTP Lossless Speculative Drafting state & Vulkan handles
+    int  mtp_draft_max = 2; // [v1.2-mtp] optimal default paired with p_min=0.35 (overridable via --mtp-draft N)
+    bool mtp_disabled = false;
+    bool mtp_active = false;
+    bool mtp_in_verify = false;
+    bool mtp_defer_sample = false;
+    int  mtp_synced_len = 0;
+    int  mtp_full_idx = -1;
+    int  mtp_trunk_n_full = 0;
+    uint64_t mtp_cycles = 0, mtp_draft_tot = 0, mtp_acc_tot = 0;
+    uint64_t mtp_pos_draft[8]{}, mtp_pos_acc[8]{};
+    double mtp_prof_draft_ms = 0.0, mtp_prof_snap_ms = 0.0, mtp_prof_verify_ms = 0.0, mtp_prof_restore_ms = 0.0, mtp_prof_catchup_ms = 0.0;
+    uint64_t mtp_prof_cyc = 0;
+    bool mtp_allgpu_moe_ok = false;
+    std::vector<int> mtp_exp_slot;
+    std::vector<uint32_t> mtp_exp_hits;
+    VkBuf b_mtp_e_in{}, b_mtp_h_verify{}, b_mtp_h_pending{}, b_mtp_h_in{}, b_mtp_h_cur{}, b_mtp_eh_in{}, b_mtp_pool_acc_snap{};
+    VkBuf b_mtp_rlog{}, b_mtp_route{};
+    VkPipe p_mtp_eh_prep{}, p_mtp_eh_proj{}, p_mtp_eh_proj_b{}, p_mtp_moe_allgpu{};
+
     // Zero-Copy PCIe Gen4/5 Host-Pinned 4-bit S4 Cold Verifier (0% extra VRAM! 25.6 GB/s PCIe || CPU!)
     static constexpr int MAX_PCIE_SLABS = 4;
     VkBuf b_pcie_slabs[MAX_PCIE_SLABS];
@@ -356,6 +376,7 @@ public:
     #include "engine/lm_sampler.inc"
     #include "engine/forward_step.inc"
     #include "engine/forward_batch.inc"
+    #include "engine/qwen4_mtp.inc" // [v1.2-mtp]
     #include "engine/bidir_encoder.inc"
 };
 

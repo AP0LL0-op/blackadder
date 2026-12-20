@@ -88,6 +88,8 @@ struct HttpServerConfig {
     int gpu_idx = -1;
     bool ngram_spec = false;
     std::vector<std::string> lora_specs; // [v1.2-platform]
+    int  mtp_draft_max = 2;              // [v1.2-mtp]
+    bool no_mtp = false;                 // [v1.2-mtp]
 };
 
 static const char* http_reason(int code) {
@@ -648,6 +650,7 @@ static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
     eng.free_buf(eng.b_idx_q); eng.free_buf(eng.b_idx_k); eng.free_buf(eng.b_idx_q_b); eng.free_buf(eng.b_idx_k_b);
     eng.free_buf(eng.b_idx_qrot); eng.free_buf(eng.b_idx_pool_acc); eng.free_buf(eng.b_idx_pool_acc_snap);
     eng.free_buf(eng.b_idx_k_save); eng.free_buf(eng.b_idx_pool_k); eng.free_buf(eng.b_idx_scores); eng.free_buf(eng.b_idx_sel);
+    eng.free_mtp_vulkan(); // [v1.2-mtp]
     eng.model.ple_mmap.close();
 
     // 4. Destroy sync/command/device/instance
@@ -749,7 +752,12 @@ static std::string execute_decision_json(DenseVulkanEngine& eng, const BpeTokeni
 }
 
 static inline void read_spec_stats(const DenseVulkanEngine& eng, bool& out_en, const char*& out_mode, uint64_t& out_acc, uint64_t& out_draft) {
-    if (eng.dual_brain_active && eng.spec_k > 0) {
+    if (eng.mtp_active) { // [v1.2-mtp]
+        out_en = true;
+        out_mode = "mtp";
+        out_acc = eng.mtp_acc_tot;
+        out_draft = eng.mtp_draft_tot;
+    } else if (eng.dual_brain_active && eng.spec_k > 0) {
         out_en = true;
         out_mode = "draft";
         out_acc = eng.spec_accept_tot;
@@ -1016,7 +1024,9 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         auto ne = std::make_unique<DenseVulkanEngine>();
         ne->requested_gpu_idx = cfg.gpu_idx;
         ne->ngram_spec_enabled = cfg.ngram_spec;
-        ne->lora_specs = cfg.lora_specs; // [v1.2-platform]
+        ne->lora_specs = cfg.lora_specs;       // [v1.2-platform]
+        ne->mtp_draft_max = cfg.mtp_draft_max; // [v1.2-mtp]
+        ne->mtp_disabled = cfg.no_mtp;         // [v1.2-mtp]
         if (!ne->load_model(spec, "", cfg.ctx, cfg.threads, cfg.use_cache)) {
             teardown_vulkan_engine(*ne);
             out_err = "Engine load_model failed (check VRAM / GGUF compatibility)";
@@ -1799,6 +1809,24 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         }
                         nxt = emitted.back();
                     }
+                } else if (eng.mtp_active) { // [v1.2-mtp] Web UI async loop (greedy & sampled)
+                    std::vector<int> emitted;
+                    bool stop_hit = false;
+                    while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && !bg.cancel_req.load() && !stop_hit) {
+                        if (is_eos(eng.model.cfg, nxt)) break;
+                        emit_piece(nxt);
+                        if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2 || bg.cancel_req.load()) break;
+                        eng.step_mtp_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
+                        if (emitted.empty()) break;
+                        pos_cur += (int)emitted.size();
+                        for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
+                            int t_em = emitted[ei];
+                            if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
+                            emit_piece(t_em);
+                            if (n_gen >= max_tok) { stop_hit = true; break; }
+                        }
+                        nxt = emitted.back();
+                    }
                 } else if (eng.ngram_spec_enabled && (eng.all_gpu_batch_active || eng.model.cfg.is_moe) && eng.samp_temp <= 1e-4f) {
                     std::vector<int> emitted;
                     bool stop_hit = false;
@@ -2158,6 +2186,25 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         }
                         nxt = emitted.back();
                     }
+                } else if (eng.mtp_active) { // [v1.2-mtp] Streaming OpenAI/Ollama loop (greedy & sampled)
+                    std::vector<int> emitted;
+                    bool stop_hit = false;
+                    while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
+                        if (is_eos(eng.model.cfg, nxt)) break;
+                        if (!send_tok_chunk(nxt) || stop_flt.hit) { alive = !stop_flt.hit ? false : alive; break; }
+                        if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = (n_gen >= max_tok); break; }
+                        eng.step_mtp_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
+                        if (emitted.empty()) break;
+                        pos_cur += (int)emitted.size();
+                        for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
+                            int t_em = emitted[ei];
+                            if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
+                            if (!send_tok_chunk(t_em)) { alive = false; stop_hit = true; break; }
+                            if (stop_flt.hit) { stop_hit = true; break; }
+                            if (n_gen >= max_tok) { hit_length = true; stop_hit = true; break; }
+                        }
+                        nxt = emitted.back();
+                    }
                 } else if (eng.ngram_spec_enabled && (eng.all_gpu_batch_active || eng.model.cfg.is_moe) && eng.samp_temp <= 1e-4f) {
                     std::vector<int> emitted;
                     bool stop_hit = false;
@@ -2283,6 +2330,25 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     if (!push_nonstream_tok(nxt)) break;
                     if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = ((int)gen.size() >= max_tok); break; }
                     eng.step_speculative(nxt, pos_cur, max_tok - (int)gen.size() + 1, emitted);
+                    if (emitted.empty()) break;
+                    pos_cur += (int)emitted.size();
+                    for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
+                        int t_em = emitted[ei];
+                        if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
+                        if (!push_nonstream_tok(t_em)) { stop_hit = true; break; }
+                        if ((int)gen.size() >= max_tok) { hit_length = true; stop_hit = true; break; }
+                    }
+                    nxt = emitted.back();
+                }
+            } else if (eng.mtp_active) { // [v1.2-mtp] Non-streaming OpenAI/Ollama loop (greedy & sampled)
+                std::vector<int> emitted;
+                int pos_cur = (int)ids.size();
+                bool stop_hit = false;
+                while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && !stop_hit) {
+                    if (is_eos(eng.model.cfg, nxt)) break;
+                    if (!push_nonstream_tok(nxt)) break;
+                    if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = ((int)gen.size() >= max_tok); break; }
+                    eng.step_mtp_speculative(nxt, pos_cur, max_tok - (int)gen.size() + 1, emitted);
                     if (emitted.empty()) break;
                     pos_cur += (int)emitted.size();
                     for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {

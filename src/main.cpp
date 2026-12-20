@@ -144,10 +144,10 @@ int main(int argc, char** argv) {
         }
     }
     if (spec.empty()) {
-        printf("BLACKADDER v1.1 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% Python)\n");
+        printf("BLACKADDER v1.2 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% Python)\n");
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
-        printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--lora <path[:scale]>] [--gpu <idx>]\n", argv[0]);
+        printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--lora <path[:scale]>] [--gpu <idx>] [--mtp-draft N] [--no-mtp]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144]\n", argv[0]);
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
@@ -165,6 +165,9 @@ int main(int argc, char** argv) {
     bool has_cli_reasoning = false;
     bool ngram_spec = (std::getenv("OROCHI_NGRAM_SPEC") != nullptr && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0);
     std::vector<std::string> lora_specs; // [v1.2-platform] repeatable --lora path[:scale]
+    // [v1.2-mtp] Native NextN/MTP speculative drafting controls (default draft_max=2 + p_min=0.35 on Qwen4 blk.40)
+    int  mtp_draft = std::getenv("OROCHI_MTP_DRAFT") ? std::max(0, std::min(DenseVulkanEngine::MAX_MTP_DRAFT, std::atoi(std::getenv("OROCHI_MTP_DRAFT")))) : 2;
+    bool no_mtp    = (std::getenv("OROCHI_NO_MTP") != nullptr && std::atoi(std::getenv("OROCHI_NO_MTP")) != 0) || (mtp_draft == 0);
     int compat_ignored = 0;
 
     for (int i = parse_start; i < argc; ++i) {
@@ -187,6 +190,11 @@ int main(int argc, char** argv) {
         else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
         else if (a == "--lora" && i + 1 < argc) lora_specs.push_back(argv[++i]); // [v1.2-platform]
         else if (a == "--spec") ngram_spec = true;
+        else if (a == "--mtp-draft" && i + 1 < argc) { // [v1.2-mtp]
+            mtp_draft = std::max(0, std::min(DenseVulkanEngine::MAX_MTP_DRAFT, std::atoi(argv[++i])));
+            if (mtp_draft == 0) no_mtp = true;
+        }
+        else if (a == "--no-mtp") no_mtp = true; // [v1.2-mtp]
         else if (a == "--no-cache") use_cache = false;
         else if (a == "--reasoning" && need_val(tmpv)) {
             has_cli_reasoning = true;
@@ -230,7 +238,9 @@ int main(int argc, char** argv) {
     auto eng_uptr = std::make_unique<DenseVulkanEngine>();
     eng_uptr->requested_gpu_idx = cli_gpu_idx;
     eng_uptr->ngram_spec_enabled = ngram_spec;
-    eng_uptr->lora_specs = lora_specs; // [v1.2-platform]
+    eng_uptr->lora_specs = lora_specs;   // [v1.2-platform]
+    eng_uptr->mtp_draft_max = mtp_draft; // [v1.2-mtp]
+    eng_uptr->mtp_disabled = no_mtp;     // [v1.2-mtp]
     if (!eng_uptr->load_model(model_dir, hf_repo, ctx, threads, use_cache)) return 1;
     if (!eng_uptr->lora_summary.empty()) {
         printf("[OROCHI LORA ACTIVE] %s (JIT-fused FP32, 0%% runtime overhead, 0 MiB extra VRAM)\n",
@@ -314,7 +324,9 @@ int main(int argc, char** argv) {
         scfg.use_cache = use_cache;
         scfg.gpu_idx = cli_gpu_idx;
         scfg.ngram_spec = ngram_spec;
-        scfg.lora_specs = lora_specs; // [v1.2-platform]
+        scfg.lora_specs = lora_specs;   // [v1.2-platform]
+        scfg.mtp_draft_max = mtp_draft; // [v1.2-mtp]
+        scfg.no_mtp = no_mtp;           // [v1.2-mtp]
         scfg.display_name = !alias.empty() ? alias : make_display_name(spec, derive_models_root(spec, models_dir));
         run_http_server_managed(std::move(eng_uptr), std::move(tok_uptr), scfg);
         return 0;
@@ -392,6 +404,30 @@ int main(int argc, char** argv) {
             }
             nxt = emitted.back();
         }
+    } else if (eng.mtp_active) { // [v1.2-mtp] Lossless native blk.40 NextN/MTP (both greedy & sampled!)
+        std::vector<int> emitted;
+        int pos_cur = (int)ids.size();
+        bool stop_hit = false;
+        while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && !stop_hit) {
+            if (is_eos(eng.model.cfg, nxt)) break;
+            std::string piece = tok.decode_token(nxt);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+            n_gen++;
+            if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) break;
+            eng.step_mtp_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
+            pos_cur += (int)emitted.size();
+            for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
+                int t_em = emitted[ei];
+                if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
+                std::string ep = tok.decode_token(t_em);
+                std::fwrite(ep.data(), 1, ep.size(), stdout);
+                std::fflush(stdout);
+                n_gen++;
+                if (n_gen >= max_tok) { stop_hit = true; break; }
+            }
+            nxt = emitted.back();
+        }
     } else if (eng.ngram_spec_enabled && (eng.all_gpu_batch_active || eng.model.cfg.is_moe) && eng.samp_temp <= 1e-4f) {
         std::vector<int> emitted;
         int pos_cur = (int)ids.size();
@@ -427,7 +463,29 @@ int main(int argc, char** argv) {
         }
     }
     double dt_dec = std::max(1e-6, std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count());
-    if (eng.ngram_spec_enabled && eng.ngram_cycles > 0) {
+    if (eng.mtp_active && eng.mtp_cycles > 0) { // [v1.2-mtp]
+        printf("\n[MTP SPEC] cycles=%llu | acc=%llu/%llu (%.1f%%) | avg_tok/cyc=%.2f | draft_max=%d |",
+               (unsigned long long)eng.mtp_cycles,
+               (unsigned long long)eng.mtp_acc_tot, (unsigned long long)eng.mtp_draft_tot,
+               eng.mtp_draft_tot ? 100.0 * (double)eng.mtp_acc_tot / (double)eng.mtp_draft_tot : 0.0,
+               (double)(eng.mtp_cycles + eng.mtp_acc_tot) / (double)eng.mtp_cycles,
+               eng.mtp_draft_max);
+        for (int d = 0; d < eng.mtp_draft_max && d < 7; ++d) {
+            if (eng.mtp_pos_draft[d] == 0) continue;
+            printf(" d%d=%.1f%%(%llu/%llu)", d,
+                   100.0 * (double)eng.mtp_pos_acc[d] / (double)eng.mtp_pos_draft[d],
+                   (unsigned long long)eng.mtp_pos_acc[d], (unsigned long long)eng.mtp_pos_draft[d]);
+        }
+        if (eng.mtp_prof_cyc > 0) {
+            double n = (double)eng.mtp_prof_cyc;
+            double tot = eng.mtp_prof_draft_ms + eng.mtp_prof_snap_ms + eng.mtp_prof_verify_ms +
+                         eng.mtp_prof_restore_ms + eng.mtp_prof_catchup_ms;
+            printf("\n[MTP PROF] avg/%llu cyc: draft=%.2fms | snap=%.2fms | verify=%.2fms | restore=%.2fms | catchup=%.2fms | tot=%.2fms",
+                   (unsigned long long)eng.mtp_prof_cyc,
+                   eng.mtp_prof_draft_ms / n, eng.mtp_prof_snap_ms / n, eng.mtp_prof_verify_ms / n,
+                   eng.mtp_prof_restore_ms / n, eng.mtp_prof_catchup_ms / n, tot / n);
+        }
+    } else if (eng.ngram_spec_enabled && eng.ngram_cycles > 0) {
         printf("\n[NGRAM SPEC] cycles=%llu | acc=%llu/%llu (%.1f%%) | avg_tok/cyc=%.2f | step_fallbacks=%llu",
                (unsigned long long)eng.ngram_cycles,
                (unsigned long long)eng.ngram_acc_tot, (unsigned long long)eng.ngram_draft_tot,

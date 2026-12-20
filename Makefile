@@ -8,7 +8,7 @@ SPVS := $(BUILD)/gemv_s4_off.spv $(BUILD)/gemv_s4_gu_act.spv $(BUILD)/gemv_s2_of
         $(BUILD)/bw_probe.spv $(BUILD)/router_fp32.spv $(BUILD)/lm_topk.spv \
         $(BUILD)/rmsnorm.spv $(BUILD)/rmsnorm_fused.spv $(BUILD)/attn_gqa_step.spv $(BUILD)/attn_gqa_prefill.spv $(BUILD)/attn_bidir.spv $(BUILD)/vec_ops.spv \
         $(BUILD)/deltanet_off.spv $(BUILD)/deltanet_batch.spv $(BUILD)/conv1d_batch.spv $(BUILD)/conv1d_silu.spv $(BUILD)/simhash_1b_gate.spv \
-        $(BUILD)/hc_ops.spv $(BUILD)/ple_fuse.spv $(BUILD)/indexer_qsa.spv $(BUILD)/gemv_s8_off.spv $(BUILD)/gemm_s8_batch.spv $(BUILD)/gemm_s8_idp.spv
+        $(BUILD)/hc_ops.spv $(BUILD)/ple_fuse.spv $(BUILD)/indexer_qsa.spv $(BUILD)/gemv_s8_off.spv $(BUILD)/gemm_s8_batch.spv $(BUILD)/gemm_s8_idp.spv $(BUILD)/mtp_ops.spv $(BUILD)/mtp_moe_allgpu.spv
 
 all: $(BUILD)/orochi
 
