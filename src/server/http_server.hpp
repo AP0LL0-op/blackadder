@@ -852,6 +852,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
     std::error_code ec0;
     fs::path current_canon = fs::canonical(fs::path(cfg.initial_model_spec), ec0);
     if (ec0) current_canon.clear();
+    const fs::path initial_canon = current_canon;
     std::string model_name = !cfg.display_name.empty() ? cfg.display_name : make_display_name(cfg.initial_model_spec, models_root);
     std::string current_rel_id = (!current_canon.empty() && !models_root.empty() && is_path_within_root(current_canon, models_root))
                                ? path_to_posix_rel(current_canon, models_root) : model_name;
@@ -1027,7 +1028,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 tok_ptr = std::move(next_tok);
                 current_canon = target_canon;
                 current_rel_id = path_to_posix_rel(current_canon, models_root);
-                model_name = !cfg.alias.empty() && current_canon == fs::path(cfg.initial_model_spec) ? cfg.alias : current_rel_id;
+                model_name = (!cfg.alias.empty() && !initial_canon.empty() && current_canon == initial_canon) ? cfg.alias : current_rel_id;
                 ok = true;
             } else {
                 fprintf(stderr, "[BLACKADDER SWITCH ERR] %s — attempting rollback to '%s'\n",
@@ -2146,35 +2147,47 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     }
                     double dt = std::max(1e-4, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                     const char* freason = hit_length ? "length" : "stop";
+                    std::ostringstream fos;
+                    fos.setf(std::ios::fixed);
                     if (is_ollama) {
                         uint64_t pf_ns = (uint64_t)(pf_ms * 1e6);
                         uint64_t ev_ns = (uint64_t)(dt * 1e9);
-                        char fin[512];
-                        if (is_oll_chat) {
-                            std::snprintf(fin, sizeof(fin),
-                                          "{\"model\":\"%s\",\"created_at\":\"%s\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"%s\",\"total_duration\":%llu,\"prompt_eval_count\":%zu,\"prompt_eval_duration\":%llu,\"eval_count\":%d,\"eval_duration\":%llu}\n",
-                                          json_escape(resp_model).c_str(), created_at.c_str(), freason,
-                                          (unsigned long long)(pf_ns + ev_ns), ids.size(), (unsigned long long)pf_ns, n_gen, (unsigned long long)ev_ns);
-                        } else {
-                            std::snprintf(fin, sizeof(fin),
-                                          "{\"model\":\"%s\",\"created_at\":\"%s\",\"response\":\"\",\"done\":true,\"done_reason\":\"%s\",\"total_duration\":%llu,\"prompt_eval_count\":%zu,\"prompt_eval_duration\":%llu,\"eval_count\":%d,\"eval_duration\":%llu}\n",
-                                          json_escape(resp_model).c_str(), created_at.c_str(), freason,
-                                          (unsigned long long)(pf_ns + ev_ns), ids.size(), (unsigned long long)pf_ns, n_gen, (unsigned long long)ev_ns);
-                        }
-                        send_all(cli, fin, std::strlen(fin));
+                        fos << "{\"model\":\"" << json_escape(resp_model)
+                            << "\",\"created_at\":\"" << created_at << "\",";
+                        if (is_oll_chat) fos << "\"message\":{\"role\":\"assistant\",\"content\":\"\"}";
+                        else             fos << "\"response\":\"\"";
+                        fos << ",\"done\":true,\"done_reason\":\"" << freason
+                            << "\",\"total_duration\":" << (pf_ns + ev_ns)
+                            << ",\"prompt_eval_count\":" << ids.size()
+                            << ",\"prompt_eval_duration\":" << pf_ns
+                            << ",\"eval_count\":" << n_gen
+                            << ",\"eval_duration\":" << ev_ns << "}\n";
                     } else if (is_oai_comp) {
-                        char fin[448];
-                        std::snprintf(fin, sizeof(fin),
-                                      "data: {\"id\":\"cmpl-blackadder\",\"object\":\"text_completion\",\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f}\n\ndata: [DONE]\n\n",
-                                      json_escape(resp_model).c_str(), freason, ids.size(), n_gen, ids.size() + (size_t)n_gen, (double)n_gen / dt, eng.vram_used_gib);
-                        send_all(cli, fin, std::strlen(fin));
+                        fos << "data: {\"id\":\"cmpl-blackadder\",\"object\":\"text_completion\",\"model\":\""
+                            << json_escape(resp_model)
+                            << "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" << freason
+                            << "\"}],\"usage\":{\"prompt_tokens\":" << ids.size()
+                            << ",\"completion_tokens\":" << n_gen
+                            << ",\"total_tokens\":" << (ids.size() + (size_t)n_gen) << "}";
+                        fos.precision(2); fos << ",\"orochi_tps\":" << ((double)n_gen / dt);
+                        fos.precision(3); fos << ",\"orochi_vram_gib\":" << eng.vram_used_gib
+                            << "}\n\ndata: [DONE]\n\n";
                     } else {
-                        char fin[480];
-                        std::snprintf(fin, sizeof(fin),
-                                      "data: {\"id\":\"chatcmpl-blackadder\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f}\n\ndata: [DONE]\n\n",
-                                      json_escape(resp_model).c_str(), freason, ids.size(), n_gen, ids.size() + (size_t)n_gen, pf_start, pf_ms, pf_tps, (double)n_gen / dt, eng.vram_used_gib);
-                        send_all(cli, fin, std::strlen(fin));
+                        fos << "data: {\"id\":\"chatcmpl-blackadder\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                            << json_escape(resp_model)
+                            << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << freason
+                            << "\"}],\"usage\":{\"prompt_tokens\":" << ids.size()
+                            << ",\"completion_tokens\":" << n_gen
+                            << ",\"total_tokens\":" << (ids.size() + (size_t)n_gen)
+                            << "},\"orochi_cached_tokens\":" << pf_start;
+                        fos.precision(1); fos << ",\"orochi_prefill_ms\":" << pf_ms
+                            << ",\"orochi_pf_tps\":" << pf_tps;
+                        fos.precision(2); fos << ",\"orochi_tps\":" << ((double)n_gen / dt);
+                        fos.precision(3); fos << ",\"orochi_vram_gib\":" << eng.vram_used_gib
+                            << "}\n\ndata: [DONE]\n\n";
                     }
+                    std::string fin_s = fos.str();
+                    send_all(cli, fin_s.data(), fin_s.size());
                 }
                 oro_close_sock(cli);
                 if (alive && !is_raw_mode && !final_raw.empty()) {

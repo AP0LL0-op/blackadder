@@ -113,10 +113,15 @@ int main(int argc, char** argv) {
 #endif
 
     int cli_gpu_idx = -1;
-    if (const char* eg = std::getenv("OROCHI_GPU")) cli_gpu_idx = std::atoi(eg);
+    bool has_explicit_gpu = false;
+    int main_gpu_idx = -1;
+    if (const char* eg = std::getenv("OROCHI_GPU")) { cli_gpu_idx = std::atoi(eg); has_explicit_gpu = true; }
     for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) == "--gpu") cli_gpu_idx = std::atoi(argv[i + 1]);
+        std::string a = argv[i];
+        if (a == "--gpu") { cli_gpu_idx = std::atoi(argv[i + 1]); has_explicit_gpu = true; }
+        else if (a == "--main-gpu") { main_gpu_idx = std::atoi(argv[i + 1]); }
     }
+    if (!has_explicit_gpu && main_gpu_idx >= 0) cli_gpu_idx = main_gpu_idx;
 
     if (argc >= 2 && std::string(argv[1]) == "probe") {
         DenseVulkanEngine eng;
@@ -125,20 +130,30 @@ int main(int argc, char** argv) {
     }
 
     std::string subcmd = (argc >= 2) ? std::string(argv[1]) : "";
-    bool implicit_run = (subcmd == "-m" || subcmd == "--model");
-    if (argc < 3 || (subcmd != "run" && subcmd != "decide" && !implicit_run)) {
+    bool is_decide_cmd = (subcmd == "decide");
+    bool has_subcmd = (subcmd == "run" || is_decide_cmd);
+    std::string spec;
+    int parse_start = has_subcmd ? 2 : 1;
+    if (has_subcmd && argc >= 3 && argv[2][0] != '-') {
+        spec = argv[2];
+        parse_start = 3;
+    } else if (!is_decide_cmd) {
+        for (int i = parse_start; i + 1 < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "-m" || a == "--model") { spec = argv[i + 1]; break; }
+        }
+    }
+    if (spec.empty()) {
         printf("BLACKADDER v1.1 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% Python)\n");
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--gpu <idx>]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144]\n", argv[0]);
-        printf("  %s -m <model.gguf> --port 8080 [--host 0.0.0.0] [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
+        printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
         return 0;
     }
 
-    bool is_decide_cmd = (subcmd == "decide");
-    std::string spec = implicit_run ? std::string(argv[2]) : std::string(argv[2]);
     std::string prompt, dec_req, models_dir, host = "0.0.0.0", alias, api_key;
     if (const char* ek = std::getenv("OROCHI_API_KEY")) api_key = ek;
     int port = 0, ctx = 0, max_tok = 32768, dec_repeat = 1;
@@ -151,11 +166,12 @@ int main(int argc, char** argv) {
     bool ngram_spec = (std::getenv("OROCHI_NGRAM_SPEC") != nullptr && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0);
     int compat_ignored = 0;
 
-    for (int i = 3; i < argc; ++i) {
+    for (int i = parse_start; i < argc; ++i) {
         std::string a = argv[i];
         auto need_val = [&](std::string& dst) -> bool { if (i + 1 < argc) { dst = argv[++i]; return true; } return false; };
         std::string tmpv;
-        if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        if ((a == "-m" || a == "--model") && i + 1 < argc) { spec = argv[++i]; }
+        else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--request" && i + 1 < argc) dec_req = argv[++i];
         else if (a == "--repeat" && i + 1 < argc) dec_repeat = std::max(1, std::atoi(argv[++i]));
         else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
