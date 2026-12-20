@@ -5,6 +5,7 @@
 #include "../chat_ui.hpp"
 #include "../decision.hpp"
 #include "../dit_image_engine.hpp" // [v2.0-image]
+#include "../dit_qwen21_engine.hpp" // [v2.1-qwen-image]
 #include "../vk_dense_engine.hpp"
 
 #ifdef _WIN32
@@ -715,7 +716,7 @@ struct HealthSnapshot {
     uint64_t spec_draft = 0;
 };
 
-// [v2.0-image] Shared zero-ROCm Z-Image-Turbo generation pipeline (CLI `imagine` + POST /v1/images/generations)
+// [v2.0-image] Shared zero-ROCm image generation pipeline (Z-Image-Turbo + [v2.1-qwen-image] Qwen-Image-2.1)
 struct ZImageRequest {
     std::string dit_path, vae_path, te_path, prompt;
     int width = 1024, height = 1024, steps = 8, threads = 8, gpu_idx = -1;
@@ -723,6 +724,16 @@ struct ZImageRequest {
     uint64_t seed = 42;
     bool use_cache = true;
     std::vector<std::string> lora_specs;
+    // [v2.1-qwen-image] Optional Qwen-Image-2.1 controls
+    std::string neg_prompt;
+    std::string mmproj_path;
+    std::vector<std::string> ref_paths;
+    float cfg = -1.0f;          // < 0 -> auto (4.0 for Qwen-Image-2.1, 1.0 for Z-Image-Turbo)
+    float strength = 0.75f;     // latent img2img strength when --ref is used without --mmproj
+    bool steps_explicit = false;
+    bool shift_explicit = false;
+    bool rgba = false;
+    bool use_prefix_cache = true;
 };
 
 struct ZImageResult {
@@ -732,9 +743,226 @@ struct ZImageResult {
     double te_ms = 0.0, dit_ms = 0.0, vae_ms = 0.0, total_s = 0.0;
     double peak_vram_gib = 0.0, leak_gib = 0.0;
     int n_txt = 0;
+    // [v2.1-qwen-image]
+    std::string arch = "z-image-turbo";
+    bool prefix_cache_used = false;
+    int n_uncond_txt = 0;
+    float cfg_used = 1.0f;
 };
 
+// [v2.1-qwen-image] Native Zero-ROCm Qwen-Image-2.1 + Qwen3-VL-8B-Heretic pipeline (TE -> DiT -> VAE)
+static inline ZImageResult run_qwen21_pipeline(const ZImageRequest& req) {
+    ZImageResult res;
+    res.arch = "qwen-image-2.1";
+    if (req.dit_path.empty() || req.vae_path.empty() || req.te_path.empty()) {
+        res.error = "Missing required --dit, --vae, or --te path";
+        return res;
+    }
+    if (req.width < 64 || req.height < 64 || req.width > 2048 || req.height > 2048 ||
+        (req.width % 32) != 0 || (req.height % 32) != 0) {
+        res.error = "Qwen-Image-2.1 width and height must be multiples of 32 in [64, 2048]";
+        return res;
+    }
+#if !BLACKADDER_HAS_QWEN21_VAE
+    res.error = "Qwen21Vae (src/vae_qwen21.hpp) not present in this build — merge feat/v21-qwen-vae first";
+    return res;
+#else
+    auto wall0 = std::chrono::steady_clock::now();
+    int steps = std::max(1, std::min(100, req.steps_explicit ? req.steps : 20));
+    float cfg_scale = (req.cfg >= 0.0f) ? req.cfg : 4.0f;
+    float mu_override = req.shift_explicit ? req.shift : -1.0f;
+    bool use_pfx = req.use_prefix_cache;
+    if (const char* env_np = std::getenv("OROCHI_NO_PREFIX_CACHE")) {
+        if (std::atoi(env_np) != 0) use_pfx = false;
+    }
+    const bool do_cfg = (std::fabs(cfg_scale - 1.0f) > 1e-4f);
+    res.cfg_used = cfg_scale;
+
+    // Preload reference images (if any) on CPU before spinning up GPU stages
+    std::vector<std::vector<uint8_t>> ref_rgba_list;
+    for (const auto& rp : req.ref_paths) {
+        std::vector<uint8_t> rgba;
+        std::string rerr;
+        if (!qwen21_load_image_rgba(rp, req.width, req.height, rgba, rerr)) {
+            res.error = rerr;
+            return res;
+        }
+        ref_rgba_list.push_back(std::move(rgba));
+    }
+    if (!ref_rgba_list.empty() && req.mmproj_path.empty()) {
+        fprintf(stderr, "[QWEN21] Note: --ref passed without --mmproj; using VAE latent img2img mode (strength=%.2f)\n",
+                std::max(0.01f, std::min(1.0f, req.strength)));
+    } else if (!ref_rgba_list.empty() && !req.mmproj_path.empty()) {
+        fprintf(stderr, "[QWEN21] Note: --mmproj edit slot injection requires raw-layer multimodal capture; falling back to VAE latent img2img (strength=%.2f)\n",
+                std::max(0.01f, std::min(1.0f, req.strength)));
+    }
+
+    // Stage 1: Qwen3-VL-8B-Heretic text encoder (out_layers={36} = capture layer 35 pre-output_norm, drop system prefix)
+    std::vector<float> cond_hidden, uncond_hidden;
+    int n_cond_txt = 0, n_uncond_txt = 0;
+    {
+        auto te_tok = std::make_unique<BpeTokenizer>();
+        if (!gguf::is_gguf_spec(req.te_path) || !gguf::load_tokenizer_from_gguf(req.te_path, *te_tok)) {
+            res.error = "Failed loading Qwen3-VL TE GGUF tokenizer: " + req.te_path;
+            return res;
+        }
+        std::vector<int> sys_ids = te_tok->encode(qwen21_system_prefix());
+        int drop_prefix = (int)sys_ids.size();
+        std::vector<int> cond_ids = te_tok->encode(qwen21_prompt_wrap(req.prompt));
+        if ((int)cond_ids.size() <= drop_prefix) {
+            res.error = "Tokenized positive prompt is shorter than Qwen-Image-2.1 system prefix";
+            return res;
+        }
+        std::vector<int> uncond_ids;
+        if (do_cfg) {
+            uncond_ids = te_tok->encode(qwen21_prompt_wrap(req.neg_prompt));
+            if ((int)uncond_ids.size() <= drop_prefix) {
+                res.error = "Tokenized negative prompt is shorter than Qwen-Image-2.1 system prefix";
+                return res;
+            }
+        }
+        int max_ids = (int)std::max(cond_ids.size(), uncond_ids.size());
+
+        auto te_eng = std::make_unique<DenseVulkanEngine>();
+        te_eng->requested_gpu_idx = req.gpu_idx;
+        te_eng->mtp_disabled = true;
+        int te_ctx = std::max(512, max_ids + 64);
+        if (!te_eng->load_model(req.te_path, "", te_ctx, req.threads, req.use_cache)) {
+            teardown_vulkan_engine(*te_eng);
+            res.error = "Failed loading Qwen3-VL TE model: " + req.te_path;
+            return res;
+        }
+        int H_te = te_eng->model.cfg.hidden_size;
+        if (H_te != 4096 || te_eng->model.cfg.num_hidden_layers < 1) {
+            teardown_vulkan_engine(*te_eng);
+            res.error = "Qwen-Image-2.1 requires Qwen3-VL-8B TE (hidden_size=4096, got " + std::to_string(H_te) + ")";
+            return res;
+        }
+        auto encode_one = [&](const std::vector<int>& ids, std::vector<float>& out_h, int& out_n) -> bool {
+            te_eng->reset();
+            te_eng->capture_layer_idx = te_eng->model.cfg.num_hidden_layers - 1; // layer 35 == sd.cpp out_layers={36}
+            int dummy[DenseVulkanEngine::MAX_PREFILL_B]{};
+            const int te_bmax = te_eng->all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B;
+            std::vector<float> full_h;
+            full_h.reserve(ids.size() * (size_t)H_te);
+            for (int off = 0; off < (int)ids.size(); off += te_bmax) {
+                int bc = std::min(te_bmax, (int)ids.size() - off);
+                te_eng->captured_hidden.clear();
+                te_eng->verify_batch(ids.data() + off, bc, off, true, dummy);
+                if ((int)te_eng->captured_hidden.size() != bc * H_te) return false;
+                full_h.insert(full_h.end(), te_eng->captured_hidden.begin(), te_eng->captured_hidden.end());
+            }
+            out_n = (int)ids.size() - drop_prefix;
+            out_h.assign(full_h.begin() + (ptrdiff_t)((size_t)drop_prefix * (size_t)H_te), full_h.end());
+            return true;
+        };
+
+        auto t_te0 = std::chrono::steady_clock::now();
+        bool ok_te = encode_one(cond_ids, cond_hidden, n_cond_txt);
+        if (ok_te && do_cfg) ok_te = encode_one(uncond_ids, uncond_hidden, n_uncond_txt);
+        res.te_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_te0).count();
+        res.peak_vram_gib = std::max(res.peak_vram_gib, te_eng->vram_used_gib);
+        teardown_vulkan_engine(*te_eng);
+        res.leak_gib = std::max(res.leak_gib, std::fabs(te_eng->vram_used_gib));
+        if (!ok_te) {
+            res.error = "Qwen3-VL-8B hidden-state capture failed";
+            return res;
+        }
+    }
+
+    // Stage 2 (optional VAE encode for --ref) -> DiT -> Stage 3 (VAE decode) sharing one VkDevice sequentially
+    {
+        auto img_eng = std::make_unique<DenseVulkanEngine>();
+        img_eng->requested_gpu_idx = req.gpu_idx;
+        if (!img_eng->init_vulkan()) {
+            teardown_vulkan_engine(*img_eng);
+            res.error = "Failed initializing Vulkan 1.2 device for Qwen-Image-2.1";
+            return res;
+        }
+
+        std::vector<float> init_latent;
+        if (!ref_rgba_list.empty()) {
+            Qwen21Vae enc_vae;
+            if (!enc_vae.load(*img_eng, req.vae_path, true)) {
+                enc_vae.destroy();
+                teardown_vulkan_engine(*img_eng);
+                res.error = "Failed loading Qwen21Vae encoder: " + req.vae_path;
+                return res;
+            }
+            int lh = 0, lw = 0;
+            double ems = 0.0;
+            bool ok_enc = enc_vae.encode(ref_rgba_list[0].data(), req.width, req.height, init_latent, lh, lw, &ems);
+            res.vae_ms += ems;
+            res.peak_vram_gib = std::max(res.peak_vram_gib, img_eng->vram_used_gib);
+            enc_vae.destroy();
+            if (!ok_enc || init_latent.empty()) {
+                teardown_vulkan_engine(*img_eng);
+                res.error = "Qwen21Vae encode failed for reference image";
+                return res;
+            }
+        }
+
+        QwenImage21Engine dit;
+        if (!dit.load(*img_eng, req.dit_path, req.lora_specs, req.threads)) {
+            dit.free_vulkan(*img_eng);
+            teardown_vulkan_engine(*img_eng);
+            res.error = "Failed loading Qwen-Image-2.1 DiT: " + req.dit_path;
+            return res;
+        }
+        std::vector<float> latent;
+        std::vector<int32_t> empty_slots;
+        std::vector<std::vector<float>> empty_refs;
+        std::vector<std::pair<int64_t, int64_t>> empty_shapes;
+        bool ok_dit = dit.generate_latent(
+            *img_eng,
+            cond_hidden.data(), n_cond_txt, empty_slots,
+            do_cfg ? uncond_hidden.data() : nullptr, n_uncond_txt, empty_slots,
+            empty_refs, empty_shapes,
+            init_latent.empty() ? nullptr : init_latent.data(), req.strength,
+            req.width, req.height, steps, cfg_scale, mu_override,
+            req.seed, use_pfx,
+            latent, res.dit_ms, res.prefix_cache_used);
+        res.peak_vram_gib = std::max(res.peak_vram_gib, img_eng->vram_used_gib);
+        dit.free_vulkan(*img_eng);
+        if (!ok_dit) {
+            teardown_vulkan_engine(*img_eng);
+            res.error = "Qwen-Image-2.1 DiT latent generation failed";
+            return res;
+        }
+
+        Qwen21Vae vae;
+        if (!vae.load(*img_eng, req.vae_path, false)) {
+            vae.destroy();
+            teardown_vulkan_engine(*img_eng);
+            res.error = "Failed loading Qwen21Vae decoder: " + req.vae_path;
+            return res;
+        }
+        std::vector<uint8_t> rgba;
+        int out_w = 0, out_h = 0;
+        double dms = 0.0;
+        bool ok_vae = vae.decode(latent.data(), req.height / 16, req.width / 16, rgba, out_w, out_h, &dms);
+        res.vae_ms += dms;
+        res.peak_vram_gib = std::max(res.peak_vram_gib, img_eng->vram_used_gib);
+        vae.destroy();
+        teardown_vulkan_engine(*img_eng);
+        res.leak_gib = std::max(res.leak_gib, std::fabs(img_eng->vram_used_gib));
+        if (!ok_vae) { res.error = "Qwen21Vae decode failed"; return res; }
+        res.png_bytes = qwen21_encode_png_rgba(out_w, out_h, rgba.data(), req.rgba);
+        if (res.png_bytes.empty()) { res.error = "PNG encoding failed"; return res; }
+    }
+
+    res.n_txt = n_cond_txt;
+    res.n_uncond_txt = n_uncond_txt;
+    res.total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
+    res.ok = true;
+    return res;
+#endif
+}
+
 static inline ZImageResult run_z_image_pipeline(const ZImageRequest& req) {
+    if (is_qwen21_dit_gguf(req.dit_path)) { // [v2.1-qwen-image] auto-detect Qwen-Image-2.1
+        return run_qwen21_pipeline(req);
+    }
     ZImageResult res;
     auto wall0 = std::chrono::steady_clock::now();
     if (req.dit_path.empty() || req.vae_path.empty() || req.te_path.empty()) {
@@ -1707,11 +1935,32 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     ireq.width = w; ireq.height = h;
                 }
             }
-            parse_json_int_field(body_str, "steps", ireq.steps);
+            if (parse_json_int_field(body_str, "steps", ireq.steps)) ireq.steps_explicit = true;
             double sh_d = 3.0;
-            if (parse_json_double_field(body_str, "shift", sh_d)) ireq.shift = (float)sh_d;
+            if (parse_json_double_field(body_str, "shift", sh_d)) { ireq.shift = (float)sh_d; ireq.shift_explicit = true; }
             double sd_d = 42.0;
             if (parse_json_double_field(body_str, "seed", sd_d)) ireq.seed = (uint64_t)(sd_d >= 0.0 ? sd_d : 42.0);
+            // [v2.1-qwen-image] Optional Qwen-Image-2.1 request parameters
+            parse_json_string_field(body_str, "negative_prompt", ireq.neg_prompt);
+            if (ireq.neg_prompt.empty()) parse_json_string_field(body_str, "neg_prompt", ireq.neg_prompt);
+            double cfg_d = -1.0;
+            if (parse_json_double_field(body_str, "cfg_scale", cfg_d) || parse_json_double_field(body_str, "cfg", cfg_d))
+                ireq.cfg = (float)cfg_d;
+            double st_d = 0.75;
+            if (parse_json_double_field(body_str, "strength", st_d)) ireq.strength = (float)st_d;
+            parse_json_bool_field(body_str, "rgba", ireq.rgba);
+            bool no_pc = false;
+            if (parse_json_bool_field(body_str, "no_prefix_cache", no_pc) && no_pc) ireq.use_prefix_cache = false;
+            bool pc_en = true;
+            if (parse_json_bool_field(body_str, "prefix_cache", pc_en)) ireq.use_prefix_cache = pc_en;
+            parse_json_string_field(body_str, "mmproj", ireq.mmproj_path);
+            if (ireq.mmproj_path.empty()) ireq.mmproj_path = cfg.mmproj_path;
+            parse_json_string_array_field(body_str, "ref_images", ireq.ref_paths, 4);
+            if (ireq.ref_paths.empty()) {
+                std::string single_ref;
+                if (parse_json_string_field(body_str, "ref", single_ref) && !single_ref.empty())
+                    ireq.ref_paths.push_back(single_ref);
+            }
             std::lock_guard<std::mutex> lk(gpu_mu);
             ZImageResult ires = run_z_image_pipeline(ireq);
             if (!ires.ok) {

@@ -704,6 +704,7 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
     if (arch == "qwen35moe")      C.model_type = "qwen3_5_moe";
     else if (arch == "qwen35")    C.model_type = "qwen3_5";
     else if (arch == "qwen3moe")  C.model_type = "qwen3_moe";
+    else if (arch == "qwen3vl")   C.model_type = "qwen3"; // [v2.1-qwen-image] text-only Qwen3-VL TE matches Qwen3
     else if (arch == "glm4moe")   C.model_type = "glm4_moe";
     else                          C.model_type = arch;
 
