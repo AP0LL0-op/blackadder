@@ -66,6 +66,151 @@
         fflush(stdout);
     }
 
+    // Zero-alloc, full-G (no Geff=16 head truncation!) exact AVX2+F16C KV-Vault page selector.
+    // Reuses caller-local scratch vectors across layers/tokens and avoids partial_sort O(np log K) overhead.
+    uint32_t kv_vault_select_and_stage_fast(int li, const float* q_rot, uint32_t n_q, uint64_t& changed_mask) {
+        changed_mask = 0ULL;
+        int vi = (li >= 0 && li < (int)kv_vault.layer_to_vault.size()) ? kv_vault.layer_to_vault[li] : -1;
+        if (vi < 0) return 0u;
+        auto& vl = kv_vault.layers[vi];
+        const uint32_t np = (uint32_t)vl.pages.size();
+        if (np == 0u) return 0u;
+
+        const uint32_t ps = kv_vault.page_size;
+        const uint32_t K = std::min(kv_vault.recall_top_k, np);
+        const uint32_t D = vl.head_dim;
+        const uint32_t G = n_q / std::max(1u, vl.n_kv);
+        const uint32_t ng = D >> 5u;
+        const uint32_t s4s = vl.s4_stride;
+        const uint32_t s2s = vl.s2_stride;
+        const uint32_t out_toks = K * ps;
+        const bool use_v2 = (kv_vault.v_bits == 2u);
+        uint32_t* stg_k = (uint32_t*)kv_vault.b_stg_k.mapped;
+        uint32_t* stg_v = (uint32_t*)kv_vault.b_stg_v.mapped;
+
+        if (K == np) {
+            return kv_vault.select_and_stage_recall(pool, li, q_rot, n_q, changed_mask);
+        }
+
+        struct Scratch {
+            std::vector<float> q_local, qs, qb, page_scores;
+            std::vector<int8_t> qx;
+            std::vector<std::pair<float, int>> sc_buf;
+            std::vector<int> picked;
+        };
+        thread_local Scratch sc;
+        const size_t q_floats = (size_t)n_q * D;
+        const size_t q_groups = (size_t)n_q * ng;
+        if (sc.q_local.size() < q_floats) sc.q_local.resize(q_floats);
+        if (sc.qx.size() < q_floats)      sc.qx.resize(q_floats);
+        if (sc.qs.size() < q_groups)      sc.qs.resize(q_groups);
+        if (sc.qb.size() < q_groups)      sc.qb.resize(q_groups);
+        std::memcpy(sc.q_local.data(), q_rot, q_floats * sizeof(float));
+        for (uint32_t qh = 0; qh < n_q; ++qh) {
+            KvVault::quant_q_for_s4_kv(sc.q_local.data() + (size_t)qh * D, D,
+                                       sc.qx.data() + (size_t)qh * D,
+                                       sc.qs.data() + (size_t)qh * ng,
+                                       sc.qb.data() + (size_t)qh * ng);
+        }
+
+        const uint32_t total_hp = vl.n_kv * np;
+        if (sc.page_scores.size() < total_hp) sc.page_scores.resize(total_hp);
+        if (sc.sc_buf.size() < np)            sc.sc_buf.resize(np);
+        if (sc.picked.size() < K)             sc.picked.resize(K);
+
+        auto score_range = [&](uint32_t hp0, uint32_t hp1) {
+            for (uint32_t hp = hp0; hp < hp1; ++hp) {
+                uint32_t h = hp / np;
+                uint32_t p = hp - h * np;
+                const int8_t* qx_h = sc.qx.data() + (size_t)(h * G) * D;
+                const float*  qs_h = sc.qs.data() + (size_t)(h * G) * ng;
+                const float*  qb_h = sc.qb.data() + (size_t)(h * G) * ng;
+                const float*  qf_h = sc.q_local.data() + (size_t)(h * G) * D;
+                const uint32_t* pk = vl.pages[p].k_s4.data() + (size_t)h * ps * s4s;
+                float best_tok = -1e30f;
+                for (uint32_t t = 0; t < ps; ++t) {
+                    const uint32_t* tok_k = pk + (size_t)t * s4s;
+                    float sc_t = -1e30f;
+                    for (uint32_t g0 = 0; g0 < G; g0 += 16u) {
+                        uint32_t gc = std::min<uint32_t>(16u, G - g0);
+                        float sg = KvVault::max_g_dot_k_s4(tok_k, D, gc,
+                                                           qx_h + (size_t)g0 * D,
+                                                           qs_h + (size_t)g0 * ng,
+                                                           qb_h + (size_t)g0 * ng,
+                                                           qf_h + (size_t)g0 * D);
+                        if (sg > sc_t) sc_t = sg;
+                    }
+                    if (sc_t > best_tok) best_tok = sc_t;
+                }
+                sc.page_scores[hp] = best_tok;
+            }
+        };
+
+        if (pool.n_threads <= 1 || (uint64_t)total_hp * ps <= 4096ULL) {
+            score_range(0u, total_hp);
+        } else {
+            pool.run([&](int tid, int nt) {
+                uint32_t hp0 = (uint32_t)(((uint64_t)tid * total_hp) / (uint64_t)nt);
+                uint32_t hp1 = (uint32_t)(((uint64_t)(tid + 1) * total_hp) / (uint64_t)nt);
+                if (hp0 < hp1) score_range(hp0, hp1);
+            });
+        }
+
+        int debug_picked_h0[6]{};
+        uint32_t debug_n = 0u;
+        float debug_top_score_h0 = -1e30f;
+
+        for (uint32_t h = 0; h < vl.n_kv; ++h) {
+            const float* h_sc = sc.page_scores.data() + (size_t)h * np;
+            for (uint32_t p = 0; p < np; ++p) sc.sc_buf[p] = {h_sc[p], (int)p};
+            std::nth_element(sc.sc_buf.begin(), sc.sc_buf.begin() + K, sc.sc_buf.begin() + np,
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            if (kv_vault.debug_recall && h == 0u) {
+                std::sort(sc.sc_buf.begin(), sc.sc_buf.begin() + K,
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                debug_top_score_h0 = sc.sc_buf[0].first;
+                debug_n = std::min<uint32_t>(K, 6u);
+                for (uint32_t i = 0; i < debug_n; ++i) debug_picked_h0[i] = sc.sc_buf[i].second;
+            }
+            for (uint32_t k = 0; k < K; ++k) sc.picked[k] = sc.sc_buf[k].second;
+            std::sort(sc.picked.begin(), sc.picked.begin() + K);
+
+            auto& last_h = vl.last_recalled[h];
+            if (kv_vault.recalled_len == out_toks && last_h.size() == K &&
+                std::memcmp(last_h.data(), sc.picked.data(), (size_t)K * sizeof(int)) == 0) {
+                continue;
+            }
+            if (h < 64u) changed_mask |= (1ULL << h);
+            last_h.assign(sc.picked.begin(), sc.picked.begin() + K);
+            uint32_t* dst_hk = stg_k + (size_t)h * out_toks * s4s;
+            uint32_t* dst_hv = stg_v + (size_t)h * out_toks * s4s;
+            for (uint32_t k = 0; k < K; ++k) {
+                const auto& pg = vl.pages[sc.picked[k]];
+                const uint32_t* src_k = pg.k_s4.data() + (size_t)h * ps * s4s;
+                std::memcpy(dst_hk + (size_t)(k * ps) * s4s, src_k, (size_t)ps * s4s * sizeof(uint32_t));
+                if (!use_v2) {
+                    const uint32_t* src_v = pg.v_s4.data() + (size_t)h * ps * s4s;
+                    std::memcpy(dst_hv + (size_t)(k * ps) * s4s, src_v, (size_t)ps * s4s * sizeof(uint32_t));
+                } else {
+                    const uint32_t* src_v = pg.v_s2.data() + (size_t)h * ps * s2s;
+                    for (uint32_t t = 0; t < ps; ++t)
+                        KvVault::dequant_s2_to_s4(src_v + (size_t)t * s2s, D, dst_hv + (size_t)(k * ps + t) * s4s);
+                }
+            }
+        }
+
+        if (kv_vault.debug_recall && kv_vault.fresh_decode_tokens < 4u &&
+            (vi == 0 || vi == (int)kv_vault.layers.size() / 2 || vi == (int)kv_vault.layers.size() - 1)) {
+            printf("[KV-VAULT DBG L%d tok=%u G=%u] np=%u top_score=%.2f top6_pos=[",
+                   li, kv_vault.fresh_decode_tokens, G, np, debug_top_score_h0);
+            for (uint32_t i = 0; i < debug_n; ++i)
+                printf("%s%u", i ? "," : "", vl.pages[debug_picked_h0[i]].pos_start);
+            printf("] chg=0x%llx\n", (unsigned long long)changed_mask);
+            fflush(stdout);
+        }
+        return out_toks;
+    }
+
     // Called during step() right after p_attn Phase 0 writes q_rot & current K/V.
     // Returns recalled token count staged at [kv_vault.hot_limit .. kv_vault.hot_limit + rlen - 1].
     uint32_t kv_vault_recall_for_layer(int li, uint32_t n_q, uint32_t head_dim, bool do_refresh) {
@@ -86,7 +231,7 @@
         auto tr1 = std::chrono::steady_clock::now();
 
         uint64_t changed_mask = 0ULL;
-        uint32_t rlen = kv_vault.select_and_stage_recall(pool, li, (const float*)kv_vault.b_q_rb.mapped, n_q, changed_mask);
+        uint32_t rlen = kv_vault_select_and_stage_fast(li, (const float*)kv_vault.b_q_rb.mapped, n_q, changed_mask);
         auto tr2 = std::chrono::steady_clock::now();
 
         begin_cmd();

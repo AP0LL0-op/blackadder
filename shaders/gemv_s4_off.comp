@@ -51,110 +51,73 @@ void main() {
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
     bool ok0 = (row0 < pc.M), ok1 = (row1 < pc.M), ok2 = (row2 < pc.M), ok3 = (row3 < pc.M);
 
-    // K % 2048 == 0 (num_groups % 64 == 0, e.g. 2048/4096/6144/8192/12288) hits RDNA2 L2/DRAM set-conflict cliffs.
+    // K % 2048 == 0 (num_groups % 64 == 0, e.g. 2048/4096/6144/8192/12288/16384) hits RDNA2 L2/DRAM set-conflict cliffs.
     // Subgroup-uniform 32-group (512B) warp phase rotation stays 100% coalesced & bijective (1.46x-3.35x faster!).
-    if (num_groups >= 64u && (num_groups & 63u) == 0u) {
-        uint wid_g  = gl_WorkGroupID.x * 2u + gl_SubgroupID;
-        uint mask_w = (num_groups >= 256u) ? 7u : ((num_groups >= 128u) ? 3u : 1u);
-        uint p_off  = (wid_g & mask_w) * 32u;
-        for (uint g0 = lane; g0 < num_groups; g0 += 32u) {
-            uint g = g0 + p_off;
-            if (g >= num_groups) g -= num_groups;
-            uint xb = pc.x_off_v4 + (g << 3);
+    bool is_p64 = (num_groups >= 64u) && ((num_groups & 63u) == 0u);
+    uint wid_g  = gl_WorkGroupID.x * 2u + gl_SubgroupID;
+    uint mask_w = (num_groups >= 512u) ? 15u : ((num_groups >= 256u) ? 7u : ((num_groups >= 128u) ? 3u : 1u));
+    uint p_off  = is_p64 ? ((wid_g & mask_w) * 32u) : 0u;
+
+    // Quarter-stream x_v4 (x0, x1 at a time = 8 VGPRs instead of 32!) for higher Wave32 occupancy,
+    // issuing all 4 weight loads upfront and late-loading scales during .y/.z to hide latency at lower VGPR peak.
+    for (uint g0 = lane; g0 < num_groups; g0 += 32u) {
+        uint g = g0 + p_off;
+        if (is_p64 && g >= num_groups) g -= num_groups;
+        uint xb = pc.x_off_v4 + (g << 3);
+
+        uvec4 q0 = ok0 ? w_u4[qb0 + g] : uvec4(0u);
+        uvec4 q1 = ok1 ? w_u4[qb1 + g] : uvec4(0u);
+        uvec4 q2 = ok2 ? w_u4[qb2 + g] : uvec4(0u);
+        uvec4 q3 = ok3 ? w_u4[qb3 + g] : uvec4(0u);
+
+        uint s_w  = g >> 3u;
+        bool s_hi = (g & 4u) != 0u;
+
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        float xsum = 0.0;
+
+        {
             vec4 x0 = x_v4[xb + 0u]; vec4 x1 = x_v4[xb + 1u];
-            vec4 x2 = x_v4[xb + 2u]; vec4 x3 = x_v4[xb + 3u];
-            vec4 x4 = x_v4[xb + 4u]; vec4 x5 = x_v4[xb + 5u];
-            vec4 x6 = x_v4[xb + 6u]; vec4 x7 = x_v4[xb + 7u];
-            vec4 xs4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
-            float xbias = -1032.0 * ((xs4.x + xs4.y) + (xs4.z + xs4.w));
-
-            uint s_idx = g >> 2u;
-            uint s_w   = s_idx >> 1u;
-            bool s_hi  = (s_idx & 1u) != 0u;
-
-            uvec4 q0 = ok0 ? w_u4[qb0 + g] : uvec4(0u);
-            uvec4 q1 = ok1 ? w_u4[qb1 + g] : uvec4(0u);
-            uvec4 q2 = ok2 ? w_u4[qb2 + g] : uvec4(0u);
-            uvec4 q3 = ok3 ? w_u4[qb3 + g] : uvec4(0u);
-            uint sw0 = ok0 ? w_s16[sb0 + s_w] : 0u;
-            uint sw1 = ok1 ? w_s16[sb1 + s_w] : 0u;
-            uint sw2 = ok2 ? w_s16[sb2 + s_w] : 0u;
-            uint sw3 = ok3 ? w_s16[sb3 + s_w] : 0u;
-
-            if (ok0) {
-                float d0 = dot8_raw(q0.x, x0, x1) + dot8_raw(q0.y, x2, x3)
-                         + dot8_raw(q0.z, x4, x5) + dot8_raw(q0.w, x6, x7) + xbias;
-                vec2 sp0 = unpackHalf2x16(sw0);
-                acc0 = fma(d0, s_hi ? sp0.y : sp0.x, acc0);
-            }
-            if (ok1) {
-                float d1 = dot8_raw(q1.x, x0, x1) + dot8_raw(q1.y, x2, x3)
-                         + dot8_raw(q1.z, x4, x5) + dot8_raw(q1.w, x6, x7) + xbias;
-                vec2 sp1 = unpackHalf2x16(sw1);
-                acc1 = fma(d1, s_hi ? sp1.y : sp1.x, acc1);
-            }
-            if (ok2) {
-                float d2 = dot8_raw(q2.x, x0, x1) + dot8_raw(q2.y, x2, x3)
-                         + dot8_raw(q2.z, x4, x5) + dot8_raw(q2.w, x6, x7) + xbias;
-                vec2 sp2 = unpackHalf2x16(sw2);
-                acc2 = fma(d2, s_hi ? sp2.y : sp2.x, acc2);
-            }
-            if (ok3) {
-                float d3 = dot8_raw(q3.x, x0, x1) + dot8_raw(q3.y, x2, x3)
-                         + dot8_raw(q3.z, x4, x5) + dot8_raw(q3.w, x6, x7) + xbias;
-                vec2 sp3 = unpackHalf2x16(sw3);
-                acc3 = fma(d3, s_hi ? sp3.y : sp3.x, acc3);
-            }
+            xsum += ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+            if (ok0) d0 += dot8_raw(q0.x, x0, x1);
+            if (ok1) d1 += dot8_raw(q1.x, x0, x1);
+            if (ok2) d2 += dot8_raw(q2.x, x0, x1);
+            if (ok3) d3 += dot8_raw(q3.x, x0, x1);
         }
-    } else {
-        for (uint g = lane; g < num_groups; g += 32u) {
-            uint xb = pc.x_off_v4 + (g << 3);
-            vec4 x0 = x_v4[xb + 0u]; vec4 x1 = x_v4[xb + 1u];
+        uint sw0 = ok0 ? w_s16[sb0 + s_w] : 0u;
+        uint sw1 = ok1 ? w_s16[sb1 + s_w] : 0u;
+        uint sw2 = ok2 ? w_s16[sb2 + s_w] : 0u;
+        uint sw3 = ok3 ? w_s16[sb3 + s_w] : 0u;
+        {
             vec4 x2 = x_v4[xb + 2u]; vec4 x3 = x_v4[xb + 3u];
-            vec4 x4 = x_v4[xb + 4u]; vec4 x5 = x_v4[xb + 5u];
-            vec4 x6 = x_v4[xb + 6u]; vec4 x7 = x_v4[xb + 7u];
-            vec4 xs4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
-            float xbias = -1032.0 * ((xs4.x + xs4.y) + (xs4.z + xs4.w));
-
-            uint s_idx = g >> 2u;
-            uint s_w   = s_idx >> 1u;
-            bool s_hi  = (s_idx & 1u) != 0u;
-
-            // Issue all 4 weight & scale loads in parallel upfront (4x Memory-Level Parallelism!)
-            uvec4 q0 = ok0 ? w_u4[qb0 + g] : uvec4(0u);
-            uvec4 q1 = ok1 ? w_u4[qb1 + g] : uvec4(0u);
-            uvec4 q2 = ok2 ? w_u4[qb2 + g] : uvec4(0u);
-            uvec4 q3 = ok3 ? w_u4[qb3 + g] : uvec4(0u);
-            uint sw0 = ok0 ? w_s16[sb0 + s_w] : 0u;
-            uint sw1 = ok1 ? w_s16[sb1 + s_w] : 0u;
-            uint sw2 = ok2 ? w_s16[sb2 + s_w] : 0u;
-            uint sw3 = ok3 ? w_s16[sb3 + s_w] : 0u;
-
-            if (ok0) {
-                float d0 = dot8_raw(q0.x, x0, x1) + dot8_raw(q0.y, x2, x3)
-                         + dot8_raw(q0.z, x4, x5) + dot8_raw(q0.w, x6, x7) + xbias;
-                vec2 sp0 = unpackHalf2x16(sw0);
-                acc0 = fma(d0, s_hi ? sp0.y : sp0.x, acc0);
-            }
-            if (ok1) {
-                float d1 = dot8_raw(q1.x, x0, x1) + dot8_raw(q1.y, x2, x3)
-                         + dot8_raw(q1.z, x4, x5) + dot8_raw(q1.w, x6, x7) + xbias;
-                vec2 sp1 = unpackHalf2x16(sw1);
-                acc1 = fma(d1, s_hi ? sp1.y : sp1.x, acc1);
-            }
-            if (ok2) {
-                float d2 = dot8_raw(q2.x, x0, x1) + dot8_raw(q2.y, x2, x3)
-                         + dot8_raw(q2.z, x4, x5) + dot8_raw(q2.w, x6, x7) + xbias;
-                vec2 sp2 = unpackHalf2x16(sw2);
-                acc2 = fma(d2, s_hi ? sp2.y : sp2.x, acc2);
-            }
-            if (ok3) {
-                float d3 = dot8_raw(q3.x, x0, x1) + dot8_raw(q3.y, x2, x3)
-                         + dot8_raw(q3.z, x4, x5) + dot8_raw(q3.w, x6, x7) + xbias;
-                vec2 sp3 = unpackHalf2x16(sw3);
-                acc3 = fma(d3, s_hi ? sp3.y : sp3.x, acc3);
-            }
+            xsum += ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w));
+            if (ok0) d0 += dot8_raw(q0.y, x2, x3);
+            if (ok1) d1 += dot8_raw(q1.y, x2, x3);
+            if (ok2) d2 += dot8_raw(q2.y, x2, x3);
+            if (ok3) d3 += dot8_raw(q3.y, x2, x3);
         }
+        {
+            vec4 x4 = x_v4[xb + 4u]; vec4 x5 = x_v4[xb + 5u];
+            xsum += ((x4.x + x4.y) + (x4.z + x4.w)) + ((x5.x + x5.y) + (x5.z + x5.w));
+            if (ok0) d0 += dot8_raw(q0.z, x4, x5);
+            if (ok1) d1 += dot8_raw(q1.z, x4, x5);
+            if (ok2) d2 += dot8_raw(q2.z, x4, x5);
+            if (ok3) d3 += dot8_raw(q3.z, x4, x5);
+        }
+        {
+            vec4 x6 = x_v4[xb + 6u]; vec4 x7 = x_v4[xb + 7u];
+            xsum += ((x6.x + x6.y) + (x6.z + x6.w)) + ((x7.x + x7.y) + (x7.z + x7.w));
+            if (ok0) d0 += dot8_raw(q0.w, x6, x7);
+            if (ok1) d1 += dot8_raw(q1.w, x6, x7);
+            if (ok2) d2 += dot8_raw(q2.w, x6, x7);
+            if (ok3) d3 += dot8_raw(q3.w, x6, x7);
+        }
+
+        float xbias = -1032.0 * xsum;
+        if (ok0) { vec2 sp = unpackHalf2x16(sw0); acc0 = fma(d0 + xbias, s_hi ? sp.y : sp.x, acc0); }
+        if (ok1) { vec2 sp = unpackHalf2x16(sw1); acc1 = fma(d1 + xbias, s_hi ? sp.y : sp.x, acc1); }
+        if (ok2) { vec2 sp = unpackHalf2x16(sw2); acc2 = fma(d2 + xbias, s_hi ? sp.y : sp.x, acc2); }
+        if (ok3) { vec2 sp = unpackHalf2x16(sw3); acc3 = fma(d3 + xbias, s_hi ? sp.y : sp.x, acc3); }
     }
 
     acc0 = subgroupAdd(acc0) * pc.scale_out;
