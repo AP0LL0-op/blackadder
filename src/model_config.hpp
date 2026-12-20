@@ -56,6 +56,40 @@ struct ModelConfig {
     int full_attention_interval = 1;
     int lin_nk = 0, lin_nv = 0, lin_kd = 128, lin_vd = 128, lin_conv = 4;
     int n_lin_layers = 0, n_full_layers = 0;
+
+    // Qwen4-exp (NextN/MTP clamp, M-RoPE, Hyper-Connections, Sparse Indexer, PLE)
+    int total_block_count = 0;
+    int nextn_predict_layers = 0;
+    bool has_mrope = false;
+    int mrope_sections[4] = {0, 0, 0, 0};
+    bool has_hc = false;
+    int n_hc = 0;
+    int hc_low_rank = 0;
+    int hc_width() const { return (has_hc && n_hc > 0) ? (n_hc * hidden_size) : hidden_size; }
+    bool has_sparse_indexer = false;
+    int indexer_head_count = 0;
+    int indexer_key_length = 0;
+    int indexer_top_k = 0;
+    int indexer_compress_ratio = 0;
+    bool has_ple = false;
+    int ple_dim = 0;
+    int ple_ngram_size = 0;
+    int ple_heads_per_ngram = 0;
+    int ple_num_heads = 0;
+    int ple_conv_kernel = 0;
+    int ple_eos_token_id = -1;
+    std::vector<int> ple_layers;
+    std::vector<uint64_t> ple_layer_multipliers;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<uint64_t> ple_head_vocab_sizes;
+    int pad_token_id = -1;
+    int image_token_id = -1;
+    bool is_ple_layer(int li) const {
+        if (!has_ple) return false;
+        for (int pl : ple_layers) if (pl == li) return true;
+        return false;
+    }
+
     // Mixture-of-Experts fields (Qwen3.5-35B-A3B, Qwen3-30B-A3B, GLM-4.5-Air, Mixtral, etc.)
     bool is_moe = false;
     int num_experts = 0;
