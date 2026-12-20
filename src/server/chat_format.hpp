@@ -461,14 +461,16 @@ static std::string trim_ws(const std::string& x) {
 
 static std::string strip_think_block(const std::string& x) {
     std::string cur = x;
-    // Muse-Glimmer user transition or Pliny/LoRA bare assistant transition (take last)
+    // Muse-Glimmer user transition or Pliny/LoRA bare assistant transition (take whichever occurs last)
+    size_t best_end = std::string::npos;
     for (const char* marker : {"<|start|>assistant to=user<|message|>", "<|start|>assistant<|message|>"}) {
         size_t p = cur.rfind(marker);
         if (p != std::string::npos) {
-            cur = cur.substr(p + std::strlen(marker));
-            break;
+            size_t endp = p + std::strlen(marker);
+            if (best_end == std::string::npos || endp > best_end) best_end = endp;
         }
     }
+    if (best_end != std::string::npos) cur = cur.substr(best_end);
     size_t p_q = cur.rfind("</think>");
     if (p_q != std::string::npos) return trim_ws(cur.substr(p_q + 8));
     size_t p_g = cur.rfind("<channel|>");

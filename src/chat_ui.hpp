@@ -668,17 +668,21 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
       const idxGOpen = rest.indexOf('<|channel>thought', pos);
       const idxGClose = rest.indexOf('<channel|>', pos);
 
-      // Bare closing tag (prompt pre-filled <think> or <|channel>thought)
+      // Bare closing tag (prompt pre-filled <think> or <|channel>thought) ONLY at start (pos === 0)
       const firstOpen = Math.min(idxQOpen >= 0 ? idxQOpen : Infinity, idxGOpen >= 0 ? idxGOpen : Infinity);
       const firstClose = Math.min(idxQClose >= 0 ? idxQClose : Infinity, idxGClose >= 0 ? idxGClose : Infinity);
-      if (firstClose < firstOpen && firstClose !== Infinity) {
-        const isG = (idxGClose === firstClose);
-        const tagLen = isG ? 10 : 8;
-        const pre = (ansBuf + rest.slice(pos, firstClose)).trim();
-        if (pre) drawers.push({ kind: 'thought', label: 'Thought', text: pre, live: false });
-        ansBuf = '';
-        pos = firstClose + tagLen;
-        continue;
+      if (pos === 0 && firstClose < firstOpen && firstClose !== Infinity) {
+        const preRaw = rest.slice(0, firstClose);
+        const tickCount = (preRaw.match(/`/g) || []).length;
+        if (tickCount % 2 === 0) {
+          const isG = (idxGClose === firstClose);
+          const tagLen = isG ? 10 : 8;
+          const pre = preRaw.trim();
+          if (pre) drawers.push({ kind: 'thought', label: 'Thought', text: pre, live: false });
+          ansBuf = '';
+          pos = firstClose + tagLen;
+          continue;
+        }
       }
       if (firstOpen === Infinity) {
         ansBuf += rest.slice(pos);
@@ -947,22 +951,33 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     return out;
   }
 
+  function formatEmphasis(e) {
+    // Runs strictly over escaped non-link text (never mutates generated <a href="..."> tags)
+    let o = e.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    o = o.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    o = o.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    o = o.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
+    return o;
+  }
+
   function renderInlineNonCode(seg) {
     // Escape ALL characters first — zero raw HTML can ever survive!
-    let e = escHtml(seg);
-    // Links [label](url) — inspect unescaped URL scheme safely before restoring escaped href
-    e = e.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, lbl, urlEsc) => {
+    const e = escHtml(seg);
+    const linkRe = /\[([^\]]+)\]\(([^)\s]+)\)/g;
+    let out = '', last = 0, m;
+    while ((m = linkRe.exec(e)) !== null) {
+      out += formatEmphasis(e.slice(last, m.index));
+      const lbl = formatEmphasis(m[1]);
+      const urlEsc = m[2];
       const urlRaw = urlEsc.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
       const ok = safeUrl(urlRaw);
-      if (!ok) return lbl + ' (' + urlEsc + ')';
-      return '<a href="' + escHtml(ok) + '" target="_blank" rel="noopener noreferrer nofollow">' + lbl + '</a>';
-    });
-    // Bold, Italic, Strikethrough (safe: runs strictly over escaped text + our own tags)
-    e = e.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    e = e.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-    e = e.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-    e = e.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
-    return e;
+      out += ok
+        ? ('<a href="' + escHtml(ok) + '" target="_blank" rel="noopener noreferrer nofollow">' + lbl + '</a>')
+        : (lbl + ' (' + urlEsc + ')');
+      last = linkRe.lastIndex;
+    }
+    out += formatEmphasis(e.slice(last));
+    return out;
   }
 
   function splitTableRow(line) {

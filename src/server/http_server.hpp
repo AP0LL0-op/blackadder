@@ -424,7 +424,11 @@ static std::string make_display_name(const std::string& spec, const fs::path& mo
 // Exhaustive Vulkan + draft teardown before destroying unique_ptr<DenseVulkanEngine> (zero VRAM/FD leak on hot switch).
 // Note: intentionally skips shallow alias copies (p_s0_*, p_s1_*, p_b0_*, p_b1_*, p_s0_eg/eu/ed, p_s1_eg/eu/ed).
 static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
-    if (!eng.dev) return;
+    if (!eng.dev) {
+        if (eng.instance) { vkDestroyInstance(eng.instance, nullptr); eng.instance = VK_NULL_HANDLE; }
+        eng.vram_used_gib = 0.0;
+        return;
+    }
     vkDeviceWaitIdle(eng.dev);
 
     // 1. Optional Gemma-4-E2B speculative drafter (separate VkBuf/VkPipe wrappers + mmap shard)
@@ -932,12 +936,26 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 while (p < raw.size()) {
                     size_t crlf = raw.find("\r\n", p);
                     if (crlf == std::string::npos) break;
-                    size_t csz = std::strtoull(raw.substr(p, crlf - p).c_str(), nullptr, 16);
+                    std::string sz_tok = raw.substr(p, crlf - p);
+                    size_t semi = sz_tok.find(';');
+                    if (semi != std::string::npos) sz_tok.resize(semi);
+                    while (!sz_tok.empty() && (sz_tok.front() == ' ' || sz_tok.front() == '\t')) sz_tok.erase(sz_tok.begin());
+                    if (sz_tok.empty() || !std::isxdigit((unsigned char)sz_tok[0])) break;
+                    errno = 0;
+                    char* sz_end = nullptr;
+                    unsigned long long csz = std::strtoull(sz_tok.c_str(), &sz_end, 16);
+                    if (errno == ERANGE || sz_end == sz_tok.c_str()) { body_too_large = true; break; }
                     p = crlf + 2;
                     if (csz == 0) break;
-                    if (body_str.size() + csz > ORO_MAX_BODY_BYTES) { body_too_large = true; break; }
-                    if (p + csz <= raw.size()) body_str.append(raw, p, csz);
-                    p += csz + 2;
+                    if (csz > ORO_MAX_BODY_BYTES || body_str.size() > ORO_MAX_BODY_BYTES - (size_t)csz) {
+                        body_too_large = true;
+                        break;
+                    }
+                    if (raw.size() - p < (size_t)csz) break;
+                    body_str.append(raw, p, (size_t)csz);
+                    p += (size_t)csz;
+                    if (raw.size() - p < 2) break;
+                    p += 2;
                 }
             } else {
                 body_str = req.substr(hdr_end + 4);
