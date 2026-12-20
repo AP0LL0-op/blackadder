@@ -131,7 +131,49 @@ int main(int argc, char** argv) {
 
     std::string subcmd = (argc >= 2) ? std::string(argv[1]) : "";
     bool is_decide_cmd = (subcmd == "decide");
-    bool has_subcmd = (subcmd == "run" || is_decide_cmd);
+    bool is_imagine_cmd = (subcmd == "imagine"); // [v2.0-image]
+    bool has_subcmd = (subcmd == "run" || is_decide_cmd || is_imagine_cmd);
+    if (is_imagine_cmd) { // [v2.0-image]
+        ZImageRequest ireq;
+        std::string out_path = "out.png";
+        ireq.gpu_idx = cli_gpu_idx;
+        ireq.threads = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--dit" && i + 1 < argc) ireq.dit_path = argv[++i];
+            else if (a == "--vae" && i + 1 < argc) ireq.vae_path = argv[++i];
+            else if (a == "--te" && i + 1 < argc) ireq.te_path = argv[++i];
+            else if (a == "--prompt" && i + 1 < argc) ireq.prompt = argv[++i];
+            else if (a == "--width" && i + 1 < argc) ireq.width = std::atoi(argv[++i]);
+            else if (a == "--height" && i + 1 < argc) ireq.height = std::atoi(argv[++i]);
+            else if (a == "--steps" && i + 1 < argc) ireq.steps = std::atoi(argv[++i]);
+            else if (a == "--seed" && i + 1 < argc) ireq.seed = (uint64_t)std::strtoull(argv[++i], nullptr, 10);
+            else if (a == "--shift" && i + 1 < argc) ireq.shift = std::strtof(argv[++i], nullptr);
+            else if (a == "--lora" && i + 1 < argc) ireq.lora_specs.push_back(argv[++i]);
+            else if ((a == "--threads" || a == "-t") && i + 1 < argc) ireq.threads = std::atoi(argv[++i]);
+            else if (a == "--gpu" && i + 1 < argc) ireq.gpu_idx = std::atoi(argv[++i]);
+            else if (a == "--no-cache") ireq.use_cache = false;
+            else if ((a == "-o" || a == "--output") && i + 1 < argc) out_path = argv[++i];
+        }
+        if (ireq.prompt.empty()) ireq.prompt = "A photorealistic cybernetic black viper coiled around an AMD graphics card on a dark workbench, neon emerald accents, dramatic studio lighting";
+        ZImageResult ires = run_z_image_pipeline(ireq);
+        if (!ires.ok) {
+            fprintf(stderr, "[IMAGINE ERR] %s\n", ires.error.c_str());
+            return 1;
+        }
+        FILE* f = std::fopen(out_path.c_str(), "wb");
+        if (!f || std::fwrite(ires.png_bytes.data(), 1, ires.png_bytes.size(), f) != ires.png_bytes.size()) {
+            if (f) std::fclose(f);
+            fprintf(stderr, "[IMAGINE ERR] Failed writing PNG: %s\n", out_path.c_str());
+            return 1;
+        }
+        std::fclose(f);
+        printf("[IMAGINE] %dx%d steps=%d seed=%llu shift=%.2f | TE=%.1fms (%d tok) | DiT=%.1fms (%.1f ms/step) | VAE=%.1fms | Total=%.2fs | PeakVRAM=%.2f GiB | Leak=%.4f GiB | PNG=%zu B -> %s\n",
+               ireq.width, ireq.height, ireq.steps, (unsigned long long)ireq.seed, ireq.shift,
+               ires.te_ms, ires.n_txt, ires.dit_ms, ires.dit_ms / std::max(1, ireq.steps),
+               ires.vae_ms, ires.total_s, ires.peak_vram_gib, ires.leak_gib, ires.png_bytes.size(), out_path.c_str());
+        return 0;
+    }
     std::string spec;
     int parse_start = has_subcmd ? 2 : 1;
     if (has_subcmd && argc >= 3 && argv[2][0] != '-') {
@@ -151,6 +193,7 @@ int main(int argc, char** argv) {
         printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144]\n", argv[0]);
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
+        printf("  %s imagine --dit <z_image.gguf> --vae <ae.safetensors> --te <qwen3-4b.gguf> --prompt \"...\" [--width 1024] [--height 1024] [--steps 8] [--seed 42] [--shift 3.0] [--lora <p[:s]>] [--gpu <idx>] -o out.png\n", argv[0]);
         return 0;
     }
 
@@ -165,6 +208,7 @@ int main(int argc, char** argv) {
     bool has_cli_reasoning = false;
     bool ngram_spec = (std::getenv("OROCHI_NGRAM_SPEC") != nullptr && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0);
     std::vector<std::string> lora_specs; // [v1.2-platform] repeatable --lora path[:scale]
+    std::string dit_path, vae_path, te_path; // [v2.0-image]
     // [v1.2-mtp] Native NextN/MTP speculative drafting controls (default draft_max=2 + p_min=0.35 on Qwen4 blk.40)
     int  mtp_draft = std::getenv("OROCHI_MTP_DRAFT") ? std::max(0, std::min(DenseVulkanEngine::MAX_MTP_DRAFT, std::atoi(std::getenv("OROCHI_MTP_DRAFT")))) : 2;
     bool no_mtp    = (std::getenv("OROCHI_NO_MTP") != nullptr && std::atoi(std::getenv("OROCHI_NO_MTP")) != 0) || (mtp_draft == 0);
@@ -189,6 +233,9 @@ int main(int argc, char** argv) {
         else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
         else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
         else if (a == "--lora" && i + 1 < argc) lora_specs.push_back(argv[++i]); // [v1.2-platform]
+        else if (a == "--dit" && i + 1 < argc) dit_path = argv[++i]; // [v2.0-image]
+        else if (a == "--vae" && i + 1 < argc) vae_path = argv[++i]; // [v2.0-image]
+        else if (a == "--te" && i + 1 < argc) te_path = argv[++i];   // [v2.0-image]
         else if (a == "--spec") ngram_spec = true;
         else if (a == "--mtp-draft" && i + 1 < argc) { // [v1.2-mtp]
             mtp_draft = std::max(0, std::min(DenseVulkanEngine::MAX_MTP_DRAFT, std::atoi(argv[++i])));
@@ -328,6 +375,9 @@ int main(int argc, char** argv) {
         scfg.lora_specs = lora_specs;   // [v1.2-platform]
         scfg.mtp_draft_max = mtp_draft; // [v1.2-mtp]
         scfg.no_mtp = no_mtp;           // [v1.2-mtp]
+        scfg.dit_path = dit_path;       // [v2.0-image]
+        scfg.vae_path = vae_path;       // [v2.0-image]
+        scfg.te_path  = te_path;        // [v2.0-image]
         scfg.display_name = !alias.empty() ? alias : make_display_name(spec, derive_models_root(spec, models_dir));
         run_http_server_managed(std::move(eng_uptr), std::move(tok_uptr), scfg);
         return 0;

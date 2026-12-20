@@ -1,0 +1,331 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BLACKADDER v2.0 — Native Zero-ROCm Vulkan 1.2 Flux VAE Decoder Shader (ae.safetensors)
+// Forced Wave32 (local_size_x = 128, % 32 == 0), <= 128 VGPRs, 0 spills.
+// NCHW FP32 layout throughout (except mode 4 Flash mid-attention which operates on HWC [HW, C]).
+// Modes:
+//   0: GroupNorm32 (+ optional SiLU if flags & 1)
+//   1: Tiled Conv2D 3x3 (pad=1, stride=1) + bias [+ optional residual buf_aux if flags & 2]
+//   2: Conv2D 1x1 + bias [+ optional residual buf_aux if flags & 2]
+//   3: 2x nearest-neighbor upsample ([C, H, W] -> [C, 2H, 2W])
+//   4: O(1)-memory online-softmax Flash single-head spatial self-attention on HWC [HW, C]
+//   5: NCHW <-> HWC transpose (flags==0: [C, HW]->[HW, C]; flags==1: [HW, C]->[C, HW])
+//   6: Elementwise residual add (buf_out[i] = buf_in[i] + buf_aux[i])
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer BufIn  { float in_f[];  };
+layout(std430, binding = 1) readonly buffer BufW   { float w_f[];   };
+layout(std430, binding = 2) readonly buffer BufB   { float b_f[];   };
+layout(std430, binding = 3) writeonly buffer BufOut { float out_f[]; };
+layout(std430, binding = 4) readonly buffer BufAux { float aux_f[]; };
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  C_in;
+    uint  C_out;
+    uint  H;
+    uint  W;
+    uint  w_off;   // float offset in w_f
+    uint  b_off;   // float offset in b_f
+    uint  aux_off; // float offset in aux_f
+    uint  flags;   // bit0 = SiLU (mode 0), bit1 = +aux residual (mode 1/2), mode 5 direction
+    float eps;     // 1e-6 for GroupNorm32, scale for mode 4
+    uint  H_out;
+    uint  W_out;
+} pc;
+
+shared float s_red[4];
+// Mode 1: 4 input channels x 18x18 spatial tile (5,184 B) + weights 8x4x9 (1,152 B)
+shared float s_in[4][18][18];
+shared float s_wt[8][4][9];
+// Mode 4: 4 keys/values x 512 channels = 2048 floats (8,192 B each -> fits cleanly <= 16 KiB)
+shared float s_kv[4][512];
+
+float silu_f(float x) {
+    return x / (1.0 + exp(-clamp(x, -80.0, 80.0)));
+}
+
+float block_sum(float v, uint tid) {
+    float sg = subgroupAdd(v);
+    uint lane = tid & 31u;
+    uint wid  = tid >> 5u;
+    if (lane == 0u) s_red[wid] = sg;
+    barrier();
+    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // Mode 0: GroupNorm32 (+ optional SiLU), 1 WG per group (gx = 32)
+    if (pc.mode == 0u) {
+        uint g = gl_WorkGroupID.x;
+        if (g >= 32u) return;
+        uint cpg = pc.C_in / 32u;
+        uint hw  = pc.H * pc.W;
+        uint n   = cpg * hw;
+        uint c0  = g * cpg;
+        uint base = c0 * hw;
+
+        float sum = 0.0;
+        for (uint i = tid; i < n; i += 128u) sum += in_f[base + i];
+        float mean = block_sum(sum, tid) / float(n);
+
+        float var = 0.0;
+        for (uint i = tid; i < n; i += 128u) {
+            float d = in_f[base + i] - mean;
+            var += d * d;
+        }
+        float inv = inversesqrt(block_sum(var, tid) / float(n) + pc.eps);
+        bool do_silu = (pc.flags & 1u) != 0u;
+
+        for (uint i = tid; i < n; i += 128u) {
+            uint c = c0 + i / hw;
+            float y = ((in_f[base + i] - mean) * inv) * w_f[pc.w_off + c] + b_f[pc.b_off + c];
+            if (do_silu) y = silu_f(y);
+            out_f[base + i] = y;
+        }
+        return;
+    }
+
+    // Mode 1: Tiled Conv2D 3x3 (pad=1, stride=1, NCHW) + bias [+ optional residual]
+    // Dispatch3D: ((W + 15) / 16, (H + 15) / 16, (C_out + 7) / 8)
+    // 128 threads = (tx=0..7, ty=0..7, tz=0..1): each thread computes 2x2 pixels x 4 output channels!
+    if (pc.mode == 1u) {
+        uint tx = tid & 7u;
+        uint ty = (tid >> 3u) & 7u;
+        uint tz = tid >> 6u; // 0 or 1 -> oc group of 4
+        uint x0 = gl_WorkGroupID.x * 16u;
+        uint y0 = gl_WorkGroupID.y * 16u;
+        uint oc_wg = gl_WorkGroupID.z * 8u;
+        uint oc_base = oc_wg + tz * 4u;
+        uint hw = pc.H * pc.W;
+
+        float acc00[4], acc01[4], acc10[4], acc11[4];
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            float bv = (oc < pc.C_out) ? b_f[pc.b_off + oc] : 0.0;
+            acc00[o] = bv; acc01[o] = bv; acc10[o] = bv; acc11[o] = bv;
+        }
+
+        uint ic_tiles = (pc.C_in + 3u) >> 2u;
+        uint w_c_str = pc.C_in * 9u;
+
+        for (uint ict = 0u; ict < ic_tiles; ++ict) {
+            uint ic0 = ict << 2u;
+            // Cooperatively load 4 x 18 x 18 = 1296 input elements
+            for (uint idx = tid; idx < 1296u; idx += 128u) {
+                uint ic_l = idx / 324u;
+                uint rem  = idx - ic_l * 324u;
+                uint sy   = rem / 18u;
+                uint sx   = rem - sy * 18u;
+                int iy    = int(y0 + sy) - 1;
+                int ix    = int(x0 + sx) - 1;
+                uint ic   = ic0 + ic_l;
+                float val = 0.0;
+                if (ic < pc.C_in && iy >= 0 && iy < int(pc.H) && ix >= 0 && ix < int(pc.W)) {
+                    val = in_f[ic * hw + uint(iy) * pc.W + uint(ix)];
+                }
+                s_in[ic_l][sy][sx] = val;
+            }
+            // Cooperatively load 8 x 4 x 9 = 288 weight elements
+            for (uint idx = tid; idx < 288u; idx += 128u) {
+                uint o_l  = idx / 36u;
+                uint rem  = idx - o_l * 36u;
+                uint ic_l = rem / 9u;
+                uint k    = rem - ic_l * 9u;
+                uint oc   = oc_wg + o_l;
+                uint ic   = ic0 + ic_l;
+                s_wt[o_l][ic_l][k] = (oc < pc.C_out && ic < pc.C_in)
+                    ? w_f[pc.w_off + oc * w_c_str + ic * 9u + k] : 0.0;
+            }
+            barrier();
+
+            uint py = ty * 2u;
+            uint px = tx * 2u;
+            uint o0 = tz * 4u;
+            for (uint ic_l = 0u; ic_l < 4u; ++ic_l) {
+                for (uint ky = 0u; ky < 3u; ++ky) {
+                    for (uint kx = 0u; kx < 3u; ++kx) {
+                        uint k = ky * 3u + kx;
+                        float i00 = s_in[ic_l][py + ky][px + kx];
+                        float i01 = s_in[ic_l][py + ky][px + kx + 1u];
+                        float i10 = s_in[ic_l][py + ky + 1u][px + kx];
+                        float i11 = s_in[ic_l][py + ky + 1u][px + kx + 1u];
+                        for (uint o = 0u; o < 4u; ++o) {
+                            float wv = s_wt[o0 + o][ic_l][k];
+                            acc00[o] = fma(i00, wv, acc00[o]);
+                            acc01[o] = fma(i01, wv, acc01[o]);
+                            acc10[o] = fma(i10, wv, acc10[o]);
+                            acc11[o] = fma(i11, wv, acc11[o]);
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+
+        uint py = y0 + ty * 2u;
+        uint px = x0 + tx * 2u;
+        bool add_res = (pc.flags & 2u) != 0u;
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            if (oc >= pc.C_out) continue;
+            uint ob = oc * hw;
+            if (py < pc.H && px < pc.W) {
+                uint p = ob + py * pc.W + px;
+                out_f[p] = acc00[o] + (add_res ? aux_f[pc.aux_off + p] : 0.0);
+            }
+            if (py < pc.H && px + 1u < pc.W) {
+                uint p = ob + py * pc.W + (px + 1u);
+                out_f[p] = acc01[o] + (add_res ? aux_f[pc.aux_off + p] : 0.0);
+            }
+            if (py + 1u < pc.H && px < pc.W) {
+                uint p = ob + (py + 1u) * pc.W + px;
+                out_f[p] = acc10[o] + (add_res ? aux_f[pc.aux_off + p] : 0.0);
+            }
+            if (py + 1u < pc.H && px + 1u < pc.W) {
+                uint p = ob + (py + 1u) * pc.W + (px + 1u);
+                out_f[p] = acc11[o] + (add_res ? aux_f[pc.aux_off + p] : 0.0);
+            }
+        }
+        return;
+    }
+
+    // Mode 2: Conv2D 1x1 (NCHW) + bias [+ optional residual]
+    // Dispatch2D: ((HW + 127) / 128, (C_out + 3) / 4)
+    if (pc.mode == 2u) {
+        uint hw = pc.H * pc.W;
+        uint p  = gl_WorkGroupID.x * 128u + tid;
+        uint oc0 = gl_WorkGroupID.y * 4u;
+        bool p_ok = (p < hw);
+        float a0 = (oc0 + 0u < pc.C_out) ? b_f[pc.b_off + oc0 + 0u] : 0.0;
+        float a1 = (oc0 + 1u < pc.C_out) ? b_f[pc.b_off + oc0 + 1u] : 0.0;
+        float a2 = (oc0 + 2u < pc.C_out) ? b_f[pc.b_off + oc0 + 2u] : 0.0;
+        float a3 = (oc0 + 3u < pc.C_out) ? b_f[pc.b_off + oc0 + 3u] : 0.0;
+        if (p_ok) {
+            for (uint ic = 0u; ic < pc.C_in; ++ic) {
+                float iv = in_f[ic * hw + p];
+                if (oc0 + 0u < pc.C_out) a0 = fma(iv, w_f[pc.w_off + (oc0 + 0u) * pc.C_in + ic], a0);
+                if (oc0 + 1u < pc.C_out) a1 = fma(iv, w_f[pc.w_off + (oc0 + 1u) * pc.C_in + ic], a1);
+                if (oc0 + 2u < pc.C_out) a2 = fma(iv, w_f[pc.w_off + (oc0 + 2u) * pc.C_in + ic], a2);
+                if (oc0 + 3u < pc.C_out) a3 = fma(iv, w_f[pc.w_off + (oc0 + 3u) * pc.C_in + ic], a3);
+            }
+            bool add_res = (pc.flags & 2u) != 0u;
+            if (oc0 + 0u < pc.C_out) { uint o = (oc0 + 0u) * hw + p; out_f[o] = a0 + (add_res ? aux_f[pc.aux_off + o] : 0.0); }
+            if (oc0 + 1u < pc.C_out) { uint o = (oc0 + 1u) * hw + p; out_f[o] = a1 + (add_res ? aux_f[pc.aux_off + o] : 0.0); }
+            if (oc0 + 2u < pc.C_out) { uint o = (oc0 + 2u) * hw + p; out_f[o] = a2 + (add_res ? aux_f[pc.aux_off + o] : 0.0); }
+            if (oc0 + 3u < pc.C_out) { uint o = (oc0 + 3u) * hw + p; out_f[o] = a3 + (add_res ? aux_f[pc.aux_off + o] : 0.0); }
+        }
+        return;
+    }
+
+    // Mode 3: 2x nearest-neighbor upsample ([C, H, W] -> [C, 2H, 2W])
+    if (pc.mode == 3u) {
+        uint tot = pc.C_in * pc.H_out * pc.W_out;
+        uint idx = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= tot) return;
+        uint hwo = pc.H_out * pc.W_out;
+        uint c   = idx / hwo;
+        uint rem = idx - c * hwo;
+        uint oy  = rem / pc.W_out;
+        uint ox  = rem - oy * pc.W_out;
+        out_f[idx] = in_f[(c * pc.H + (oy >> 1u)) * pc.W + (ox >> 1u)];
+        return;
+    }
+
+    // Mode 4: O(1)-memory online-softmax Flash single-head self-attention (C <= 512, HWC [HW, C])
+    // in_f = Q, w_f = K, b_f = V, out_f = O. Dispatch: ((HW + 3) / 4, 1, 1), 1 Wave32 per query!
+    if (pc.mode == 4u) {
+        uint wid   = tid >> 5u;
+        uint lane  = tid & 31u;
+        uint hw    = pc.H * pc.W;
+        uint C     = pc.C_in;
+        uint qr    = gl_WorkGroupID.x * 4u + wid;
+        bool q_ok  = (qr < hw);
+        uint n_vec = C >> 5u; // up to 16 floats per lane for C=512
+        const float LOG2E = 1.4426950408889634;
+        float sc_log2 = pc.eps * LOG2E;
+
+        float q_reg[16];
+        float o_reg[16];
+        for (uint k = 0u; k < 16u; ++k) {
+            uint d = k * 32u + lane;
+            q_reg[k] = (q_ok && d < C) ? (in_f[qr * C + d] * sc_log2) : 0.0;
+            o_reg[k] = 0.0;
+        }
+        float m_cur = -1e30;
+        float l_cur = 0.0;
+
+        for (uint j0 = 0u; j0 < hw; j0 += 4u) {
+            uint jlim = min(4u, hw - j0);
+            // Cooperatively load K[j0..j0+3] into s_kv (1 row per warp!)
+            uint kr = j0 + wid;
+            if (kr < hw) {
+                for (uint d = lane; d < C; d += 32u) s_kv[wid][d] = w_f[kr * C + d];
+            }
+            barrier();
+            float scores[4];
+            if (q_ok) {
+                for (uint r = 0u; r < jlim; ++r) {
+                    float partial = 0.0;
+                    for (uint k = 0u; k < n_vec; ++k) partial = fma(q_reg[k], s_kv[r][k * 32u + lane], partial);
+                    scores[r] = subgroupAdd(partial);
+                }
+            }
+            barrier();
+            // Load V[j0..j0+3] into s_kv (reuses same 8 KiB LDS!)
+            if (kr < hw) {
+                for (uint d = lane; d < C; d += 32u) s_kv[wid][d] = b_f[kr * C + d];
+            }
+            barrier();
+            if (q_ok) {
+                for (uint r = 0u; r < jlim; ++r) {
+                    float s = scores[r];
+                    float m_new = max(m_cur, s);
+                    float ae = exp2(m_cur - m_new);
+                    float p  = exp2(s - m_new);
+                    for (uint k = 0u; k < n_vec; ++k) o_reg[k] = fma(s_kv[r][k * 32u + lane], p, o_reg[k] * ae);
+                    l_cur = l_cur * ae + p;
+                    m_cur = m_new;
+                }
+            }
+            barrier();
+        }
+        if (q_ok) {
+            float inv_l = (l_cur > 0.0) ? (1.0 / l_cur) : 0.0;
+            for (uint k = 0u; k < n_vec; ++k) out_f[qr * C + k * 32u + lane] = o_reg[k] * inv_l;
+        }
+        return;
+    }
+
+    // Mode 5: NCHW <-> HWC transpose (flags==0: [C, HW]->[HW, C]; flags==1: [HW, C]->[C, HW])
+    if (pc.mode == 5u) {
+        uint hw = pc.H * pc.W;
+        uint tot = pc.C_in * hw;
+        uint idx = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= tot) return;
+        if (pc.flags == 0u) {
+            uint c = idx / hw;
+            uint p = idx - c * hw;
+            out_f[p * pc.C_in + c] = in_f[idx];
+        } else {
+            uint p = idx / pc.C_in;
+            uint c = idx - p * pc.C_in;
+            out_f[c * hw + p] = in_f[idx];
+        }
+        return;
+    }
+
+    // Mode 6: Residual add (out_f[i] = in_f[i] + aux_f[aux_off + i])
+    if (pc.mode == 6u) {
+        uint tot = pc.C_in * pc.H * pc.W;
+        uint idx = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= tot) return;
+        out_f[idx] = in_f[idx] + aux_f[pc.aux_off + idx];
+        return;
+    }
+}
