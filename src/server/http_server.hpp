@@ -2069,7 +2069,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     delta += "}";
                     char tail[384];
                     std::snprintf(tail, sizeof(tail),
-                                  "},\"finish_reason\":null}],\"orochi_tps\":%.2f,\"orochi_tok\":%d,\"orochi_vram_gib\":%.3f,\"orochi_cached_tokens\":%zu,\"orochi_prompt_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_kv_mode\":\"%s\",\"orochi_max_ctx\":%d}\n\n",
+                                  ",\"finish_reason\":null}],\"orochi_tps\":%.2f,\"orochi_tok\":%d,\"orochi_vram_gib\":%.3f,\"orochi_cached_tokens\":%zu,\"orochi_prompt_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_kv_mode\":\"%s\",\"orochi_max_ctx\":%d}\n\n",
                                   (double)n_gen / dt, n_gen, eng.vram_used_gib, pf_start, ids.size(), pf_ms, pf_tps, read_kv_mode(eng), eng.max_ctx);
                     std::string ev = "data: {\"id\":\"chatcmpl-blackadder\",\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape(resp_model) +
                                      "\",\"choices\":[{\"index\":0,\"delta\":" + delta + tail;
