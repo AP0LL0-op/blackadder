@@ -8,7 +8,7 @@
 // Target: <= 128 VGPRs, 0 spills, forced Wave32.
 // Does NOT require shaderInt8, storageBuffer8BitAccess, storageBuffer16BitAccess, or Float16.
 // Dispatch: ((M + 63) / 64, (B + 63) / 64, 1)
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer SlabU4  { uvec4 w_u4[];  };
 layout(std430, binding = 1) readonly buffer SlabS16 { uint  w_s16[]; };
@@ -39,9 +39,9 @@ int swizzle_0213(uint w) {
 }
 
 void main() {
-    uint tx  = gl_LocalInvocationID.x; // 0..15 -> 4 tokens (n0 = tx*4 .. +3)
-    uint ty  = gl_LocalInvocationID.y; // 0..15 -> 4 rows   (r0 = ty*4 .. +3)
-    uint tid = ty * 16u + tx;          // 0..255
+    uint tid = gl_LocalInvocationID.x; // 0..255 (16x16 logical tile; local_size_x % 32 == 0 for REQUIRE_FULL_SUBGROUPS)
+    uint tx  = tid & 15u;              // 0..15 -> 4 tokens (n0 = tx*4 .. +3)
+    uint ty  = tid >> 4u;              // 0..15 -> 4 rows   (r0 = ty*4 .. +3)
 
     uint m0 = gl_WorkGroupID.x * 64u;
     uint b0 = gl_WorkGroupID.y * 64u;
