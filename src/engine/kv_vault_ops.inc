@@ -98,7 +98,8 @@
             std::vector<std::pair<float, int>> sc_buf;
             std::vector<int> picked;
         };
-        thread_local Scratch sc;
+        thread_local Scratch sc_tls;
+        Scratch& sc = sc_tls; // Bind reference so pool.run() workers capture main thread's initialized scratch!
         const size_t q_floats = (size_t)n_q * D;
         const size_t q_groups = (size_t)n_q * ng;
         if (sc.q_local.size() < q_floats) sc.q_local.resize(q_floats);
