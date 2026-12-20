@@ -117,19 +117,24 @@
         uint32_t lin_c = (uint32_t)(C.lin_nk * C.lin_kd * 2 + C.lin_nv * C.lin_vd);
 
         bool xn_ready = false;
+        bool pending_hc_moe_combine_1 = false; // [v1.2-turbo] overlap HC combine with next-layer PLE k/v projections
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
 
             if (C.has_ple && L.has_ple) {
                 emit_w(p_ple_k, p_s8_ple_k, L.ple_key);
                 emit_w(p_ple_v, p_s8_ple_v, L.ple_value);
-                barrier();
+                barrier(); // drains ple_k/v AND any pending_hc_moe_combine_1 from layer li-1
+                pending_hc_moe_combine_1 = false;
                 PlePC ppc{0u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)pos,
                           (uint32_t)C.ple_conv_kernel, (uint32_t)C.ple_ngram_size,
                           L.ple_norm_key_off, L.ple_norm_query_off, L.ple_norm_conv_off, L.ple_conv1d_off,
                           C.rms_norm_eps, 0u};
                 dispatch(p_ple_fuse, &ppc, sizeof(ppc), (uint32_t)C.n_hc);
                 barrier();
+            } else if (pending_hc_moe_combine_1) {
+                barrier();
+                pending_hc_moe_combine_1 = false;
             }
 
             if (C.has_hc) {
@@ -371,13 +376,26 @@
                 ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
 
                 begin_cmd();
-                if (!cpu_misses.empty()) {
+                if (C.has_hc) {
+                    // [v1.2-turbo] Fuse p_add_io into hc_ops mode=4 when cpu_misses non-empty (-40 dispatches, -40 barriers/tok)
+                    if (!cpu_misses.empty() && p_hc_ops_moe_io.pipe) {
+                        std::memcpy(io, cpu_sub.data(), (size_t)H * 4);
+                        HcPC h4{4u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, hc_lo_str, 0u, C.rms_norm_eps, inv_nhc};
+                        dispatch(p_hc_ops_moe_io, &h4, sizeof(h4), ((uint32_t)H + 255u) / 256u);
+                    } else {
+                        if (!cpu_misses.empty()) {
+                            std::memcpy(io, cpu_sub.data(), (size_t)H * 4);
+                            dispatch(p_add_io, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
+                            barrier();
+                        }
+                        HcPC h3{3u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, hc_lo_str, 0u, C.rms_norm_eps, inv_nhc};
+                        dispatch(p_hc_ops_moe, &h3, sizeof(h3), ((uint32_t)H + 255u) / 256u);
+                    }
+                    pending_hc_moe_combine_1 = true;
+                } else if (!cpu_misses.empty()) {
                     std::memcpy(io, cpu_sub.data(), (size_t)H * 4);
                     dispatch(p_add_io, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
                     barrier();
-                }
-                if (C.has_hc) {
-                    emit_hc_combine_1(p_hc_ops_moe, hc_lo_str);
                 }
             } else if (L.mlp_on_gpu && L.gpu_exp_slab == 3) {
                 if (in_spec_draft && !probe_prompt_hm && !draft_skip_mlp_mask.empty() && draft_skip_mlp_mask[li]) {
@@ -846,6 +864,7 @@
             return 0;
         }
         if (C.has_hc) {
+            if (pending_hc_moe_combine_1) { barrier(); pending_hc_moe_combine_1 = false; } // [v1.2-turbo]
             emit_output_hc_to_xn();
             transfer_barrier();
         } else if (!xn_ready) {

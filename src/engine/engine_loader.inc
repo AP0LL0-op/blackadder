@@ -1192,7 +1192,21 @@
             b_qkv_lin_save = make_buf((size_t)C.n_lin_layers * (size_t)MAX_NGRAM_B * lin_c * 4ULL, S, DL);
             b_z_lin_save   = make_buf((size_t)C.n_lin_layers * (size_t)MAX_NGRAM_B * lin_vdim * 4ULL, S, DL);
         }
-        const size_t batch_cap = (all_gpu_batch_active || C.is_moe) ? (size_t)MAX_PREFILL_B : (size_t)MAX_SPEC_B;
+        // [v1.2-turbo] Runtime MoE prefill batch cap (default 128 on >=12 GiB VRAM, 64 on <12 GiB or SWA models)
+        bool any_swa_layer = false;
+        for (int li = 0; li < C.num_hidden_layers; ++li)
+            if (C.is_sliding_layer(li)) { any_swa_layer = true; break; }
+        moe_prefill_b = (C.is_moe && !any_swa_layer && total_vram_bytes >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 128 : 64;
+        if (C.is_moe && !any_swa_layer) {
+            if (const char* mpb = std::getenv("OROCHI_MOE_PREFILL_B"))
+                moe_prefill_b = std::max(32, std::min(MAX_MOE_PREFILL_B, std::atoi(mpb)));
+        }
+        const size_t batch_cap = C.is_moe ? (size_t)moe_prefill_b : (all_gpu_batch_active ? (size_t)MAX_PREFILL_B : (size_t)MAX_SPEC_B);
+        if (C.is_moe) {
+            printf("[OROCHI MOE PREFILL] B_cap=%d (env OROCHI_MOE_PREFILL_B, max=%d, swa=%d)\n",
+                   moe_prefill_b, MAX_MOE_PREFILL_B, (int)any_swa_layer);
+            fflush(stdout);
+        }
         size_t io_floats = std::max<size_t>((size_t)H * (batch_cap * 2 + 4), (size_t)H + (size_t)std::max(I, C.num_experts) + 64);
         b_io       = make_host_pinned_buf(io_floats * 4, S);
         // Dedicated small HOST_CACHED readback buffer (~90 KB) for 300x faster GPU->CPU readback (no WC stalls!)
@@ -1304,7 +1318,10 @@
             }
             idp_gemm_active = has_int_dot_4x8_signed && !std::getenv("OROCHI_NO_IDP") && (H % 128 == 0);
             if (idp_gemm_active) {
-                int max_k_idp = ((std::max({H, max_hot_kh, aout_dim}) + 127) / 128) * 128;
+                int max_k_idp = std::max({H, max_hot_kh, (int)aout_dim});
+                if (C.has_hc)  max_k_idp = std::max({max_k_idp, C.hc_width(), (C.hc_low_rank + 127) & ~127}); // [v1.2-turbo]
+                if (C.has_ple) max_k_idp = std::max(max_k_idp, C.ple_num_heads * C.ple_dim);                // [v1.2-turbo]
+                max_k_idp = ((max_k_idp + 127) / 128) * 128;
                 b_xq_b    = make_buf(batch_cap * (size_t)max_k_idp, S, DL);
                 b_xs_b    = make_buf(batch_cap * (size_t)(max_k_idp >> 5) * 4ULL, S, DL);
                 p_qx_xn   = make_pipe_mem(quant_x_i8_spv, quant_x_i8_spv_len, {b_xn_b,   b_xq_b, b_xs_b}, 16, false);
@@ -1579,15 +1596,15 @@
                     vkUpdateDescriptorSets(dev, (uint32_t)wr.size(), wr.data(), 0, nullptr);
                     return p;
                 };
-                const size_t max_hits = (size_t)MAX_MOE_PREFILL_B * (size_t)moe_tk;
-                const size_t cap_hits = max_hits + (size_t)MAX_MOE_PREFILL_B; // tail padding guarantees dyn_off + range <= buf.size
+                const size_t max_hits = (size_t)moe_prefill_b * (size_t)moe_tk; // [v1.2-turbo]
+                const size_t cap_hits = max_hits + (size_t)moe_prefill_b; // tail padding guarantees dyn_off + range <= buf.size
                 b_moe_xin = make_buf(cap_hits * (size_t)H * 4ULL, S, DL);
                 b_moe_g   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
                 b_moe_u   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
                 b_moe_h   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
                 b_moe_out = make_buf(cap_hits * (size_t)H * 4ULL, S, DL);
-                const VkDeviceSize r_xin = (VkDeviceSize)MAX_MOE_PREFILL_B * (VkDeviceSize)H * 4ULL;
-                const VkDeviceSize r_mi  = (VkDeviceSize)MAX_MOE_PREFILL_B * (VkDeviceSize)moe_mi * 4ULL;
+                const VkDeviceSize r_xin = (VkDeviceSize)moe_prefill_b * (VkDeviceSize)H * 4ULL;
+                const VkDeviceSize r_mi  = (VkDeviceSize)moe_prefill_b * (VkDeviceSize)moe_mi * 4ULL;
                 const VkDeviceSize r_h1  = (VkDeviceSize)H * 4ULL;
                 for (int s = 0; s < 4; ++s) {
                     p_sl_eg_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {slabs4[s], slabs4[s], b_moe_xin, b_moe_g}, 32, true);
@@ -1641,6 +1658,7 @@
             b_hc_gate_b   = make_buf(batch_cap * (size_t)W * 4ULL, S, DL);
             p_hc_ops_attn   = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x,   b_hc_xn,   b_misc, b_hc_lo_inj,   b_hc_gate,   b_sub,   b_xn},   36, false);
             p_hc_ops_moe    = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x,   b_hc_xn,   b_misc, b_hc_lo_inj,   b_hc_gate,   b_x,     b_xn},   36, false);
+            p_hc_ops_moe_io = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x,   b_hc_xn,   b_misc, b_hc_lo_inj,   b_hc_gate,   b_x,     b_io},   36, false); // [v1.2-turbo]
             p_hc_ops_attn_b = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x_b, b_hc_xn_b, b_misc, b_hc_lo_inj_b, b_hc_gate_b, b_sub_b, b_xn_b}, 36, false);
             p_hc_ops_moe_b  = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x_b, b_hc_xn_b, b_misc, b_hc_lo_inj_b, b_hc_gate_b, b_x_b,   b_xn_b}, 36, false);
             for (int s = 0; s < 4; ++s) {
@@ -1774,6 +1792,36 @@
                     p_bs8_idx_q = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b, b_idx_q_b}, 32, true);
                     p_bs8_idx_k = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b, b_idx_k_b}, 32, true);
                 }
+                // [v1.2-turbo] DP4A int8xint8 FMT_S8 prefill pipelines (forced Wave32, OROCHI_NO_IDP=1 falls back to gemm_s8_batch)
+                if (idp_gemm_active && b_xq_b.buf && b_xs_b.buf) {
+                    p_is8_q   = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_q_b},    32, true);
+                    p_is8_k   = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_k_b},    32, true);
+                    p_is8_v   = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_v_b},    32, true);
+                    p_is8_o   = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_sub_b},  32, true);
+                    p_is8_g   = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_gate_b}, 32, true);
+                    p_is8_u   = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_up_b},   32, true);
+                    p_is8_d   = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_sub_b},  32, true);
+                    p_is8_qkv = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_qkv_b},  32, true);
+                    p_is8_z   = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_z_b},    32, true);
+                    if (C.has_hc) {
+                        p_qx_hc_xn  = make_pipe_mem(quant_x_i8_spv, quant_x_i8_spv_len, {b_hc_xn_b,     b_xq_b, b_xs_b}, 16, false);
+                        p_qx_hc_lo  = make_pipe_mem(quant_x_i8_spv, quant_x_i8_spv_len, {b_hc_lo_inj_b, b_xq_b, b_xs_b}, 16, false);
+                        p_is8_hc_dn = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_hc_lo_inj_b}, 32, true);
+                        p_is8_hc_up = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_hc_gate_b},   32, true);
+                    }
+                    if (C.has_ple) {
+                        p_qx_ple_emb = make_pipe_mem(quant_x_i8_spv, quant_x_i8_spv_len, {b_ple_emb_b, b_xq_b, b_xs_b}, 16, false);
+                        p_is8_ple_k  = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_ple_k_b}, 32, true);
+                        p_is8_ple_v  = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_ple_v_b}, 32, true);
+                    }
+                    if (C.has_sparse_indexer && C.indexer_compress_ratio > 0) {
+                        p_is8_idx_q = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_idx_q_b}, 32, true);
+                        p_is8_idx_k = make_pipe_mem(gemm_s8_idp_spv, gemm_s8_idp_spv_len, {b_slab_s8, b_slab_s8, b_xq_b, b_xs_b, b_idx_k_b}, 32, true);
+                    }
+                    printf("[OROCHI S8-IDP] DP4A int8xint8 gemm_s8_idp active (B>=32, Wave32, %.2f MiB shared Q8_K32 scratch)\n",
+                           (double)(b_xq_b.size + b_xs_b.size) / 1048576.0);
+                    fflush(stdout);
+                }
             }
         }
 
@@ -1827,7 +1875,7 @@
                 for (int i = 0; i < keep; ++i) draft_cold_mask[ord[i].second] = 1u;
             }
         }
-        const int cpu_batch_cap = C.is_moe ? MAX_MOE_PREFILL_B : MAX_SPEC_B;
+        const int cpu_batch_cap = C.is_moe ? moe_prefill_b : MAX_SPEC_B; // [v1.2-turbo]
         tl_out_b.assign((size_t)pool.n_threads * cpu_batch_cap, std::vector<float>(H, 0.0f));
         cpu_xq_b.assign(cpu_batch_cap, std::vector<int8_t>(H, 0));
         cpu_xs_b.assign(cpu_batch_cap, std::vector<float>(H >> 5, 0.0f));

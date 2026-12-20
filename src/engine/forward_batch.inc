@@ -1030,9 +1030,10 @@
             if (out_match_end) *out_match_end = match_end;
             return;
         }
-        if (B > MAX_MOE_PREFILL_B) {
-            for (int off = 0; off < B; off += MAX_MOE_PREFILL_B) {
-                int bc = std::min(MAX_MOE_PREFILL_B, B - off);
+        const int b_chunk = std::max(1, moe_prefill_b); // [v1.2-turbo]
+        if (B > b_chunk) {
+            for (int off = 0; off < B; off += b_chunk) {
+                int bc = std::min(b_chunk, B - off);
                 prefill_moe_batch(tok_ids + off, bc, pos0 + off, skip_lm,
                                   out_next_toks ? (out_next_toks + off) : nullptr, nullptr);
             }
@@ -1100,6 +1101,18 @@
         };
         auto emit_i = [&](const VkPipe* bl, const VkPipe* bl_i, const S4Matrix& m, uint32_t x_str_f32, uint32_t y_str_f32) {
             if (m.fmt == FMT_S8) {
+                // [v1.2-turbo] DP4A int8xint8 gemm_s8_idp path (respects OROCHI_NO_IDP=1 via use_idp / pipe==null)
+                if (use_idp && m.K >= 128 && (m.K & 127) == 0 && (x_str_f32 & 3u) == 0u) {
+                    const VkPipe& s8ip = (bl == p_bl_q) ? p_is8_q : (bl == p_bl_k) ? p_is8_k : (bl == p_bl_v) ? p_is8_v
+                                       : (bl == p_bl_o) ? p_is8_o : (bl == p_bl_g) ? p_is8_g : (bl == p_bl_u) ? p_is8_u
+                                       : (bl == p_bl_d) ? p_is8_d : (bl == p_bl_qkv) ? p_is8_qkv : p_is8_z;
+                    if (s8ip.pipe) {
+                        GemmBatchPC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2),
+                                       (uint32_t)(m.K >> 2), y_str_f32, (uint32_t)m.M, (uint32_t)m.K, (uint32_t)B, 1.0f};
+                        dispatch2d(s8ip, &pc, sizeof(pc), ((uint32_t)m.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+                        return;
+                    }
+                }
                 const VkPipe& s8p = (bl == p_bl_q) ? p_bs8_q : (bl == p_bl_k) ? p_bs8_k : (bl == p_bl_v) ? p_bs8_v
                                   : (bl == p_bl_o) ? p_bs8_o : (bl == p_bl_g) ? p_bs8_g : (bl == p_bl_u) ? p_bs8_u
                                   : (bl == p_bl_d) ? p_bs8_d : (bl == p_bl_qkv) ? p_bs8_qkv : p_bs8_z;
@@ -1147,16 +1160,33 @@
             HcPC h0{0u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
             dispatch2d(p_hc_ops_attn_b, &h0, sizeof(h0), (uint32_t)C.n_hc, (uint32_t)B);
             barrier();
-            GemmBatchPC gd{(uint32_t)(m_dn.off_q >> 4), (uint32_t)(m_dn.off_s >> 2),
-                           (uint32_t)(C.hc_width() >> 2), lo_str, (uint32_t)m_dn.M, (uint32_t)m_dn.K, (uint32_t)B, inv_nhc};
-            dispatch2d((m_dn.fmt == FMT_S8 && p_bs8_hc_dn.pipe) ? p_bs8_hc_dn : p_hc_dn_b[m_dn.slab_id & 3], &gd, sizeof(gd), ((uint32_t)m_dn.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+            // [v1.2-turbo] DP4A gemm_s8_idp for HC down/up when FMT_S8 and B>=32
+            if (use_idp && m_dn.fmt == FMT_S8 && p_is8_hc_dn.pipe && p_qx_hc_xn.pipe &&
+                m_dn.K >= 128 && (m_dn.K & 127) == 0 && (C.hc_width() & 3) == 0) {
+                quant_in(p_qx_hc_xn, (uint32_t)C.hc_width(), (uint32_t)m_dn.K);
+                GemmBatchPC gd{(uint32_t)(m_dn.off_q >> 4), (uint32_t)(m_dn.off_s >> 2),
+                               (uint32_t)(m_dn.K >> 2), lo_str, (uint32_t)m_dn.M, (uint32_t)m_dn.K, (uint32_t)B, inv_nhc};
+                dispatch2d(p_is8_hc_dn, &gd, sizeof(gd), ((uint32_t)m_dn.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+            } else {
+                GemmBatchPC gd{(uint32_t)(m_dn.off_q >> 4), (uint32_t)(m_dn.off_s >> 2),
+                               (uint32_t)(C.hc_width() >> 2), lo_str, (uint32_t)m_dn.M, (uint32_t)m_dn.K, (uint32_t)B, inv_nhc};
+                dispatch2d((m_dn.fmt == FMT_S8 && p_bs8_hc_dn.pipe) ? p_bs8_hc_dn : p_hc_dn_b[m_dn.slab_id & 3], &gd, sizeof(gd), ((uint32_t)m_dn.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+            }
             barrier();
             HcPC h1{1u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
             dispatch(p_hc_ops_attn_b, &h1, sizeof(h1), ((uint32_t)(B * C.hc_low_rank) + 255u) / 256u);
             barrier();
-            GemmBatchPC gu{(uint32_t)(m_up.off_q >> 4), (uint32_t)(m_up.off_s >> 2),
-                           lo_str >> 2u, (uint32_t)C.hc_width(), (uint32_t)m_up.M, (uint32_t)m_up.K, (uint32_t)B, 1.0f};
-            dispatch2d((m_up.fmt == FMT_S8 && p_bs8_hc_up.pipe) ? p_bs8_hc_up : p_hc_up_b[m_up.slab_id & 3], &gu, sizeof(gu), ((uint32_t)m_up.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+            if (use_idp && m_up.fmt == FMT_S8 && p_is8_hc_up.pipe && p_qx_hc_lo.pipe &&
+                m_up.K >= 128 && (m_up.K & 127) == 0 && (lo_str & 3u) == 0u) {
+                quant_in(p_qx_hc_lo, lo_str, (uint32_t)m_up.K);
+                GemmBatchPC gu{(uint32_t)(m_up.off_q >> 4), (uint32_t)(m_up.off_s >> 2),
+                               (uint32_t)(m_up.K >> 2), (uint32_t)C.hc_width(), (uint32_t)m_up.M, (uint32_t)m_up.K, (uint32_t)B, 1.0f};
+                dispatch2d(p_is8_hc_up, &gu, sizeof(gu), ((uint32_t)m_up.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+            } else {
+                GemmBatchPC gu{(uint32_t)(m_up.off_q >> 4), (uint32_t)(m_up.off_s >> 2),
+                               lo_str >> 2u, (uint32_t)C.hc_width(), (uint32_t)m_up.M, (uint32_t)m_up.K, (uint32_t)B, 1.0f};
+                dispatch2d((m_up.fmt == FMT_S8 && p_bs8_hc_up.pipe) ? p_bs8_hc_up : p_hc_up_b[m_up.slab_id & 3], &gu, sizeof(gu), ((uint32_t)m_up.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+            }
             barrier();
             HcPC h2{2u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
             dispatch(p_hc_ops_attn_b, &h2, sizeof(h2), ((uint32_t)(B * H) + 255u) / 256u);
@@ -1196,7 +1226,11 @@
             submit_and_wait();
         }
 
+        static const bool prof_pf = (std::getenv("OROCHI_PROF_PREFILL") != nullptr); // [v1.2-turbo]
+        double pf_p1 = 0, pf_rt = 0, pf_sub = 0, pf_cpu = 0, pf_wt = 0, pf_add = 0;
+        auto pf_t_start = std::chrono::steady_clock::now();
         for (int li = 0; li < C.num_hidden_layers; ++li) {
+            auto pf_t0 = std::chrono::steady_clock::now();
             const auto& L = model.layers[li];
             for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);
             begin_cmd();
@@ -1210,12 +1244,30 @@
                 }
                 if (C.has_ple && L.has_ple) {
                     const uint32_t ple_f = (uint32_t)(C.ple_num_heads * C.ple_dim);
-                    GemmBatchPC pk{(uint32_t)(L.ple_key.off_q >> 4), (uint32_t)(L.ple_key.off_s >> 2),
-                                   ple_f >> 2u, (uint32_t)C.hc_width(), (uint32_t)L.ple_key.M, (uint32_t)L.ple_key.K, (uint32_t)B, 1.0f};
-                    GemmBatchPC pv{(uint32_t)(L.ple_value.off_q >> 4), (uint32_t)(L.ple_value.off_s >> 2),
-                                   ple_f >> 2u, (uint32_t)H, (uint32_t)L.ple_value.M, (uint32_t)L.ple_value.K, (uint32_t)B, 1.0f};
-                    dispatch2d((L.ple_key.fmt == FMT_S8 && p_bs8_ple_k.pipe) ? p_bs8_ple_k : p_ple_k_b[L.ple_key.slab_id & 3],   &pk, sizeof(pk), ((uint32_t)L.ple_key.M + 15u) / 16u,   ((uint32_t)B + 15u) / 16u);
-                    dispatch2d((L.ple_value.fmt == FMT_S8 && p_bs8_ple_v.pipe) ? p_bs8_ple_v : p_ple_v_b[L.ple_value.slab_id & 3], &pv, sizeof(pv), ((uint32_t)L.ple_value.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                    // [v1.2-turbo] DP4A gemm_s8_idp for PLE k/v (ple_emb stride=ple_f, K=H)
+                    const bool ple_k_idp = use_idp && L.ple_key.fmt == FMT_S8 && p_is8_ple_k.pipe && p_qx_ple_emb.pipe &&
+                                           L.ple_key.K >= 128 && (L.ple_key.K & 127) == 0 && (ple_f & 3u) == 0u;
+                    const bool ple_v_idp = use_idp && L.ple_value.fmt == FMT_S8 && p_is8_ple_v.pipe && p_qx_ple_emb.pipe &&
+                                           L.ple_value.K == L.ple_key.K && L.ple_value.K >= 128 && (L.ple_value.K & 127) == 0 && (ple_f & 3u) == 0u;
+                    if (ple_k_idp || ple_v_idp) quant_in(p_qx_ple_emb, ple_f, (uint32_t)L.ple_key.K);
+                    if (ple_k_idp) {
+                        GemmBatchPC pk{(uint32_t)(L.ple_key.off_q >> 4), (uint32_t)(L.ple_key.off_s >> 2),
+                                       (uint32_t)(L.ple_key.K >> 2), (uint32_t)C.hc_width(), (uint32_t)L.ple_key.M, (uint32_t)L.ple_key.K, (uint32_t)B, 1.0f};
+                        dispatch2d(p_is8_ple_k, &pk, sizeof(pk), ((uint32_t)L.ple_key.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+                    } else {
+                        GemmBatchPC pk{(uint32_t)(L.ple_key.off_q >> 4), (uint32_t)(L.ple_key.off_s >> 2),
+                                       ple_f >> 2u, (uint32_t)C.hc_width(), (uint32_t)L.ple_key.M, (uint32_t)L.ple_key.K, (uint32_t)B, 1.0f};
+                        dispatch2d((L.ple_key.fmt == FMT_S8 && p_bs8_ple_k.pipe) ? p_bs8_ple_k : p_ple_k_b[L.ple_key.slab_id & 3], &pk, sizeof(pk), ((uint32_t)L.ple_key.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                    }
+                    if (ple_v_idp) {
+                        GemmBatchPC pv{(uint32_t)(L.ple_value.off_q >> 4), (uint32_t)(L.ple_value.off_s >> 2),
+                                       (uint32_t)(L.ple_value.K >> 2), (uint32_t)H, (uint32_t)L.ple_value.M, (uint32_t)L.ple_value.K, (uint32_t)B, 1.0f};
+                        dispatch2d(p_is8_ple_v, &pv, sizeof(pv), ((uint32_t)L.ple_value.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+                    } else {
+                        GemmBatchPC pv{(uint32_t)(L.ple_value.off_q >> 4), (uint32_t)(L.ple_value.off_s >> 2),
+                                       ple_f >> 2u, (uint32_t)H, (uint32_t)L.ple_value.M, (uint32_t)L.ple_value.K, (uint32_t)B, 1.0f};
+                        dispatch2d((L.ple_value.fmt == FMT_S8 && p_bs8_ple_v.pipe) ? p_bs8_ple_v : p_ple_v_b[L.ple_value.slab_id & 3], &pv, sizeof(pv), ((uint32_t)L.ple_value.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                    }
                     barrier();
                     PlePC ppc{0u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)pos0,
                               (uint32_t)C.ple_conv_kernel, (uint32_t)C.ple_ngram_size,
@@ -1270,14 +1322,24 @@
                 float l_asc   = (C.attn_scale_override > 0.0f) ? C.attn_scale_override : (1.0f / std::sqrt((float)lhd));
                 uint32_t win_len = (L.is_sliding && C.sliding_window > 0) ? (uint32_t)C.sliding_window : 0u;
                 uint32_t qsa_sel_stride = 0u;
+                bool xn_quantized_b = false; // [v1.2-turbo] reuse b_xq_b across idx_k, idx_q, and wq/wk/wv
                 if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
                     uint32_t fi = (uint32_t)layer_to_full_idx[li];
                     uint32_t idim = (uint32_t)C.indexer_key_length;
                     uint32_t inh  = (uint32_t)C.indexer_head_count;
                     uint32_t kpool = (uint32_t)std::max(1, C.indexer_compress_ratio);
-                    GemmBatchPC pk{(uint32_t)(L.idx_k.off_q >> 4), (uint32_t)(L.idx_k.off_s >> 2),
-                                   (uint32_t)(H >> 2), idim, (uint32_t)L.idx_k.M, (uint32_t)L.idx_k.K, (uint32_t)B, 1.0f};
-                    dispatch2d((L.idx_k.fmt == FMT_S8 && p_bs8_idx_k.pipe) ? p_bs8_idx_k : p_idx_k_b[L.idx_k.slab_id & 3], &pk, sizeof(pk), ((uint32_t)L.idx_k.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                    if (use_idp && L.idx_k.fmt == FMT_S8 && p_is8_idx_k.pipe && p_qx_xn.pipe &&
+                        L.idx_k.K >= 128 && (L.idx_k.K & 127) == 0 && (H & 3) == 0) {
+                        quant_in(p_qx_xn, (uint32_t)H, (uint32_t)H);
+                        xn_quantized_b = true;
+                        GemmBatchPC pk{(uint32_t)(L.idx_k.off_q >> 4), (uint32_t)(L.idx_k.off_s >> 2),
+                                       (uint32_t)(L.idx_k.K >> 2), idim, (uint32_t)L.idx_k.M, (uint32_t)L.idx_k.K, (uint32_t)B, 1.0f};
+                        dispatch2d(p_is8_idx_k, &pk, sizeof(pk), ((uint32_t)L.idx_k.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+                    } else {
+                        GemmBatchPC pk{(uint32_t)(L.idx_k.off_q >> 4), (uint32_t)(L.idx_k.off_s >> 2),
+                                       (uint32_t)(H >> 2), idim, (uint32_t)L.idx_k.M, (uint32_t)L.idx_k.K, (uint32_t)B, 1.0f};
+                        dispatch2d((L.idx_k.fmt == FMT_S8 && p_bs8_idx_k.pipe) ? p_bs8_idx_k : p_idx_k_b[L.idx_k.slab_id & 3], &pk, sizeof(pk), ((uint32_t)L.idx_k.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                    }
                     if (ngram_spec_saving && b_idx_k_save.buf && B <= MAX_NGRAM_B) {
                         transfer_barrier();
                         VkBufferCopy ck{0, (VkDeviceSize)fi * (size_t)MAX_NGRAM_B * idim * 4ULL, (VkDeviceSize)B * idim * 4ULL};
@@ -1294,10 +1356,18 @@
                     dispatch(p_idx_ops_b, &ipc, sizeof(ipc), 1u);
                     if (n_comp > (uint32_t)idx_top_pools) {
                         barrier();
-                        GemmBatchPC pq{(uint32_t)(L.idx_q.off_q >> 4), (uint32_t)(L.idx_q.off_s >> 2),
-                                       (uint32_t)(H >> 2), inh * idim, (uint32_t)L.idx_q.M, (uint32_t)L.idx_q.K, (uint32_t)B, 1.0f};
-                        dispatch2d((L.idx_q.fmt == FMT_S8 && p_bs8_idx_q.pipe) ? p_bs8_idx_q : p_idx_q_b[L.idx_q.slab_id & 3],
-                                   &pq, sizeof(pq), ((uint32_t)L.idx_q.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                        if (use_idp && L.idx_q.fmt == FMT_S8 && p_is8_idx_q.pipe && p_qx_xn.pipe &&
+                            L.idx_q.K >= 128 && (L.idx_q.K & 127) == 0 && (H & 3) == 0) {
+                            if (!xn_quantized_b) { quant_in(p_qx_xn, (uint32_t)H, (uint32_t)H); xn_quantized_b = true; }
+                            GemmBatchPC pq{(uint32_t)(L.idx_q.off_q >> 4), (uint32_t)(L.idx_q.off_s >> 2),
+                                           (uint32_t)(L.idx_q.K >> 2), inh * idim, (uint32_t)L.idx_q.M, (uint32_t)L.idx_q.K, (uint32_t)B, 1.0f};
+                            dispatch2d(p_is8_idx_q, &pq, sizeof(pq), ((uint32_t)L.idx_q.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+                        } else {
+                            GemmBatchPC pq{(uint32_t)(L.idx_q.off_q >> 4), (uint32_t)(L.idx_q.off_s >> 2),
+                                           (uint32_t)(H >> 2), inh * idim, (uint32_t)L.idx_q.M, (uint32_t)L.idx_q.K, (uint32_t)B, 1.0f};
+                            dispatch2d((L.idx_q.fmt == FMT_S8 && p_bs8_idx_q.pipe) ? p_bs8_idx_q : p_idx_q_b[L.idx_q.slab_id & 3],
+                                       &pq, sizeof(pq), ((uint32_t)L.idx_q.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                        }
                         barrier();
                         // Populate b_idx_sel[b * (1 + top_pools) ..] strictly causally per token b
                         const uint32_t qsa_stride = 1u + (uint32_t)idx_top_pools;
@@ -1326,7 +1396,7 @@
                         qsa_sel_stride = qsa_stride;
                     }
                 }
-                quant_in(p_qx_xn, (uint32_t)H, (uint32_t)H);
+                if (!xn_quantized_b) quant_in(p_qx_xn, (uint32_t)H, (uint32_t)H); // [v1.2-turbo]
                 emit_i(p_bl_q, p_bl_i_q, L.wq, (uint32_t)H, q_proj_out);
                 emit_i(p_bl_k, p_bl_i_k, L.wk, (uint32_t)H, kv_dim);
                 if (!L.k_eq_v) emit_i(p_bl_v, p_bl_i_v, L.wv, (uint32_t)H, kv_dim);
@@ -1407,6 +1477,8 @@
             VkBufferCopy c_rb_xn{0, 0, (VkDeviceSize)B * H * 4};
             vkCmdCopyBuffer(cmd, b_xn_b.buf, b_rb.buf, 1, &c_rb_xn);
             submit_and_wait();
+            if (prof_pf) pf_p1 += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_t0).count();
+            auto pf_tr0 = std::chrono::steady_clock::now();
             for (int b = 0; b < B; ++b) std::memcpy(Xn_b[b].data(), rb + (size_t)b * H, (size_t)H * 4);
 
             // Exact AVX2 Multi-Core Router Top-K for all B tokens (<1 ms across all cores!)
@@ -1477,6 +1549,8 @@
             }
 
             // Submit ALL GPU Hot Experts + Shared Expert in ONE async Vulkan cmdbuf while CPU runs Batched Cold Experts!
+            if (prof_pf) pf_rt += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_tr0).count();
+            auto pf_ts0 = std::chrono::steady_clock::now();
             begin_cmd();
             if (C.has_hc) {
                 vkCmdFillBuffer(cmd, b_x_b.buf, 0, (VkDeviceSize)B * H * 4ULL, 0);
@@ -1643,16 +1717,31 @@
             ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, sync_fence));
 
             // Overlap 100%: Batched AVX-512 VNNI Cold Experts run in parallel with GPU!
+            auto pf_tc0 = std::chrono::steady_clock::now();
+            if (prof_pf) pf_sub += std::chrono::duration<double, std::milli>(pf_tc0 - pf_ts0).count();
             run_cpu_moe_experts_batch(L, Xn_b, B, cpu_misses_b, Sub_b);
+            auto pf_tw0 = std::chrono::steady_clock::now();
+            if (prof_pf) pf_cpu += std::chrono::duration<double, std::milli>(pf_tw0 - pf_tc0).count();
             ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
+            auto pf_ta0 = std::chrono::steady_clock::now();
+            if (prof_pf) pf_wt += std::chrono::duration<double, std::milli>(pf_ta0 - pf_tw0).count();
 
             for (int b = 0; b < B; ++b) {
                 const float* gx = rb + (size_t)b * H;
                 const float* cs = Sub_b[b].data();
                 float* dst = X_b[b].data();
-                for (int i = 0; i < H; ++i) dst[i] = gx[i] + cs[i];
+                int i = 0; // [v1.2-turbo] AVX2 vectorized combine
+                for (; i + 8 <= H; i += 8)
+                    _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(gx + i), _mm256_loadu_ps(cs + i)));
+                for (; i < H; ++i) dst[i] = gx[i] + cs[i];
             }
+            if (prof_pf) pf_add += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_ta0).count();
             if (C.has_hc) pending_hc_moe_combine = true;
+        }
+        if (prof_pf) {
+            double pf_tot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_t_start).count();
+            fprintf(stderr, "[PF PROF B=%d pos0=%d] p1_gpu=%.1fms | router=%.1fms | exp_rec=%.1fms | cpu_cold=%.1fms | gpu_wait=%.1fms | add=%.1fms | tot=%.1fms (%.1f tok/s)\n",
+                    B, pos0, pf_p1, pf_rt, pf_sub, pf_cpu, pf_wt, pf_add, pf_tot, 1000.0 * B / std::max(1e-3, pf_tot));
         }
         int match_end = B - 1;
         if (!skip_lm && out_next_toks) {

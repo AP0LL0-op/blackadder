@@ -12,6 +12,8 @@
 //           dispatch((B * H + 255) / 256) x 256
 //   mode 3: residual combine -> res_hc[b,s,i] += blk_out[b,i] * (2 * sigmoid(lo_inj[b, R + s]))
 //           dispatch((B * H + 255) / 256) x 256
+//   mode 4: fused add_io + residual combine -> res_hc[b,s,i] += (blk_out[b,i] + mixed[b,i]) * (2 * sigmoid(lo_inj[b, R + s])) [v1.2-turbo]
+//           dispatch((B * H + 255) / 256) x 256 (binds b_io on binding 6!)
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) buffer          ResHC  { float res_hc[];  }; // [B, n_hc * H]
@@ -20,7 +22,7 @@ layout(std430, binding = 2) readonly buffer Misc   { float misc[];    }; // hc_*
 layout(std430, binding = 3) buffer          LoInj  { float lo_inj[];  }; // [B, lo_stride]
 layout(std430, binding = 4) readonly buffer HcGate { float hc_gate[]; }; // [B, n_hc * H]
 layout(std430, binding = 5) readonly buffer BlkOut { float blk_out[]; }; // [B, H]
-layout(std430, binding = 6) writeonly buffer Mixed { float mixed[];   }; // [B, H]
+layout(std430, binding = 6) buffer          Mixed  { float mixed[];   }; // [B, H] (output in mode 2, extra addend in mode 4)
 
 layout(push_constant) uniform PC {
     uint  mode;
@@ -100,13 +102,14 @@ void main() {
     }
 
     // mode == 3u: residual combine res_hc[b, s, i] += blk_out[b, i] * (2 * sigmoid(inject[b, s]))
+    // mode == 4u: fused add_io + combine (blk_out[idx] + mixed[idx]) * (2 * sigmoid(inject[b, s])) [v1.2-turbo]
     {
         uint idx = gl_GlobalInvocationID.x;
         uint tot = pc.B * pc.H;
         if (idx >= tot) return;
         uint b = idx / pc.H;
         uint i = idx - b * pc.H;
-        float bv = blk_out[idx];
+        float bv = (pc.mode == 4u) ? (blk_out[idx] + mixed[idx]) : blk_out[idx];
         uint bbase = b * W + i;
         uint ibase = b * pc.lo_stride + pc.R;
         for (uint s = 0u; s < pc.n_hc; ++s) {

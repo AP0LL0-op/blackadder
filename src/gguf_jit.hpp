@@ -7,6 +7,7 @@
 #include "bpe_tokenizer.hpp"
 #include "model_config.hpp"
 #include "safetensors_jit.hpp"
+#include "gguf_iq_dequant.hpp" // [v1.2-turbo]
 
 #include <algorithm>
 #include <atomic>
@@ -42,8 +43,14 @@ enum GgmlType : uint32_t {
     GGML_Q4_K    = 12,
     GGML_Q5_K    = 13,
     GGML_Q6_K    = 14,
+    GGML_IQ2_XXS = 16, // [v1.2-turbo]
+    GGML_IQ2_XS  = 17, // [v1.2-turbo]
+    GGML_IQ3_XXS = 18, // [v1.2-turbo]
     GGML_IQ4_NL  = 20,
+    GGML_IQ3_S   = 21, // [v1.2-turbo]
+    GGML_IQ2_S   = 22, // [v1.2-turbo]
     GGML_IQ4_XS  = 23,
+    GGML_IQ1_M   = 29, // [v1.2-turbo]
     GGML_BF16    = 30,
 };
 
@@ -53,7 +60,10 @@ static inline int ggml_block_size(uint32_t t) {
         case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1:
         case GGML_Q8_0: case GGML_IQ4_NL: return 32;
         case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K:
-        case GGML_Q5_K: case GGML_Q6_K: case GGML_IQ4_XS: return 256;
+        case GGML_Q5_K: case GGML_Q6_K: case GGML_IQ4_XS:
+        case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ3_XXS: // [v1.2-turbo]
+        case GGML_IQ3_S: case GGML_IQ2_S: case GGML_IQ1_M:      // [v1.2-turbo]
+            return 256;
         default: return 0;
     }
 }
@@ -73,8 +83,14 @@ static inline size_t ggml_type_bytes(uint32_t t) {
         case GGML_Q4_K:   return 144;
         case GGML_Q5_K:   return 176;
         case GGML_Q6_K:   return 210;
-        case GGML_IQ4_NL: return 18;
-        case GGML_IQ4_XS: return 136;
+        case GGML_IQ4_NL:  return 18;
+        case GGML_IQ4_XS:  return 136;
+        case GGML_IQ2_XXS: return 66;  // [v1.2-turbo]
+        case GGML_IQ2_XS:  return 74;  // [v1.2-turbo]
+        case GGML_IQ3_XXS: return 98;  // [v1.2-turbo]
+        case GGML_IQ3_S:   return 110; // [v1.2-turbo]
+        case GGML_IQ2_S:   return 82;  // [v1.2-turbo]
+        case GGML_IQ1_M:   return 56;  // [v1.2-turbo]
         default:          return 0;
     }
 }
@@ -368,6 +384,13 @@ static inline bool dequant_ggml_row(const uint8_t* src, uint32_t t, int K, float
         }
         return true;
     }
+    case GGML_IQ2_XXS: // [v1.2-turbo]
+    case GGML_IQ2_XS:
+    case GGML_IQ3_XXS:
+    case GGML_IQ3_S:
+    case GGML_IQ2_S:
+    case GGML_IQ1_M:
+        return iq::dequant_iq_row(src, t, K, dst, fp16_to_f32);
     default:
         return false;
     }
@@ -1051,23 +1074,69 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     if (!build_config_from_gguf(idx, out.cfg)) return false;
     out.raw_model_bytes = idx.total_file_bytes;
 
-    // Determine S8 backbone promotion mode for qwen4exp (C.has_hc): backbone (default) | hc | 0
-    bool s8_hc = false, s8_bb = false;
+    // [v1.2-turbo] S8 backbone promotion mode for qwen4exp (C.has_hc): backbone (default) | selective | hc | 0
+    // Optional diagnostic bitmask override: OROCHI_S8_MASK=<hex>
+    // Bits: 0=hc 1=ple 2=indexer 3=attn_v 4=attn_k 5=attn_q 6=attn_o 7=ssm_out 8=shexp 9=attn_qkv 10=attn_gate
+    static constexpr uint32_t S8M_HC   = 1u << 0;
+    static constexpr uint32_t S8M_PLE  = 1u << 1;
+    static constexpr uint32_t S8M_IDX  = 1u << 2;
+    static constexpr uint32_t S8M_AV   = 1u << 3;
+    static constexpr uint32_t S8M_AK   = 1u << 4;
+    static constexpr uint32_t S8M_AQ   = 1u << 5;
+    static constexpr uint32_t S8M_AO   = 1u << 6;
+    static constexpr uint32_t S8M_SMOT = 1u << 7;
+    static constexpr uint32_t S8M_SH   = 1u << 8;
+    static constexpr uint32_t S8M_QKV  = 1u << 9;
+    static constexpr uint32_t S8M_ZG   = 1u << 10;
+    static constexpr uint32_t S8M_ALL  = 0x7FFu;
+    static constexpr uint32_t S8M_SEL  = S8M_HC | S8M_PLE | S8M_IDX | S8M_AV | S8M_AK | S8M_SMOT | S8M_SH; // 0x19F
+    static constexpr uint32_t S8M_HCO  = S8M_HC | S8M_PLE | S8M_IDX; // 0x007
+    uint32_t s8_mask = 0u;
     std::string s8_cache_sfx;
+    const char* s8_mode_name = "off";
     if (out.cfg.has_hc) {
         const char* sm = std::getenv("OROCHI_S8_MODE");
-        if (!sm || !sm[0] || std::strcmp(sm, "backbone") == 0) {
-            s8_hc = true; s8_bb = true;
+        const char* mk = std::getenv("OROCHI_S8_MASK");
+        if (mk && mk[0]) {
+            s8_mask = (uint32_t)std::strtoul(mk, nullptr, 0) & S8M_ALL;
+            s8_mode_name = "mask";
+        } else if (!sm || !sm[0] || std::strcmp(sm, "backbone") == 0) {
+            s8_mask = S8M_ALL;
+            s8_mode_name = "backbone";
+        } else if (std::strcmp(sm, "selective") == 0) {
+            s8_mask = S8M_SEL;
+            s8_mode_name = "selective";
         } else if (std::strcmp(sm, "hc") == 0) {
-            s8_hc = true; s8_bb = false;
-            s8_cache_sfx = ".s8hc";
+            s8_mask = S8M_HCO;
+            s8_mode_name = "hc";
         } else if (std::strcmp(sm, "0") == 0) {
-            s8_hc = false; s8_bb = false;
-            s8_cache_sfx = ".s4bb";
+            s8_mask = 0u;
+            s8_mode_name = "0";
         } else {
-            s8_hc = true; s8_bb = true;
+            s8_mask = S8M_ALL;
+            s8_mode_name = "backbone";
+        }
+        if (s8_mask == S8M_ALL)      s8_cache_sfx = "";
+        else if (s8_mask == S8M_SEL) s8_cache_sfx = ".s8sel";
+        else if (s8_mask == S8M_HCO) s8_cache_sfx = ".s8hc";
+        else if (s8_mask == 0u)      s8_cache_sfx = ".s4bb";
+        else {
+            char mbuf[24];
+            std::snprintf(mbuf, sizeof(mbuf), ".s8m%03x", (unsigned)s8_mask);
+            s8_cache_sfx = mbuf;
         }
     }
+    const bool s8_hc   = (s8_mask & S8M_HC)   != 0u;
+    const bool s8_ple  = (s8_mask & S8M_PLE)  != 0u;
+    const bool s8_idx  = (s8_mask & S8M_IDX)  != 0u;
+    const bool s8_av   = (s8_mask & S8M_AV)   != 0u;
+    const bool s8_ak   = (s8_mask & S8M_AK)   != 0u;
+    const bool s8_aq   = (s8_mask & S8M_AQ)   != 0u;
+    const bool s8_ao   = (s8_mask & S8M_AO)   != 0u;
+    const bool s8_smot = (s8_mask & S8M_SMOT) != 0u;
+    const bool s8_sh   = (s8_mask & S8M_SH)   != 0u;
+    const bool s8_qkv  = (s8_mask & S8M_QKV)  != 0u;
+    const bool s8_zg   = (s8_mask & S8M_ZG)   != 0u;
 
     // Cache file right next to the primary GGUF file -> instant <3s reloads!
     std::string cache_path = idx.files[0] + ".orochi_s4.v10." +
@@ -1104,32 +1173,47 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     uint64_t gpu_avail = std::min<uint64_t>(4ULL * MAX_SLAB, eff_budget);
 
     uint64_t full_attn_s4 = 0, lin_s4 = 0, extra_bb_s4 = 0;
+    uint64_t sv_aq = 0, sv_ak = 0, sv_av = 0, sv_ao = 0, sv_qkv = 0, sv_zg = 0, sv_smot = 0, sv_sh = 0, sv_hc = 0, sv_ple = 0, sv_idx = 0;
+    auto delta_s8 = [&](int M, int K) -> uint64_t { return s8_mat_bytes(M, K) - s4_bytes(M, K); };
     const int hc_w = C.hc_width();
     const bool has_out_hc = C.has_hc && idx.has_tensor("output_hc_norm.weight");
     for (int li = 0; li < C.num_hidden_layers; ++li) {
         if (C.is_linear_layer(li)) {
-            lin_s4 += mat_bytes(s8_bb, lin_c, H) + mat_bytes(s8_bb, lin_vdim, H) + mat_bytes(s8_bb, H, lin_vdim);
+            lin_s4 += mat_bytes(s8_qkv, lin_c, H) + mat_bytes(s8_zg, lin_vdim, H) + mat_bytes(s8_smot, H, lin_vdim);
+            if (!s8_qkv)  sv_qkv  += delta_s8(lin_c, H);
+            if (!s8_zg)   sv_zg   += delta_s8(lin_vdim, H);
+            if (!s8_smot) sv_smot += delta_s8(H, lin_vdim);
         } else {
             int lhd = C.layer_head_dim(li);
             int lnkv = C.layer_n_kv(li);
             int lqdim = C.num_attention_heads * lhd;
             int lqout = C.has_q_gate ? (lqdim * 2) : lqdim;
             int lkvdim = lnkv * lhd;
-            full_attn_s4 += mat_bytes(s8_bb, lqout, H) + mat_bytes(s8_bb, lkvdim, H) * (C.layer_k_eq_v(li) ? 1ULL : 2ULL) + mat_bytes(s8_bb, H, lqdim);
+            full_attn_s4 += mat_bytes(s8_aq, lqout, H) + mat_bytes(s8_ak, lkvdim, H)
+                          + (C.layer_k_eq_v(li) ? 0ULL : mat_bytes(s8_av, lkvdim, H))
+                          + mat_bytes(s8_ao, H, lqdim);
+            if (!s8_aq) sv_aq += delta_s8(lqout, H);
+            if (!s8_ak) sv_ak += delta_s8(lkvdim, H);
+            if (!C.layer_k_eq_v(li) && !s8_av) sv_av += delta_s8(lkvdim, H);
+            if (!s8_ao) sv_ao += delta_s8(H, lqdim);
             if (C.has_sparse_indexer) {
-                extra_bb_s4 += mat_bytes(s8_hc, C.indexer_head_count * C.indexer_key_length, H)
-                             + mat_bytes(s8_hc, C.indexer_key_length, H);
+                extra_bb_s4 += mat_bytes(s8_idx, C.indexer_head_count * C.indexer_key_length, H)
+                             + mat_bytes(s8_idx, C.indexer_key_length, H);
+                if (!s8_idx) sv_idx += delta_s8(C.indexer_head_count * C.indexer_key_length, H) + delta_s8(C.indexer_key_length, H);
             }
         }
         if (C.has_hc) {
             extra_bb_s4 += 2ULL * (mat_bytes(s8_hc, hc_w, C.hc_low_rank) + mat_bytes(s8_hc, C.hc_low_rank + C.n_hc, hc_w));
+            if (!s8_hc) sv_hc += 2ULL * (delta_s8(hc_w, C.hc_low_rank) + delta_s8(C.hc_low_rank + C.n_hc, hc_w));
         }
         if (C.is_ple_layer(li)) {
-            extra_bb_s4 += mat_bytes(s8_hc, hc_w, H) + mat_bytes(s8_hc, H, H);
+            extra_bb_s4 += mat_bytes(s8_ple, hc_w, H) + mat_bytes(s8_ple, H, H);
+            if (!s8_ple) sv_ple += delta_s8(hc_w, H) + delta_s8(H, H);
         }
     }
     if (has_out_hc) {
         extra_bb_s4 += mat_bytes(s8_hc, C.hc_low_rank, hc_w) + mat_bytes(s8_hc, hc_w, C.hc_low_rank);
+        if (!s8_hc) sv_hc += delta_s8(C.hc_low_rank, hc_w) + delta_s8(hc_w, C.hc_low_rank);
     }
     uint64_t one_mlp_s4 = s4_bytes(I, H) * 2 + s4_bytes(H, I);
 
@@ -1158,7 +1242,17 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
 
         int n_dense_l = std::min(C.num_hidden_layers, std::max(0, C.first_k_dense_replace));
         int n_moe_l   = std::max(1, C.num_hidden_layers - n_dense_l);
-        uint64_t sh_bytes = moe_has_shared ? (mat_bytes(s8_bb, SI, H) * 2 + mat_bytes(s8_bb, H, SI)) : 0ULL;
+        uint64_t sh_bytes = moe_has_shared ? (mat_bytes(s8_sh, SI, H) * 2 + mat_bytes(s8_sh, H, SI)) : 0ULL;
+        if (moe_has_shared && !s8_sh) sv_sh = (uint64_t)n_moe_l * (delta_s8(SI, H) * 2 + delta_s8(H, SI));
+        if (out.cfg.has_hc) {
+            uint64_t sv_tot = sv_aq + sv_ak + sv_av + sv_ao + sv_qkv + sv_zg + sv_smot + sv_sh + sv_hc + sv_ple + sv_idx;
+            printf("[OROCHI S8 POLICY] mode=%s mask=0x%03x suffix='%s' | saved=%.1f MiB (qkv=%.1f zg=%.1f aq=%.1f ao=%.1f ak=%.1f av=%.1f smot=%.1f sh=%.1f hc=%.1f ple=%.1f idx=%.1f)\n",
+                   s8_mode_name, (unsigned)s8_mask, s8_cache_sfx.c_str(), (double)sv_tot / 1048576.0,
+                   (double)sv_qkv/1048576.0, (double)sv_zg/1048576.0, (double)sv_aq/1048576.0, (double)sv_ao/1048576.0,
+                   (double)sv_ak/1048576.0, (double)sv_av/1048576.0, (double)sv_smot/1048576.0, (double)sv_sh/1048576.0,
+                   (double)sv_hc/1048576.0, (double)sv_ple/1048576.0, (double)sv_idx/1048576.0);
+            fflush(stdout);
+        }
         uint64_t bb_bytes = full_attn_s4 + lin_s4 + extra_bb_s4 + (uint64_t)n_dense_l * one_mlp_s4 + (uint64_t)n_moe_l * sh_bytes;
         uint64_t rem = (gpu_avail > bb_bytes + 160ULL * 1024 * 1024) ? (gpu_avail - bb_bytes - 160ULL * 1024 * 1024) : 0ULL;
         uint64_t per_l = rem / (uint64_t)n_moe_l;
@@ -1328,24 +1422,24 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             L.ple_norm_conv_off  = alloc_misc(hc_w);                     misc_targets[bp + "ple_norm_conv.weight"]  = L.ple_norm_conv_off;
             L.ple_norm_key_off   = alloc_misc(hc_w);                     misc_targets[bp + "ple_norm_key.weight"]   = L.ple_norm_key_off;
             L.ple_norm_query_off = alloc_misc(hc_w);                     misc_targets[bp + "ple_norm_query.weight"] = L.ple_norm_query_off;
-            L.ple_key            = alloc_mat(s8_hc, hc_w, H);            mat_targets[bp + "ple_key.weight"]         = &L.ple_key;
-            L.ple_value          = alloc_mat(s8_hc, H, H);               mat_targets[bp + "ple_value.weight"]       = &L.ple_value;
+            L.ple_key            = alloc_mat(s8_ple, hc_w, H);           mat_targets[bp + "ple_key.weight"]         = &L.ple_key;
+            L.ple_value          = alloc_mat(s8_ple, H, H);              mat_targets[bp + "ple_value.weight"]       = &L.ple_value;
         }
 
         if (L.is_lin) {
             L.lin_idx = l_cnt++;
             if (!idx.has_tensor(bp + "attn_qkv.weight") && idx.has_tensor(bp + "attn_qkv_gate.weight")) {
-                L.wqkv = alloc_mat(s8_bb, lin_c, H);
-                L.wz   = alloc_mat(s8_bb, lin_vdim, H);
+                L.wqkv = alloc_mat(s8_qkv, lin_c, H);
+                L.wz   = alloc_mat(s8_zg, lin_vdim, H);
                 mat_slice_targets[bp + "attn_qkv_gate.weight"] = {
                     SliceTarget{&L.wqkv, 0},
                     SliceTarget{&L.wz,   (int64_t)lin_c}
                 };
             } else {
-                L.wqkv = alloc_mat(s8_bb, lin_c, H);    mat_targets[bp + "attn_qkv.weight"]  = &L.wqkv;
-                L.wz   = alloc_mat(s8_bb, lin_vdim, H); mat_targets[bp + "attn_gate.weight"] = &L.wz;
+                L.wqkv = alloc_mat(s8_qkv, lin_c, H);    mat_targets[bp + "attn_qkv.weight"]  = &L.wqkv;
+                L.wz   = alloc_mat(s8_zg, lin_vdim, H);  mat_targets[bp + "attn_gate.weight"] = &L.wz;
             }
-            L.wout = alloc_mat(s8_bb, H, lin_vdim); mat_targets[bp + "ssm_out.weight"]   = &L.wout;
+            L.wout = alloc_mat(s8_smot, H, lin_vdim); mat_targets[bp + "ssm_out.weight"]   = &L.wout;
             L.conv1d_off   = alloc_misc(lin_c * C.lin_conv); misc_targets[bp + "ssm_conv1d.weight"] = L.conv1d_off;
             L.alog_off     = alloc_misc(C.lin_nv);           misc_targets[bp + "ssm_a"]             = L.alog_off;
             ssm_a_names.insert(bp + "ssm_a");
@@ -1375,10 +1469,10 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             bool split_q_gate = C.has_q_gate && idx.has_tensor(bp + "attn_gate.weight");
             bool lkev = !idx.has_tensor(bp + "attn_v.weight");
             L.head_dim = lhd; L.n_kv = lnkv; L.k_eq_v = lkev;
-            L.wq = alloc_mat(s8_bb, lqout, H);
-            L.wk = alloc_mat(s8_bb, lkvdim, H);
-            if (!lkev) { L.wv = alloc_mat(s8_bb, lkvdim, H); mat_targets[bp + "attn_v.weight"] = &L.wv; }
-            L.wo = alloc_mat(s8_bb, H, lqdim);  mat_targets[bp + "attn_output.weight"] = &L.wo;
+            L.wq = alloc_mat(s8_aq, lqout, H);
+            L.wk = alloc_mat(s8_ak, lkvdim, H);
+            if (!lkev) { L.wv = alloc_mat(s8_av, lkvdim, H); mat_targets[bp + "attn_v.weight"] = &L.wv; }
+            L.wo = alloc_mat(s8_ao, H, lqdim);  mat_targets[bp + "attn_output.weight"] = &L.wo;
             if (split_q_gate) {
                 remap_targets[bp + "attn_q.weight"]    = RemapTarget{&L.wq, C.num_attention_heads, lhd, lhd * 2, 0,   lrd};
                 remap_targets[bp + "attn_gate.weight"] = RemapTarget{&L.wq, C.num_attention_heads, lhd, lhd * 2, lhd, 0};
@@ -1409,8 +1503,8 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             }
             if (C.has_sparse_indexer) {
                 L.has_indexer    = true;
-                L.idx_q          = alloc_mat(s8_hc, C.indexer_head_count * C.indexer_key_length, H);
-                L.idx_k          = alloc_mat(s8_hc, C.indexer_key_length, H);
+                L.idx_q          = alloc_mat(s8_idx, C.indexer_head_count * C.indexer_key_length, H);
+                L.idx_k          = alloc_mat(s8_idx, C.indexer_key_length, H);
                 L.idx_q_norm_off = alloc_misc(C.indexer_key_length);
                 L.idx_k_norm_off = alloc_misc(C.indexer_key_length);
                 mat_targets[bp + "indexer.q_proj.weight"]  = &L.idx_q;
@@ -1438,9 +1532,9 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             }
             if (moe_has_shared) {
                 L.has_shared_expert = true;
-                L.wgate = alloc_mat(s8_bb, SI, H); mat_targets[bp + "ffn_gate_shexp.weight"] = &L.wgate;
-                L.wup   = alloc_mat(s8_bb, SI, H); mat_targets[bp + "ffn_up_shexp.weight"]   = &L.wup;
-                L.wdown = alloc_mat(s8_bb, H, SI); mat_targets[bp + "ffn_down_shexp.weight"] = &L.wdown;
+                L.wgate = alloc_mat(s8_sh, SI, H); mat_targets[bp + "ffn_gate_shexp.weight"] = &L.wgate;
+                L.wup   = alloc_mat(s8_sh, SI, H); mat_targets[bp + "ffn_up_shexp.weight"]   = &L.wup;
+                L.wdown = alloc_mat(s8_sh, H, SI); mat_targets[bp + "ffn_down_shexp.weight"] = &L.wdown;
             }
             if (moe_has_shgate) {
                 L.has_shared_gate = true;
