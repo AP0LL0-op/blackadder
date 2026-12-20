@@ -20,6 +20,7 @@
 #endif
 
 #include "server/http_server.hpp"
+#include "dit_audio_engine.hpp" // [v2.0-audio]
 
 #include <chrono>
 #include <cstdio>
@@ -129,6 +130,43 @@ int main(int argc, char** argv) {
         return eng.probe_gpu(true) ? 0 : 1;
     }
 
+    // [v2.0-audio] Pure Vulkan 1.2 ACE-Step v1.5 Turbo Music/Audio DiT synthesis subcommand
+    if (argc >= 2 && std::string(argv[1]) == "compose") {
+        audio_dit::ComposeParams cp;
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--dit" && i + 1 < argc) cp.dit_path = argv[++i];
+            else if (a == "--vae" && i + 1 < argc) cp.vae_path = argv[++i];
+            else if (a == "--te" && i + 1 < argc) cp.te_path = argv[++i];
+            else if (a == "--caption" && i + 1 < argc) cp.caption = argv[++i];
+            else if (a == "--lyrics" && i + 1 < argc) cp.lyrics = argv[++i];
+            else if (a == "--keyscale" && i + 1 < argc) cp.keyscale = argv[++i];
+            else if (a == "--timesignature" && i + 1 < argc) cp.timesignature = argv[++i];
+            else if (a == "--language" && i + 1 < argc) cp.vocal_language = argv[++i];
+            else if (a == "--bpm" && i + 1 < argc) cp.bpm = std::atoi(argv[++i]);
+            else if (a == "--duration" && i + 1 < argc) cp.duration = std::strtof(argv[++i], nullptr);
+            else if (a == "--shift" && i + 1 < argc) cp.shift = std::strtof(argv[++i], nullptr);
+            else if (a == "--steps" && i + 1 < argc) cp.steps = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--seed" && i + 1 < argc) cp.seed = std::strtoll(argv[++i], nullptr, 10);
+            else if (a == "--lora" && i + 1 < argc) cp.lora_specs.push_back(argv[++i]);
+            else if (a == "--vae-chunk" && i + 1 < argc) cp.vae_chunk = std::max(32, std::atoi(argv[++i]));
+            else if (a == "--vae-overlap" && i + 1 < argc) cp.vae_overlap = std::max(0, std::atoi(argv[++i]));
+            else if ((a == "-o" || a == "--out") && i + 1 < argc) cp.out_wav = argv[++i];
+            else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
+        }
+        if (cp.dit_path.empty() || cp.vae_path.empty() || cp.te_path.empty() || cp.caption.empty()) {
+            fprintf(stderr, "Usage: %s compose --dit <acestep-v15-turbo-Q8_0.gguf> --vae <vae-BF16.gguf> --te <Qwen3-Embedding-0.6B-Q8_0.gguf> --caption \"...\" [--lyrics \"...\"] [--duration 15] [--steps 8] [--seed 42] [--shift 3.0] [--bpm N] [--lora <path[:scale]>] [--gpu <idx>] -o out.wav\n", argv[0]);
+            return 1;
+        }
+        DenseVulkanEngine vk;
+        vk.requested_gpu_idx = cli_gpu_idx;
+        if (!vk.init_vulkan()) return 1;
+        audio_dit::ComposeStats cst;
+        bool ok = AudioDitEngine::compose(vk, cp, cst);
+        AudioDitEngine::destroy_vk_engine_base(vk);
+        return ok ? 0 : 1;
+    }
+
     std::string subcmd = (argc >= 2) ? std::string(argv[1]) : "";
     bool is_decide_cmd = (subcmd == "decide");
     bool has_subcmd = (subcmd == "run" || is_decide_cmd);
@@ -151,6 +189,7 @@ int main(int argc, char** argv) {
         printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144]\n", argv[0]);
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
+        printf("  %s compose --dit <acestep.gguf> --vae <vae.gguf> --te <qwen3-emb.gguf> --caption \"...\" [--lyrics \"...\"] [--duration 15] [--steps 8] [--seed 42] [--lora <path[:scale]>] [--gpu <idx>] -o out.wav\n", argv[0]); // [v2.0-audio]
         return 0;
     }
 
