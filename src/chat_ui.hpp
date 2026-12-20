@@ -10,7 +10,7 @@ static const char* OROCHI_CHAT_UI_HTML = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070a0e">
-<title>BLACKADDER v2.0 — Vulkan 1.2 Tactical Desk</title>
+<title>BLACKADDER v2.1 — Vulkan 1.2 Tactical Desk</title>
 <style>
 :root{
   --bg:#070a0e;
@@ -1405,7 +1405,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   function renderHero() {
     const hero = document.createElement('div'); hero.className = 'hero';
     hero.innerHTML = '<div class="hero-badge"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#4ef2b0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v10l9 5 9-5V7z"/><path d="M8 12l4-4 4 4-4 4z"/></svg></div>' +
-      '<h1>BLACKADDER v2.0</h1>' +
+      '<h1>BLACKADDER v2.1</h1>' +
       '<p>Tactical pure Vulkan 1.2 inference desk — hot model switching, multi-channel reasoning drawers, and zero-dependency XSS-safe Markdown.</p>';
     const chips = document.createElement('div'); chips.className = 'hero-chips';
     const starters = [
@@ -1820,7 +1820,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   }
   function exportMarkdown() {
     const c = getActiveChat();
-    const lines = ['# ' + (c.title || 'BLACKADDER Chat'), '', '_Exported from BLACKADDER v2.0 (' + (state.health.model || 'unknown') + ')_', ''];
+    const lines = ['# ' + (c.title || 'BLACKADDER Chat'), '', '_Exported from BLACKADDER v2.1 (' + (state.health.model || 'unknown') + ')_', ''];
     if (state.cfg.sys) lines.push('> System: ' + state.cfg.sys.replace(/\n/g, '\n> '), '');
     for (const m of c.messages) {
       if (m.role === 'user') lines.push('## Operator', '', m.content || '', '');
@@ -1836,7 +1836,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   }
   function exportJson() {
     const c = getActiveChat();
-    const payload = { app: 'BLACKADDER v2.0', model: state.health.model || '', config: state.cfg, chat: c };
+    const payload = { app: 'BLACKADDER v2.1', model: state.health.model || '', config: state.cfg, chat: c };
     const slug = (c.title || 'chat').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'chat';
     downloadBlob('blackadder-' + slug + '.json', 'application/json;charset=utf-8', JSON.stringify(payload, null, 2));
   }

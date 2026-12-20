@@ -184,9 +184,16 @@ int main(int argc, char** argv) {
             else if (a == "--prompt" && i + 1 < argc) ireq.prompt = argv[++i];
             else if (a == "--width" && i + 1 < argc) ireq.width = std::atoi(argv[++i]);
             else if (a == "--height" && i + 1 < argc) ireq.height = std::atoi(argv[++i]);
-            else if (a == "--steps" && i + 1 < argc) ireq.steps = std::atoi(argv[++i]);
+            else if (a == "--steps" && i + 1 < argc) { ireq.steps = std::atoi(argv[++i]); ireq.steps_explicit = true; } // [v2.1-qwen-image]
             else if (a == "--seed" && i + 1 < argc) ireq.seed = (uint64_t)std::strtoull(argv[++i], nullptr, 10);
-            else if (a == "--shift" && i + 1 < argc) ireq.shift = std::strtof(argv[++i], nullptr);
+            else if (a == "--shift" && i + 1 < argc) { ireq.shift = std::strtof(argv[++i], nullptr); ireq.shift_explicit = true; } // [v2.1-qwen-image]
+            else if (a == "--cfg" && i + 1 < argc) ireq.cfg = std::strtof(argv[++i], nullptr); // [v2.1-qwen-image]
+            else if (a == "--neg-prompt" && i + 1 < argc) ireq.neg_prompt = argv[++i]; // [v2.1-qwen-image]
+            else if (a == "--ref" && i + 1 < argc) ireq.ref_paths.push_back(argv[++i]); // [v2.1-qwen-image]
+            else if (a == "--strength" && i + 1 < argc) ireq.strength = std::strtof(argv[++i], nullptr); // [v2.1-qwen-image]
+            else if (a == "--mmproj" && i + 1 < argc) ireq.mmproj_path = argv[++i]; // [v2.1-qwen-image]
+            else if (a == "--rgba") ireq.rgba = true; // [v2.1-qwen-image]
+            else if (a == "--no-prefix-cache") ireq.use_prefix_cache = false; // [v2.1-qwen-image]
             else if (a == "--lora" && i + 1 < argc) ireq.lora_specs.push_back(argv[++i]);
             else if ((a == "--threads" || a == "-t") && i + 1 < argc) ireq.threads = std::atoi(argv[++i]);
             else if (a == "--gpu" && i + 1 < argc) ireq.gpu_idx = std::atoi(argv[++i]);
@@ -206,9 +213,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::fclose(f);
-        printf("[IMAGINE] %dx%d steps=%d seed=%llu shift=%.2f | TE=%.1fms (%d tok) | DiT=%.1fms (%.1f ms/step) | VAE=%.1fms | Total=%.2fs | PeakVRAM=%.2f GiB | Leak=%.4f GiB | PNG=%zu B -> %s\n",
-               ireq.width, ireq.height, ireq.steps, (unsigned long long)ireq.seed, ireq.shift,
-               ires.te_ms, ires.n_txt, ires.dit_ms, ires.dit_ms / std::max(1, ireq.steps),
+        int eff_steps = ireq.steps_explicit ? ireq.steps : (ires.arch == "qwen-image-2.1" ? 20 : 8);
+        printf("[IMAGINE:%s] %dx%d steps=%d cfg=%.2f seed=%llu shift=%.2f pfx_cache=%s | TE=%.1fms (%d/%d tok) | DiT=%.1fms (%.1f ms/step) | VAE=%.1fms | Total=%.2fs | PeakVRAM=%.2f GiB | Leak=%.4f GiB | PNG=%zu B -> %s\n",
+               ires.arch.c_str(), ireq.width, ireq.height, eff_steps, ires.cfg_used,
+               (unsigned long long)ireq.seed, ireq.shift, ires.prefix_cache_used ? "FP16" : "OFF",
+               ires.te_ms, ires.n_txt, ires.n_uncond_txt, ires.dit_ms, ires.dit_ms / std::max(1, eff_steps),
                ires.vae_ms, ires.total_s, ires.peak_vram_gib, ires.leak_gib, ires.png_bytes.size(), out_path.c_str());
         return 0;
     }
@@ -224,7 +233,7 @@ int main(int argc, char** argv) {
         }
     }
     if (spec.empty()) {
-        printf("BLACKADDER v2.0 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% ROCm · 0%% Python)\n");
+        printf("BLACKADDER v2.1 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% ROCm · 0%% Python)\n");
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--mmproj <mmproj.gguf> --image <img.jpg>] [--lora <path[:scale]>] [--gpu <idx>] [--mtp-draft N] [--no-mtp]\n", argv[0]); // [v2.0-vision]
@@ -232,7 +241,7 @@ int main(int argc, char** argv) {
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
         printf("  %s compose --dit <acestep.gguf> --vae <vae.gguf> --te <qwen3-emb.gguf> --caption \"...\" [--lyrics \"...\"] [--duration 15] [--steps 8] [--seed 42] [--lora <path[:scale]>] [--gpu <idx>] -o out.wav\n", argv[0]); // [v2.0-audio]
-        printf("  %s imagine --dit <z_image.gguf> --vae <ae.safetensors> --te <qwen3-4b.gguf> --prompt \"...\" [--width 1024] [--height 1024] [--steps 8] [--seed 42] [--shift 3.0] [--lora <p[:s]>] [--gpu <idx>] -o out.png\n", argv[0]); // [v2.0-image]
+        printf("  %s imagine --dit <z_image|qwen21.gguf> --vae <ae|qwen21_vae.safetensors> --te <qwen3.gguf> --prompt \"...\" [--neg-prompt \"...\"] [--cfg F] [--ref img.png] [--strength 0.75] [--rgba] [--no-prefix-cache] [--width 1024] [--height 1024] [--steps N] [--seed 42] [--shift F] [--lora <p[:s]>] [--gpu <idx>] -o out.png\n", argv[0]); // [v2.0-image] [v2.1-qwen-image]
         return 0;
     }
 

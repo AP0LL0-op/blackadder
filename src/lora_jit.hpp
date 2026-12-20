@@ -37,9 +37,12 @@ struct LoraMatrix {
     int r = 0;               // LoRA rank
     float alpha = 0.0f;      // effective alpha (before r or sqrt(r) division)
     float eff_scale = 0.0f;  // user_scale * (alpha / (use_rslora ? sqrt(r) : r))
+    float user_scale = 1.0f; // [v2.1-qwen-image] raw user multiplier (for DoRA blending)
+    float base_scale = 1.0f; // [v2.1-qwen-image] alpha / denom (without user_scale)
     bool is_hf_layout = false; // true = HF split-half RoPE row order; false = GGUF source row order
     std::vector<float> A;    // [r, K] row-major FP32
     std::vector<float> B;    // [M, r] row-major FP32
+    std::vector<float> dora_scale; // [v2.1-qwen-image] optional [M] DoRA row magnitude vector
 };
 
 struct LoadedLoraInfo {
@@ -519,6 +522,32 @@ static inline std::string hf_to_gguf_tensor_name(const std::string& raw_base) {
     if (s == "model.embed_tokens" || s == "embed_tokens" ||
         s == "model.language_model.embed_tokens" || s == "language_model.model.embed_tokens")
         return "token_embd.weight";
+    // [v2.1-qwen-image] ComfyUI / Diffusers Qwen-Image-2.1 DiT keys
+    if (detail::starts_with(s, "diffusion_model.transformer_blocks."))
+        return s.substr(16) + ".weight";
+    if (detail::starts_with(s, "transformer_blocks."))
+        return s + ".weight";
+    if (detail::starts_with(s, "lora_unet_transformer_blocks_")) {
+        std::string tail = s.substr(29);
+        size_t us = tail.find('_');
+        if (us != std::string::npos) {
+            std::string bidx = tail.substr(0, us);
+            bool digits = !bidx.empty();
+            for (char c : bidx) if (!std::isdigit((unsigned char)c)) { digits = false; break; }
+            if (digits) {
+                std::string r = tail.substr(us + 1);
+                std::string bp = "transformer_blocks." + bidx + ".";
+                if (r == "attn_to_q")     return bp + "attn.to_q.weight";
+                if (r == "attn_to_k")     return bp + "attn.to_k.weight";
+                if (r == "attn_to_v")     return bp + "attn.to_v.weight";
+                if (r == "attn_to_out_0") return bp + "attn.to_out.0.weight";
+                if (r == "img_mlp_gate_up")    return bp + "img_mlp.gate_up.weight";
+                if (r == "img_mlp_gate_layer") return bp + "img_mlp.gate_layer.weight";
+                if (r == "img_mlp_proj")       return bp + "img_mlp.proj.weight";
+                if (r == "img_mlp_out")        return bp + "img_mlp.out.weight";
+            }
+        }
+    }
     // Already a GGUF-style blk.N.* name?
     if (detail::starts_with(s, "blk.")) return s + ".weight";
     return s + ".weight";
@@ -873,8 +902,8 @@ public:
             i = obj_end + 1;
         }
 
-        // Pair ...lora_A(.<adapter>)?.weight with ...lora_B(.<adapter>)?.weight
-        struct Pair { const Stt* a = nullptr; const Stt* b = nullptr; };
+        // Pair ...lora_A(.<adapter>)?.weight with ...lora_B(.<adapter>)?.weight (+ optional .alpha / .dora_scale)
+        struct Pair { const Stt* a = nullptr; const Stt* b = nullptr; const Stt* alpha = nullptr; const Stt* dora = nullptr; }; // [v2.1-qwen-image]
         std::unordered_map<std::string, Pair> pairs;
         auto match_ab = [](const std::string& name, const char* tag, std::string& out_base) -> bool {
             size_t pos = name.rfind(tag);
@@ -898,6 +927,8 @@ public:
             std::string base;
             if (match_ab(t.name, ".lora_A", base)) pairs[base].a = &t;
             else if (match_ab(t.name, ".lora_B", base)) pairs[base].b = &t;
+            else if (detail::ends_with(t.name, ".dora_scale")) pairs[t.name.substr(0, t.name.size() - 11)].dora = &t; // [v2.1-qwen-image]
+            else if (detail::ends_with(t.name, ".alpha")) pairs[t.name.substr(0, t.name.size() - 6)].alpha = &t; // [v2.1-qwen-image]
         }
 
         auto load_st_f32 = [&](const Stt& t, std::vector<float>& dst) -> bool {
@@ -948,6 +979,10 @@ public:
                     break;
                 }
             }
+            if (pr.alpha) { // [v2.1-qwen-image] per-tensor alpha scalar
+                std::vector<float> av;
+                if (load_st_f32(*pr.alpha, av) && !av.empty() && std::isfinite(av[0])) alpha = av[0];
+            }
             float denom = use_rslora ? std::sqrt((float)eff_r) : (float)eff_r;
             if (denom <= 0.0f) denom = (float)ra;
 
@@ -963,15 +998,53 @@ public:
             lm.K = (int)K;
             lm.r = (int)ra;
             lm.alpha = alpha;
-            lm.eff_scale = user_scale * (alpha / denom);
+            lm.user_scale = user_scale;
+            lm.base_scale = alpha / denom;
+            lm.eff_scale = user_scale * lm.base_scale;
             lm.is_hf_layout = true;
             if (!load_st_f32(*pr.a, lm.A) || !load_st_f32(*pr.b, lm.B)) {
                 std::fclose(f);
                 return false;
             }
+            if (pr.dora) { // [v2.1-qwen-image] optional DoRA magnitude vector
+                if (!load_st_f32(*pr.dora, lm.dora_scale) || lm.dora_scale.size() != (size_t)M) {
+                    std::fclose(f);
+                    out_err = "DoRA scale size mismatch for " + kv.first;
+                    return false;
+                }
+            }
             if (rep_r == 0) { rep_r = lm.r; rep_alpha = lm.alpha; }
-            add_entry(std::move(lm));
-            added++;
+            // [v2.1-qwen-image] Split fused ComfyUI img_mlp.gate_up into unfused gate_layer + proj (qwen_image_2_1.hpp:268-270)
+            if (detail::ends_with(lm.gguf_name, ".img_mlp.gate_up.weight") && (lm.M % 2) == 0) {
+                int halfM = lm.M / 2;
+                std::string pfx = lm.gguf_name.substr(0, lm.gguf_name.size() - std::strlen("gate_up.weight"));
+                size_t br_half = (size_t)halfM * (size_t)lm.r;
+                LoraMatrix lg, lp;
+                lg.gguf_name = pfx + "gate_layer.weight";
+                lg.hf_name = lg.gguf_name;
+                lg.M = halfM; lg.K = lm.K; lg.r = lm.r; lg.alpha = lm.alpha;
+                lg.user_scale = lm.user_scale; lg.base_scale = lm.base_scale; lg.eff_scale = lm.eff_scale;
+                lg.is_hf_layout = lm.is_hf_layout;
+                lg.A = lm.A;
+                lg.B.assign(lm.B.begin(), lm.B.begin() + (ptrdiff_t)br_half);
+                if (!lm.dora_scale.empty()) lg.dora_scale.assign(lm.dora_scale.begin(), lm.dora_scale.begin() + halfM);
+
+                lp.gguf_name = pfx + "proj.weight";
+                lp.hf_name = lp.gguf_name;
+                lp.M = halfM; lp.K = lm.K; lp.r = lm.r; lp.alpha = lm.alpha;
+                lp.user_scale = lm.user_scale; lp.base_scale = lm.base_scale; lp.eff_scale = lm.eff_scale;
+                lp.is_hf_layout = lm.is_hf_layout;
+                lp.A = std::move(lm.A);
+                lp.B.assign(lm.B.begin() + (ptrdiff_t)br_half, lm.B.end());
+                if (!lm.dora_scale.empty()) lp.dora_scale.assign(lm.dora_scale.begin() + halfM, lm.dora_scale.end());
+
+                add_entry(std::move(lg));
+                add_entry(std::move(lp));
+                added += 2;
+            } else {
+                add_entry(std::move(lm));
+                added++;
+            }
         }
         std::fclose(f);
         if (added == 0) {
@@ -1014,11 +1087,38 @@ private:
                 continue;
             }
             const float* b_row = m.B.data() + (size_t)row * (size_t)m.r;
-            for (int j = 0; j < m.r; ++j) {
-                float coef = m.eff_scale * b_row[j];
-                if (coef == 0.0f) continue;
-                const float* a_row = m.A.data() + (size_t)j * (size_t)K;
-                for (int k = 0; k < K; ++k) row_f[k] += coef * a_row[k];
+            if (!m.dora_scale.empty() && (size_t)row < m.dora_scale.size()) { // [v2.1-qwen-image] exact DoRA row magnitude decomposition
+                std::vector<float> base_row;
+                const bool blend = (m.user_scale != 1.0f);
+                if (blend) base_row.assign(row_f, row_f + K);
+                const float sc = blend ? m.base_scale : m.eff_scale;
+                for (int j = 0; j < m.r; ++j) {
+                    float coef = sc * b_row[j];
+                    if (coef == 0.0f) continue;
+                    const float* a_row = m.A.data() + (size_t)j * (size_t)K;
+                    for (int k = 0; k < K; ++k) row_f[k] += coef * a_row[k];
+                }
+                double ss = 0.0;
+                for (int k = 0; k < K; ++k) ss += (double)row_f[k] * (double)row_f[k];
+                float norm = (float)std::sqrt(ss);
+                if (norm > 1e-8f) {
+                    float mag_ratio = m.dora_scale[row] / norm;
+                    if (blend) {
+                        for (int k = 0; k < K; ++k) {
+                            float dora_v = row_f[k] * mag_ratio;
+                            row_f[k] = base_row[k] + m.user_scale * (dora_v - base_row[k]);
+                        }
+                    } else {
+                        for (int k = 0; k < K; ++k) row_f[k] *= mag_ratio;
+                    }
+                }
+            } else {
+                for (int j = 0; j < m.r; ++j) {
+                    float coef = m.eff_scale * b_row[j];
+                    if (coef == 0.0f) continue;
+                    const float* a_row = m.A.data() + (size_t)j * (size_t)K;
+                    for (int k = 0; k < K; ++k) row_f[k] += coef * a_row[k];
+                }
             }
         }
     }

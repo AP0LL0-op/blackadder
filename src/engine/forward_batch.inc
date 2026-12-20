@@ -442,12 +442,12 @@
                 sp_gpuw_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv_all0).count();
                 return;
             }
-            if (!skip_lm) {
+            if (!skip_lm || capture_layer_idx == C.num_hidden_layers - 1) { // [v2.1-qwen-image]
                 VkBufferCopy c_rb_fin{0, 0, (VkDeviceSize)B * H * 4};
                 vkCmdCopyBuffer(cmd, b_x_b.buf, b_rb.buf, 1, &c_rb_fin);
             }
             submit_and_wait();
-            if (capture_layer_idx >= 0 && capture_layer_idx + 1 < C.num_hidden_layers) { // [v2.0-image]
+            if (capture_layer_idx >= 0 && capture_layer_idx < C.num_hidden_layers) { // [v2.1-qwen-image]
                 captured_hidden.resize((size_t)B * (size_t)H);
                 std::memcpy(captured_hidden.data(), rb, (size_t)B * (size_t)H * 4ULL);
             }
