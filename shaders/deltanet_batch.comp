@@ -57,8 +57,9 @@ void main() {
     uint rb = tid >> 7u;      // 0..3
     uint r0 = rb << 5u;       // 0, 32, 64, 96
 
-    uint nk = pc.n_k_heads & 0x7FFFFFFFu;
-    bool tiled_v = (pc.n_k_heads & 0x80000000u) != 0u;
+    uint nk = pc.n_k_heads & 0x3FFFFFFFu;
+    bool tiled_v  = (pc.n_k_heads & 0x80000000u) != 0u;
+    bool sig_gate = (pc.n_k_heads & 0x40000000u) != 0u;
     uint gqa = pc.n_v_heads / nk;
     uint hk  = tiled_v ? (hv % nk) : (hv / gqa);
     uint k_base = nk * 128u;
@@ -199,8 +200,8 @@ void main() {
         if (rb == 0u) {
             float inv_rms = inversesqrt(o_ss / 128.0 + pc.rms_eps);
             float zv = Z[b * z_str + hv * 128u + d];
-            float silu_z = zv / (1.0 + exp(-zv));
-            Out[b * pc.aout_dim + hv * 128u + d] = (out_d * inv_rms * nw) * silu_z;
+            float z_gate = sig_gate ? (1.0 / (1.0 + exp(-zv))) : (zv / (1.0 + exp(-zv)));
+            Out[b * pc.aout_dim + hv * 128u + d] = (out_d * inv_rms * nw) * z_gate;
         }
     }
 

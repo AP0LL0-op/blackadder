@@ -303,6 +303,14 @@ int main(int argc, char** argv) {
             eng.verify_batch(&last_id, 1, (int)ids.size() - 1, false, &nxt);
         else
             nxt = eng.step(last_id, (int)ids.size() - 1, false);
+    } else if (eng.model.cfg.is_moe) {
+        int BMAX = orochi::DenseVulkanEngine::MAX_MOE_PREFILL_B;
+        int n_pf = (int)ids.size() - 1;
+        for (int off = 0; off < n_pf; off += BMAX) {
+            int bc = std::min(BMAX, n_pf - off);
+            eng.prefill_moe_batch(ids.data() + off, bc, off, true);
+        }
+        nxt = eng.step(ids.back(), (int)ids.size() - 1, false);
     } else {
         for (size_t i = 0; i + 1 < ids.size(); ++i) eng.step(ids[i], (int)i, true);
         nxt = eng.step(ids.back(), (int)ids.size() - 1, false);
@@ -335,7 +343,7 @@ int main(int argc, char** argv) {
             }
             nxt = emitted.back();
         }
-    } else if (eng.ngram_spec_enabled && eng.all_gpu_batch_active && eng.samp_temp <= 1e-4f) {
+    } else if (eng.ngram_spec_enabled && (eng.all_gpu_batch_active || eng.model.cfg.is_moe) && eng.samp_temp <= 1e-4f) {
         std::vector<int> emitted;
         int pos_cur = (int)ids.size();
         bool stop_hit = false;

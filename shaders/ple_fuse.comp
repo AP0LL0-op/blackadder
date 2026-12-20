@@ -1,0 +1,130 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// OROCHI Pure Vulkan 1.2 — Layer-1 Sparse PLE Fusion for qwen4exp (Wave32/Wave64 agnostic)
+// Matches qwen4exp_upstream.cpp build_ple() exactly (norms pre-folded 1+w; dilated causal conv1d):
+//   Dispatch: (n_hc, 1, 1) x 256 threads — 1 WG per HC stream, zero cross-WG barriers, loops b=0..B-1.
+//   mode 0: grouped RMSNorm(ple_k) & grouped RMSNorm(res_hc) -> signed-sqrt sigmoid gate
+//           -> gated = ple_v * gate -> grouped RMSNorm(gated) -> dilated causal conv1d (kern=4, dil=3, hist=9)
+//           -> silu -> res_hc += gated + conv_out
+//   mode 1: replay saved NormSave[0..B-1] into conv_st ring buffer (for exact speculative rollback)
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer          ResHC    { float res_hc[];    }; // [B, n_hc * H]
+layout(std430, binding = 1) readonly buffer PleK     { float ple_k[];     }; // [B, n_hc * H]
+layout(std430, binding = 2) readonly buffer PleV     { float ple_v[];     }; // [B, H]
+layout(std430, binding = 3) readonly buffer Misc     { float misc[];      }; // norms + conv1d[W, kern]
+layout(std430, binding = 4) buffer          ConvSt   { float conv_st[];   }; // [n_hc * H * hist] ring buffer
+layout(std430, binding = 5) buffer          NormSave { float norm_save[]; }; // [MAX_NGRAM_B, n_hc * H]
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  B;
+    uint  H;
+    uint  n_hc;
+    uint  pos0;
+    uint  kern;
+    uint  dil;
+    uint  norm_k_off;
+    uint  norm_q_off;
+    uint  norm_c_off;
+    uint  conv_w_off;
+    float eps;
+    uint  save_norm;
+} pc;
+
+shared float s_sg[16];
+
+float wg_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg[i];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint s   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (s >= pc.n_hc || pc.kern < 1u) return;
+
+    uint W    = pc.n_hc * pc.H;
+    uint hist = (pc.kern - 1u) * pc.dil;
+    uint w_s  = s * pc.H;
+    float inv_sqrt_h = inversesqrt(float(pc.H));
+
+    if (pc.mode == 1u) {
+        if (hist == 0u) return;
+        for (uint b = 0u; b < pc.B; ++b) {
+            uint slot = (pc.pos0 + b) % hist;
+            uint nb   = b * W + w_s;
+            for (uint i = tid; i < pc.H; i += 256u) {
+                uint ch = w_s + i;
+                conv_st[ch * hist + slot] = norm_save[nb + i];
+            }
+        }
+        return;
+    }
+
+    for (uint b = 0u; b < pc.B; ++b) {
+        uint xbase = b * W + w_s;
+        uint vbase = b * pc.H;
+        uint p_pos = pc.pos0 + b;
+
+        // 1. Grouped RMSNorm sums for ple_k[s] and res_hc[s]
+        float ssk = 0.0, ssq = 0.0;
+        for (uint i = tid; i < pc.H; i += 256u) {
+            float kv = ple_k[xbase + i];
+            float qv = res_hc[xbase + i];
+            ssk = fma(kv, kv, ssk);
+            ssq = fma(qv, qv, ssq);
+        }
+        float inv_k = inversesqrt(wg_sum(ssk) / float(pc.H) + pc.eps);
+        float inv_q = inversesqrt(wg_sum(ssq) / float(pc.H) + pc.eps);
+
+        // 2. Per-stream dot(norm(k), norm(q)) / sqrt(H) -> signed-sqrt sigmoid gate
+        float dp = 0.0;
+        for (uint i = tid; i < pc.H; i += 256u) {
+            float kn = ple_k[xbase + i]  * inv_k * misc[pc.norm_k_off + w_s + i];
+            float qn = res_hc[xbase + i] * inv_q * misc[pc.norm_q_off + w_s + i];
+            dp = fma(kn, qn, dp);
+        }
+        float sc = wg_sum(dp) * inv_sqrt_h;
+        float sgn = (sc > 0.0) ? 1.0 : ((sc < 0.0) ? -1.0 : 0.0);
+        float gate = 1.0 / (1.0 + exp(-(sgn * sqrt(max(abs(sc), 1e-6)))));
+
+        // 3. Grouped RMSNorm on gated = ple_v * gate
+        float ssg = 0.0;
+        for (uint i = tid; i < pc.H; i += 256u) {
+            float gv = ple_v[vbase + i] * gate;
+            ssg = fma(gv, gv, ssg);
+        }
+        float inv_g = inversesqrt(wg_sum(ssg) / float(pc.H) + pc.eps);
+
+        // 4. Dilated causal depthwise conv1d + SiLU + residual add into res_hc
+        uint wslot = (hist > 0u) ? (p_pos % hist) : 0u;
+        for (uint i = tid; i < pc.H; i += 256u) {
+            uint ch = w_s + i;
+            float gv = ple_v[vbase + i] * gate;
+            float nm = gv * inv_g * misc[pc.norm_c_off + ch];
+            if (pc.save_norm != 0u) norm_save[b * W + ch] = nm;
+
+            float acc = 0.0;
+            uint wb = pc.conv_w_off + ch * pc.kern;
+            uint sb = ch * hist;
+            for (uint k = 0u; k + 1u < pc.kern; ++k) {
+                uint back = (pc.kern - 1u - k) * pc.dil;
+                uint rslot = (p_pos + hist - back) % hist;
+                acc = fma(conv_st[sb + rslot], misc[wb + k], acc);
+            }
+            acc = fma(nm, misc[wb + pc.kern - 1u], acc);
+            if (hist > 0u) conv_st[sb + wslot] = nm;
+
+            float co = acc / (1.0 + exp(-acc));
+            res_hc[xbase + i] = res_hc[xbase + i] + gv + co;
+        }
+    }
+}

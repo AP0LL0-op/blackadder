@@ -77,6 +77,8 @@ public:
     VkBuf b_x_b, b_xn_b, b_q_b, b_k_b, b_v_b, b_qrot_b, b_qkv_b, b_qkv_act_b, b_z_b, b_aout_b, b_sub_b, b_gate_b, b_up_b, b_h_b;
     // MoE batched hot-expert scratch buffers & zero-RAM-overhead online hot-expert swapper
     VkBuf b_egate, b_eup, b_eh, b_eout, b_exp_stg;
+    VkBuf b_moe_xin{}, b_moe_g{}, b_moe_u{}, b_moe_h{}, b_moe_out{};
+    bool moe_grouped_gpu_active = false;
     std::vector<std::vector<int>> exp_slot;      // [L][num_experts]: >=0 GPU slot, <0 CPU slot -(cs+1)
     std::vector<std::vector<uint32_t>> exp_hits; // [L][num_experts]: live router frequency
     uint64_t moe_gpu_hits_total = 0, moe_cpu_misses_total = 0;
@@ -88,6 +90,8 @@ public:
     VkPipe p_s1_q, p_s1_k, p_s1_v, p_s1_o, p_s1_g, p_s1_u, p_s1_d, p_s1_dt, p_s1_qkv, p_s1_z;
     // MoE pipelines (router + batched GPU hot experts across 4 slabs)
     VkPipe p_router, p_sl_eg[4], p_sl_eu[4], p_sl_ed[4], p_s0_eg, p_s0_eu, p_s0_ed, p_s1_eg, p_s1_eu, p_s1_ed, p_eswiglu, p_ered;
+    VkPipe p_sl_eg_m[4]{}, p_sl_eu_m[4]{}, p_sl_ed_m[4]{}, p_eswiglu_m{};
+    VkPipe p_bl_eg_dyn[4]{}, p_bl_eu_dyn[4]{}, p_bl_ed_dyn[4]{}, p_add_sub_dyn{}, p_add_moe_dyn{};
     // Core ops
     VkPipe p_rmsnorm, p_rmsnorm_sub, p_rmsnorm_f, p_rmsnorm_fb, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;
@@ -173,6 +177,7 @@ public:
     std::vector<std::vector<float>> tl_out; // [nt][H] L1-resident thread-private W_down_T accumulators
     static constexpr int MAX_SPEC_B = 16;
     static constexpr int MAX_PREFILL_B = 64;
+    static constexpr int MAX_MOE_PREFILL_B = 64;
     int spec_k = 0;           // 0 = Single-Pass 4-bit GPU + 2-bit Exact-Gate Cold (~15 tok/s!); set OROCHI_SPEC_K=5 for batched verify
     float s2_1tok_gate_thr = -0.10f; // Exact 2-bit W_gate firing threshold for B=1 single-pass (OROCHI_S2_1TOK_THR)
     int spec_draft_k = 384;   // Fast Dual-Brain draft K_COLD (verified 100% exact 17,408/17,408 in 4-bit S4!)

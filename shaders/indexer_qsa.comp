@@ -1,0 +1,237 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// OROCHI Pure Vulkan 1.2 — QSA Sparse Attention Indexer for qwen4exp (Wave32/Wave64 agnostic)
+// Matches qwen4exp_upstream.cpp build_qsa_sel():
+//   - Pools every kpool=4 raw indexer keys (mean -> RMSNorm -> NEOX RoPE at first member's pos = p*kpool)
+//   - Stores pooled keys as packed FP16x2 (half memory, 40 MiB @ 64K across 10 full-attn layers)
+//   - Stores only pool_acc[10, 128] (5 KiB) for the incomplete tail (tail <= 3 always kept unconditionally)
+//   - Scores: sum_{h=0..n_h-1} max(0, dot(q_h, k_pool)) * inversesqrt(idx_dim) (>= 0 -> exact IEEE uint radix!)
+//   - Exact 4-pass 8-bit MSB radix threshold Top-K selects exactly top_pools (512) unique pools
+// Modes:
+//   mode 0: append k_raw[b=0..B-1] to pool_acc; on block complete ((pos % kpool) == kpool-1), norm+NEOX-RoPE+store
+//           dispatch(1, 1, 1) x 128
+//   mode 1: norm + NEOX-RoPE idx_q[b, 0..n_h-1, 0..idx_dim-1] at pos = pos0 + b
+//           dispatch2d(n_h, B) x 128
+//   mode 2: score completed pools p=0..n_complete-1 for token tok_idx (in idx_q_rot)
+//           dispatch((n_complete + 3) / 4, 1, 1) x 128 (1 warp/subgroup-per-pool or 4 pools/WG)
+//   mode 3: exact 4-pass 8-bit radix Top-K -> writes exactly top_pools indices into sel_pools[0..top_pools-1]
+//           dispatch(1, 1, 1) x 256
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer IdxKRaw   { float k_raw[];    }; // [B, idx_dim]
+layout(std430, binding = 1) readonly buffer IdxQRaw   { float q_raw[];    }; // [B, n_h * idx_dim]
+layout(std430, binding = 2) readonly buffer Misc      { float misc[];     }; // idx_k_norm, idx_q_norm (1+w folded)
+layout(std430, binding = 3) buffer          PoolAcc   { float pool_acc[]; }; // [n_full * idx_dim]
+layout(std430, binding = 4) buffer          PoolKeys  { uint  pool_k[];   }; // [n_full * max_pools * (idx_dim/2)] FP16x2
+layout(std430, binding = 5) buffer          QRotIdx   { float q_rot[];    }; // [n_h * idx_dim]
+layout(std430, binding = 6) buffer          Scores    { float scores[];   }; // [max_pools]
+layout(std430, binding = 7) writeonly buffer SelPools { uint  sel_p[];    }; // [top_pools]
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  full_idx;     // 0..n_full-1
+    uint  max_pools;    // max_ctx / kpool
+    uint  pos0;         // sequence position of token b=0 (or single token pos)
+    uint  B;            // batch size for mode 0 / token index for mode 1
+    uint  idx_dim;      // 128
+    uint  n_h;          // 4
+    uint  rot_dim;      // 64 (NEOX)
+    uint  kpool;        // 4
+    uint  n_complete;   // completed pools = (pos + 1) / kpool
+    uint  top_pools;    // 512 (= top_k / kpool)
+    uint  k_norm_off;
+    uint  q_norm_off;
+    float eps;
+    float rope_theta;
+    float inv_sqrt_d;
+} pc;
+
+shared float s_buf[256];
+shared float s_sg[16];
+shared uint  s_hist[256];
+shared uint  s_cnt[4]; // [0]=target_rem, [1]=prefix, [2]=strict_cnt, [3]=tie_cnt
+
+float wg_sum_128(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg[i];
+    barrier();
+    return tot;
+}
+
+uint score_to_u32(float v) {
+    if (isnan(v) || v <= 0.0) return 0u;
+    return floatBitsToUint(v);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint D   = pc.idx_dim;
+    uint D2  = D >> 1u;
+    uint half_r = pc.rot_dim >> 1u;
+
+    if (pc.mode == 0u) {
+        uint acc_base = pc.full_idx * D;
+        uint pk_base  = pc.full_idx * pc.max_pools * D2;
+        float inv_kp  = 1.0 / float(pc.kpool);
+        for (uint b = 0u; b < pc.B; ++b) {
+            uint pos = pc.pos0 + b;
+            uint m   = pos % pc.kpool;
+            uint p   = pos / pc.kpool;
+            float v  = (tid < D) ? k_raw[b * D + tid] : 0.0;
+            float a  = (tid < D) ? ((m == 0u) ? v : (pool_acc[acc_base + tid] + v)) : 0.0;
+            if (tid < D) pool_acc[acc_base + tid] = a;
+
+            if (m + 1u == pc.kpool && p < pc.max_pools) {
+                float mv = (tid < D) ? (a * inv_kp) : 0.0;
+                float ss = wg_sum_128(mv * mv);
+                float inv_r = inversesqrt(ss / float(D) + pc.eps);
+                if (tid < D) s_buf[tid] = mv * inv_r * misc[pc.k_norm_off + tid];
+                barrier();
+                float block_pos = float(p * pc.kpool);
+                float rv = 0.0;
+                if (tid < D) {
+                    rv = s_buf[tid];
+                    if (tid < half_r) {
+                        float ang = block_pos * pow(pc.rope_theta, -float(2u * tid) / float(pc.rot_dim));
+                        rv = s_buf[tid] * cos(ang) - s_buf[tid + half_r] * sin(ang);
+                    } else if (tid < pc.rot_dim) {
+                        uint j = tid - half_r;
+                        float ang = block_pos * pow(pc.rope_theta, -float(2u * j) / float(pc.rot_dim));
+                        rv = s_buf[tid] * cos(ang) + s_buf[j] * sin(ang);
+                    }
+                    s_buf[128u + tid] = rv;
+                }
+                barrier();
+                if (tid < D2) {
+                    pool_k[pk_base + p * D2 + tid] = packHalf2x16(vec2(s_buf[128u + tid * 2u], s_buf[128u + tid * 2u + 1u]));
+                }
+                barrier();
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint h = gl_WorkGroupID.x;
+        if (h >= pc.n_h) return;
+        uint tok = pc.B; // token index inside q_raw
+        uint qb  = (tok * pc.n_h + h) * D;
+        float qv = (tid < D) ? q_raw[qb + tid] : 0.0;
+        float ss = wg_sum_128(qv * qv);
+        float inv_r = inversesqrt(ss / float(D) + pc.eps);
+        if (tid < D) s_buf[tid] = qv * inv_r * misc[pc.q_norm_off + tid];
+        barrier();
+        if (tid < D) {
+            float rv = s_buf[tid];
+            float p_f = float(pc.pos0);
+            if (tid < half_r) {
+                float ang = p_f * pow(pc.rope_theta, -float(2u * tid) / float(pc.rot_dim));
+                rv = s_buf[tid] * cos(ang) - s_buf[tid + half_r] * sin(ang);
+            } else if (tid < pc.rot_dim) {
+                uint j = tid - half_r;
+                float ang = p_f * pow(pc.rope_theta, -float(2u * j) / float(pc.rot_dim));
+                rv = s_buf[tid] * cos(ang) + s_buf[j] * sin(ang);
+            }
+            q_rot[h * D + tid] = rv;
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // 1 pool per 128-thread WG? No: 2 lanes per pair -> 64 threads handle D=128 (2 elements/thread), 2 pools/WG
+        // Wait: 128 threads, 1 pool/WG keeps Wave32/Wave64 completely agnostic and loads q_rot ONCE per 4 pools!
+        uint p0 = gl_WorkGroupID.x * 4u;
+        uint pk_base = pc.full_idx * pc.max_pools * D2;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint p = p0 + k;
+            if (p >= pc.n_complete) break;
+            vec2 kv = (tid < D2) ? unpackHalf2x16(pool_k[pk_base + p * D2 + tid]) : vec2(0.0);
+            float tot = 0.0;
+            for (uint h = 0u; h < pc.n_h; ++h) {
+                float dpart = 0.0;
+                if (tid < D2) {
+                    uint qb = h * D + tid * 2u;
+                    dpart = fma(kv.x, q_rot[qb], kv.y * q_rot[qb + 1u]);
+                }
+                float dp = wg_sum_128(dpart);
+                if (tid == 0u) tot += max(0.0, dp);
+            }
+            if (tid == 0u) scores[p] = tot * pc.inv_sqrt_d;
+        }
+        return;
+    }
+
+    // mode == 3u: single-WG (128 threads) exact 4-pass 8-bit MSB radix threshold Top-K
+    {
+        uint N = pc.n_complete;
+        uint K = min(pc.top_pools, N);
+        if (tid == 0u) {
+            s_cnt[0] = K;   // remaining ranks wanted (1..K-th largest)
+            s_cnt[1] = 0u;  // matched prefix value
+            s_cnt[2] = 0u;  // strict count
+            s_cnt[3] = 0u;  // tie count
+        }
+        barrier();
+
+        for (int pass = 0; pass < 4; ++pass) {
+            uint shift = uint((3 - pass) * 8);
+            uint mask_prev = (pass == 0) ? 0u : (~0u << (shift + 8u));
+            uint prefix = s_cnt[1];
+            uint rem = s_cnt[0];
+
+            s_hist[tid] = 0u;
+            s_hist[tid + 128u] = 0u;
+            barrier();
+
+            for (uint p = tid; p < N; p += 128u) {
+                uint u = score_to_u32(scores[p]);
+                if ((u & mask_prev) == prefix) {
+                    uint bkt = (u >> shift) & 0xFFu;
+                    atomicAdd(s_hist[bkt], 1u);
+                }
+            }
+            barrier();
+
+            if (tid == 0u) {
+                uint acc = 0u;
+                uint pick = 0u;
+                for (int b = 255; b >= 0; --b) {
+                    uint c = s_hist[b];
+                    if (acc + c >= rem) {
+                        pick = uint(b);
+                        s_cnt[0] = rem - acc;
+                        s_cnt[1] = prefix | (pick << shift);
+                        break;
+                    }
+                    acc += c;
+                }
+            }
+            barrier();
+        }
+
+        uint thr = s_cnt[1];
+        for (uint p = tid; p < N; p += 128u) {
+            uint u = score_to_u32(scores[p]);
+            if (u > thr) {
+                uint o = atomicAdd(s_cnt[2], 1u);
+                if (o < K) sel_p[o] = p;
+            }
+        }
+        barrier();
+        uint base_tie = s_cnt[2];
+        if (base_tie < K) {
+            for (uint p = tid; p < N; p += 128u) {
+                uint u = score_to_u32(scores[p]);
+                if (u == thr) {
+                    uint o = base_tie + atomicAdd(s_cnt[3], 1u);
+                    if (o < K) sel_p[o] = p;
+                }
+            }
+        }
+    }
+}
