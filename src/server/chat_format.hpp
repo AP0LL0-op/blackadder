@@ -224,61 +224,82 @@ static void inject_tools_system_prompt(std::vector<std::pair<std::string, std::s
 }
 
 
+// Extract one tool call from a JSON object text. Returns true and fills
+// name/args_str (arguments as a JSON text) if the object is a tool call:
+// {"tool": "<name>", "args": {...}} or {"name": ..., "arguments": ...}.
+static bool extract_tool_call(const std::string& obj, std::string& name, std::string& args_str) {
+    std::string name_raw, args_raw;
+    bool has = parse_json_raw_field(obj, "tool", name_raw) && name_raw.size() >= 2 && name_raw.front() == '"';
+    if (!has) {
+        has = parse_json_raw_field(obj, "name", name_raw) && name_raw.size() >= 2 && name_raw.front() == '"' &&
+              (parse_json_raw_field(obj, "arguments", args_raw) || parse_json_raw_field(obj, "args", args_raw));
+    }
+    if (!has) return false;
+    size_t np = 0;
+    if (!BpeTokenizer::parse_json_str(name_raw, np, name) || name.empty()) return false;
+    if (args_raw.empty()) {
+        if (!parse_json_raw_field(obj, "args", args_raw) &&
+            !parse_json_raw_field(obj, "arguments", args_raw) &&
+            !parse_json_raw_field(obj, "parameters", args_raw) &&
+            !parse_json_raw_field(obj, "input", args_raw))
+            args_raw = "{}";
+    }
+    args_str = args_raw;
+    if (!args_str.empty() && args_str.front() == '"') {
+        size_t ap = 0; std::string un;
+        if (BpeTokenizer::parse_json_str(args_str, ap, un)) args_str = un;
+    }
+    return true;
+}
+
 // Parse tool calls out of model output. Accepts one or more JSON objects of
-// the form {"tool": "<name>", "args": {...}} (also "arguments" / "parameters"
-// / "input" as the args key, and the OpenAI-ish {"name": ..., "arguments": ...}
-// shape). Returns the OpenAI tool_calls JSON array text, or "" if none found.
-// Any prose outside the JSON objects is returned via prose_out.
+// the form {"tool": "<name>", "args": {...}}. Returns the OpenAI tool_calls
+// JSON array text, or "" if none found. Prose outside the objects is
+// returned via prose_out. Repairs the common model error of dropping the
+// final closing brace(s) on long calls.
 static std::string parse_tool_calls(const std::string& content, std::string& prose_out) {
     prose_out.clear();
     std::string calls;
     int idx = 0;
     size_t p = 0;
+    auto emit = [&](const std::string& name, const std::string& args_str) {
+        if (!calls.empty()) calls += ",";
+        calls += "{\"id\":\"call_" + std::to_string(idx++) +
+                 "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                 json_escape(name) + "\",\"arguments\":\"" + json_escape(args_str) + "\"}}";
+    };
     while (p < content.size()) {
         size_t brace = content.find('{', p);
         if (brace == std::string::npos) { prose_out += content.substr(p); break; }
-        // Try to parse a JSON object starting at brace.
         size_t endp = brace;
-        if (!cf_skip_json_value(content, endp, 0)) { prose_out += content.substr(p, brace - p + 1); p = brace + 1; continue; }
-        std::string obj = content.substr(brace, endp - brace);
-        std::string name, args_raw;
-        bool has_tool = parse_json_raw_field(obj, "tool", name) && name.size() >= 2 && name.front() == '"';
-        if (has_tool) {
-            size_t np = 0; std::string nm;
-            if (BpeTokenizer::parse_json_str(name, np, nm)) name = nm; else has_tool = false;
-        }
-        if (!has_tool) {
-            // {"name": "...", "arguments": {...}} shape
-            std::string nm_raw;
-            if (parse_json_raw_field(obj, "name", nm_raw) && nm_raw.size() >= 2 && nm_raw.front() == '"' &&
-                (parse_json_raw_field(obj, "arguments", args_raw) || parse_json_raw_field(obj, "args", args_raw))) {
-                size_t np = 0; std::string nm;
-                if (BpeTokenizer::parse_json_str(nm_raw, np, nm) && !nm.empty()) { name = nm; has_tool = true; }
+        if (cf_skip_json_value(content, endp, 0)) {
+            std::string name, args_str;
+            if (extract_tool_call(content.substr(brace, endp - brace), name, args_str)) {
+                emit(name, args_str);
+                prose_out += content.substr(p, brace - p);
+            } else {
+                prose_out += content.substr(p, endp - p);
             }
+            p = endp;
+            continue;
         }
-        if (!has_tool) { prose_out += content.substr(p, endp - p); p = endp; continue; }
-        if (args_raw.empty()) {
-            if (!parse_json_raw_field(obj, "args", args_raw) &&
-                !parse_json_raw_field(obj, "arguments", args_raw) &&
-                !parse_json_raw_field(obj, "parameters", args_raw) &&
-                !parse_json_raw_field(obj, "input", args_raw))
-                args_raw = "{}";
+        // Repair path: append 1-2 closing braces; accept only if the whole
+        // remainder becomes one valid tool-call object.
+        bool repaired = false;
+        for (int extra = 1; extra <= 2 && !repaired; ++extra) {
+            std::string fixed = content.substr(brace) + std::string(extra, '}');
+            size_t fp = 0;
+            if (!cf_skip_json_value(fixed, fp, 0) || fp != fixed.size()) continue;
+            std::string name, args_str;
+            if (!extract_tool_call(fixed, name, args_str)) continue;
+            emit(name, args_str);
+            prose_out += content.substr(p, brace - p);
+            p = content.size();
+            repaired = true;
         }
-        // OpenAI wants arguments as a JSON-encoded string.
-        std::string args_str = args_raw;
-        if (!args_str.empty() && args_str.front() == '"') {
-            size_t ap = 0; std::string un;
-            if (BpeTokenizer::parse_json_str(args_str, ap, un)) args_str = un;
-        }
-        if (!calls.empty()) calls += ",";
-        calls += "{\"id\":\"call_" + std::to_string(idx) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
-                 json_escape(name) + "\",\"arguments\":\"" + json_escape(args_str) + "\"}}";
-        ++idx;
-        prose_out += content.substr(p, brace - p);
-        p = endp;
+        if (!repaired) { prose_out += content.substr(p, brace - p + 1); p = brace + 1; }
     }
     if (idx == 0) { prose_out = content; return ""; }
-    // Trim prose whitespace.
     size_t a = prose_out.find_first_not_of(" \t\r\n");
     size_t b = prose_out.find_last_not_of(" \t\r\n");
     prose_out = (a == std::string::npos) ? "" : prose_out.substr(a, b - a + 1);
