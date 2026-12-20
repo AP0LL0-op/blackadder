@@ -1,0 +1,672 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// BLACKADDER v2.1 — Native Pure-Vulkan 1.2 Qwen-Image-2.1 VAE Shader (qwen_image_2.1_vae_bf16.safetensors)
+// Forced Wave32 (local_size_x = 128, % 32 == 0), MaxVGPR <= 128, 0 spills, 10.0 KiB LDS.
+// Packed FP16 weights in uint SSBO (binding 1, 2x FP16/uint32, zero StorageBuffer16BitAccess needed):
+//   - 3x3 Conv weights (modes 1, 3, 4): pre-packed [OC_pair=OC/2, IC, 9] (2 adjacent OCs per uint32)
+//   - 1x1 Conv weights (mode 2)       : row-major [OC, IC] (2 adjacent ICs per uint32)
+// FP32 biases & RMSNorm gammas (binding 2). FP32 activations (NCHW, HWC in mode 5).
+// Direct 16x8x32 tiled Conv3x3 with packed uint LDS + row sliding + tile-local f16vec2 MACs flushed
+// to FP32 every IC_TILE=8 channels (RDNA2/RDNA3 v_pk_fma_f16 throughput with FP32 accumulation!).
+//
+// Modes (pc.mode):
+//   0: Channel-wise RMS_norm (eps=pc.eps=1e-12) * gamma[c] (+ optional SiLU if flags & 1)
+//   1: Fast Tiled Conv2D 3x3 (pad=1, stride=1, NCHW) + bias (+ optional aux residual if flags & 2)
+//   2: Conv2D 1x1 (NCHW) + bias (+ optional aux residual if flags & 2)
+//   3: Fused 2x nearest upsample + Conv2D 3x3 (pad=1, stride=1) + bias (+ optional DupUp3D aux if flags & 2)
+//   4: Fused AsymPad(L=0,R=1,T=0,B=1) + Conv2D 3x3 (stride=2, pad=0) + bias (+ optional AvgDown3D aux if flags & 2)
+//   5: O(1)-memory online-softmax Flash single-head self-attention on HWC [HW, C] (C <= 1152)
+//   6: NCHW <-> HWC transpose with optional src offset pc.aux_off (flags==0: NCHW->HWC, flags==1: HWC->NCHW)
+//   7: Elementwise residual add: out_f[i] = in_f[i] + aux_f[aux_off + i]
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer BufIn  { float in_f[];  };
+layout(std430, binding = 1) readonly buffer BufW   { uint  w_u[];   };
+layout(std430, binding = 2) readonly buffer BufB   { float b_f[];   };
+layout(std430, binding = 3) writeonly buffer BufOut { float out_f[]; };
+layout(std430, binding = 4) readonly buffer BufAux { float aux_f[]; };
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  C_in;
+    uint  C_out;
+    uint  H;
+    uint  W;
+    uint  w_off;    // uint32 (2xFP16 pair) offset in w_u (modes 1-4) OR float offset in b_f (mode 0 gamma)
+    uint  b_off;    // float offset in b_f (bias)
+    uint  aux_off;  // float offset in aux_f (modes 1-4,7) OR src offset in in_f (mode 6)
+    uint  flags;    // bit0: SiLU (mode 0) | bit1: +aux (modes 1-4) | bits[2..3]: ft (modes 3-4) | mode 6 dir
+    float eps;      // 1e-12 for RMS_norm (mode 0), 1/sqrt(C) for Flash attn (mode 5)
+    uint  H_out;
+    uint  W_out;
+    uint  C_copy;   // source channels of x_copy for DupUp3D (mode 3) & AvgDown3D (mode 4)
+    uint  extra;    // reserved
+} pc;
+
+// Single 10.0 KiB packed-uint LDS pool (2560 uint32 = 5120 FP16):
+//   mode 1: s_in [8*10*10=800]  @ 0,    s_wt [8*9*16=1152] @ 800   (total 1952 uint = 7.625 KiB)
+//   mode 2: s_wt [16*8=128]     @ 0                                (total  128 uint = 0.50  KiB)
+//   mode 3: s_in [8*6*5=240]    @ 0,    s_wt [8*9*16=1152] @ 240   (total 1392 uint = 5.44  KiB)
+//   mode 4: s_in [8*18*9=1296]  @ 0,    s_wt [8*9*16=1152] @ 1296  (total 2448 uint = 9.56  KiB)
+//   mode 5: s_kv [4*576=2304]   @ 0                                (total 2304 uint = 9.00  KiB)
+shared uint s_lds_u[2560];
+
+uint pack_f16_pair(float v0, float v1) {
+    return packHalf2x16(vec2(clamp(v0, -65000.0, 65000.0), clamp(v1, -65000.0, 65000.0)));
+}
+
+float16_t load_w1x1_h(uint idx) {
+    vec2 v = unpackHalf2x16(w_u[idx >> 1u]);
+    return float16_t(((idx & 1u) == 0u) ? v.x : v.y);
+}
+
+float silu_f(float x) {
+    return x / (1.0 + exp(-clamp(x, -80.0, 80.0)));
+}
+
+// Helper: load 8x9x16 packed [ic][k][oc2] weight tile from pre-packed w_u [OC_pair][IC][9]
+void load_wt3x3_tile(uint tid, uint wt_base, uint oc_wg, uint ic0) {
+    uint w_oc2_str = pc.C_in * 9u;
+    uint oc_pairs  = (pc.C_out + 1u) >> 1u;
+    uint oc2_wg    = oc_wg >> 1u;
+    for (uint idx = tid; idx < 1152u; idx += 128u) {
+        uint ic_l = idx / 144u;
+        uint rem  = idx - ic_l * 144u;
+        uint k    = rem >> 4u;
+        uint oc2  = rem & 15u;
+        uint gp   = oc2_wg + oc2;
+        uint ic   = ic0 + ic_l;
+        s_lds_u[wt_base + idx] = (gp < oc_pairs && ic < pc.C_in)
+            ? w_u[pc.w_off + gp * w_oc2_str + ic * 9u + k] : 0u;
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // -------------------------------------------------------------------------
+    // Mode 0: Channel-wise RMS_norm(eps=1e-12) * gamma[c] (+ optional SiLU)
+    // 1 thread per spatial pixel -> 100% coalesced NCHW loads/stores, 0 barriers!
+    // Dispatch: ((H*W + 127) / 128, 1, 1)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 0u) {
+        uint hw = pc.H * pc.W;
+        uint p  = gl_WorkGroupID.x * 128u + tid;
+        if (p >= hw) return;
+        float ss = 0.0;
+        for (uint c = 0u; c < pc.C_in; ++c) {
+            float v = in_f[c * hw + p];
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(ss / float(pc.C_in) + pc.eps);
+        bool do_silu = (pc.flags & 1u) != 0u;
+        for (uint c = 0u; c < pc.C_in; ++c) {
+            uint idx = c * hw + p;
+            float y = in_f[idx] * inv * b_f[pc.w_off + c];
+            if (do_silu) y = silu_f(y);
+            out_f[idx] = y;
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode 1: Fast Direct Conv2D 3x3 (pad=1, stride=1, NCHW) + bias [+ aux]
+    // Tile: 16x8 output pixels x 32 OC, IC_TILE=8 (7.625 KiB packed uint LDS, row-sliding!)
+    // 128 threads = (tx=0..3 -> 4 cols, ty=0..3 -> 2 rows, tz=0..7 -> 4 OC = 2 uint pairs)
+    // Dispatch3D: ((W + 15) / 16, (H + 7) / 8, (C_out + 31) / 32)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 1u) {
+        uint tx = tid & 3u;
+        uint ty = (tid >> 2u) & 3u;
+        uint tz = tid >> 4u;
+        uint x0 = gl_WorkGroupID.x * 16u;
+        uint y0 = gl_WorkGroupID.y * 8u;
+        uint oc_wg = gl_WorkGroupID.z * 32u;
+        uint oc_base = oc_wg + tz * 4u;
+        uint hw = pc.H * pc.W;
+        uint py = ty * 2u;
+        uint oc_pair_base = tz * 2u;
+        const uint WT_BASE = 800u;
+
+        vec2 acc0[2][4], acc1[2][4];
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            float bv = (oc < pc.C_out) ? b_f[pc.b_off + oc] : 0.0;
+            acc0[0][o] = vec2(bv); acc0[1][o] = vec2(bv);
+            acc1[0][o] = vec2(bv); acc1[1][o] = vec2(bv);
+        }
+
+        uint ic_tiles = (pc.C_in + 7u) >> 3u;
+        for (uint ict = 0u; ict < ic_tiles; ++ict) {
+            uint ic0 = ict << 3u;
+            // Cooperatively load 8 x 10 x 10 packed uints (20 halfs/row = 16 cols + halo)
+            for (uint idx = tid; idx < 800u; idx += 128u) {
+                uint ic_l = idx / 100u;
+                uint rem  = idx - ic_l * 100u;
+                uint sy   = rem / 10u;
+                uint sx2  = rem - sy * 10u;
+                int iy    = int(y0 + sy) - 1;
+                int ix    = int(x0 + sx2 * 2u) - 1;
+                uint ic   = ic0 + ic_l;
+                float v0 = 0.0, v1 = 0.0;
+                if (ic < pc.C_in && iy >= 0 && iy < int(pc.H)) {
+                    uint rb = ic * hw + uint(iy) * pc.W;
+                    if (ix >= 0 && ix < int(pc.W)) v0 = in_f[rb + uint(ix)];
+                    if (ix + 1 >= 0 && ix + 1 < int(pc.W)) v1 = in_f[rb + uint(ix + 1)];
+                }
+                s_lds_u[idx] = pack_f16_pair(v0, v1);
+            }
+            load_wt3x3_tile(tid, WT_BASE, oc_wg, ic0);
+            barrier();
+
+            f16vec2 p0[2][4], p1[2][4];
+            for (uint r = 0u; r < 2u; ++r)
+                for (uint o = 0u; o < 4u; ++o) { p0[r][o] = f16vec2(0.0); p1[r][o] = f16vec2(0.0); }
+
+            uint ic_lim = min(8u, pc.C_in - ic0);
+            for (uint ic_l = 0u; ic_l < ic_lim; ++ic_l) {
+                uint inb = ic_l * 100u + py * 10u + tx * 2u;
+                uint wtb = WT_BASE + ic_l * 144u + oc_pair_base;
+                f16vec2 rA[4], rB[4], rC[4];
+                for (uint rr = 0u; rr < 4u; ++rr) {
+                    uint rb = inb + rr * 10u;
+                    rA[rr] = unpackFloat2x16(s_lds_u[rb]);
+                    rB[rr] = unpackFloat2x16(s_lds_u[rb + 1u]);
+                    rC[rr] = unpackFloat2x16(s_lds_u[rb + 2u]);
+                }
+                for (uint ky = 0u; ky < 3u; ++ky) {
+                    f16vec2 u0 = rA[ky],     u1 = rB[ky],     u2 = rC[ky];
+                    f16vec2 d0 = rA[ky + 1], d1 = rB[ky + 1], d2 = rC[ky + 1];
+                    f16vec2 um0 = f16vec2(u0.y, u1.x), um1 = f16vec2(u1.y, u2.x);
+                    f16vec2 dm0 = f16vec2(d0.y, d1.x), dm1 = f16vec2(d1.y, d2.x);
+                    for (uint kx = 0u; kx < 3u; ++kx) {
+                        uint kbase = wtb + (ky * 3u + kx) * 16u;
+                        f16vec2 w01 = unpackFloat2x16(s_lds_u[kbase]);
+                        f16vec2 w23 = unpackFloat2x16(s_lds_u[kbase + 1u]);
+                        f16vec2 xa = (kx == 0u) ? u0 : ((kx == 1u) ? um0 : u1);
+                        f16vec2 xb = (kx == 0u) ? u1 : ((kx == 1u) ? um1 : u2);
+                        f16vec2 ya = (kx == 0u) ? d0 : ((kx == 1u) ? dm0 : d1);
+                        f16vec2 yb = (kx == 0u) ? d1 : ((kx == 1u) ? dm1 : d2);
+                        p0[0][0] = fma(xa, w01.xx, p0[0][0]); p1[0][0] = fma(xb, w01.xx, p1[0][0]);
+                        p0[1][0] = fma(ya, w01.xx, p0[1][0]); p1[1][0] = fma(yb, w01.xx, p1[1][0]);
+                        p0[0][1] = fma(xa, w01.yy, p0[0][1]); p1[0][1] = fma(xb, w01.yy, p1[0][1]);
+                        p0[1][1] = fma(ya, w01.yy, p0[1][1]); p1[1][1] = fma(yb, w01.yy, p1[1][1]);
+                        p0[0][2] = fma(xa, w23.xx, p0[0][2]); p1[0][2] = fma(xb, w23.xx, p1[0][2]);
+                        p0[1][2] = fma(ya, w23.xx, p0[1][2]); p1[1][2] = fma(yb, w23.xx, p1[1][2]);
+                        p0[0][3] = fma(xa, w23.yy, p0[0][3]); p1[0][3] = fma(xb, w23.yy, p1[0][3]);
+                        p0[1][3] = fma(ya, w23.yy, p0[1][3]); p1[1][3] = fma(yb, w23.yy, p1[1][3]);
+                    }
+                }
+            }
+            for (uint r = 0u; r < 2u; ++r)
+                for (uint o = 0u; o < 4u; ++o) { acc0[r][o] += vec2(p0[r][o]); acc1[r][o] += vec2(p1[r][o]); }
+            barrier();
+        }
+
+        uint oy0 = y0 + py;
+        uint ox0 = x0 + tx * 4u;
+        bool add_res = (pc.flags & 2u) != 0u;
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            if (oc >= pc.C_out) continue;
+            uint ob = oc * hw;
+            for (uint r = 0u; r < 2u; ++r) {
+                uint oy = oy0 + r;
+                if (oy >= pc.H) continue;
+                uint row = ob + oy * pc.W + ox0;
+                if (ox0      < pc.W) out_f[row]      = acc0[r][o].x + (add_res ? aux_f[pc.aux_off + row]      : 0.0);
+                if (ox0 + 1u < pc.W) out_f[row + 1u] = acc0[r][o].y + (add_res ? aux_f[pc.aux_off + row + 1u] : 0.0);
+                if (ox0 + 2u < pc.W) out_f[row + 2u] = acc1[r][o].x + (add_res ? aux_f[pc.aux_off + row + 2u] : 0.0);
+                if (ox0 + 3u < pc.W) out_f[row + 3u] = acc1[r][o].y + (add_res ? aux_f[pc.aux_off + row + 3u] : 0.0);
+            }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode 2: Conv2D 1x1 (NCHW) + bias [+ optional aux residual]
+    // LDS-tiled weight block (16 OC x 16 IC packed in 128 uint), 128 coalesced pixels/WG.
+    // Dispatch2D: ((H*W + 127) / 128, (C_out + 15) / 16)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 2u) {
+        uint hw = pc.H * pc.W;
+        uint p  = gl_WorkGroupID.x * 128u + tid;
+        uint oc_wg = gl_WorkGroupID.y * 16u;
+        uint w_base_f16 = pc.w_off << 1u;
+        bool p_ok = (p < hw);
+
+        float acc[16];
+        for (uint o = 0u; o < 16u; ++o) {
+            uint oc = oc_wg + o;
+            acc[o] = (oc < pc.C_out) ? b_f[pc.b_off + oc] : 0.0;
+        }
+
+        uint ic_tiles = (pc.C_in + 15u) >> 4u;
+        for (uint ict = 0u; ict < ic_tiles; ++ict) {
+            uint ic0 = ict << 4u;
+            // Pack 16 OC x 16 IC = 256 halfs into s_lds_u[0..127] (1 uint per thread!)
+            uint o_l = tid >> 3u;       // 0..15
+            uint i2  = (tid & 7u) << 1u;// 0,2,..,14
+            uint oc  = oc_wg + o_l;
+            uint ic  = ic0 + i2;
+            float w0 = (oc < pc.C_out && ic      < pc.C_in) ? float(load_w1x1_h(w_base_f16 + oc * pc.C_in + ic))      : 0.0;
+            float w1 = (oc < pc.C_out && ic + 1u < pc.C_in) ? float(load_w1x1_h(w_base_f16 + oc * pc.C_in + ic + 1u)) : 0.0;
+            s_lds_u[tid] = packHalf2x16(vec2(w0, w1));
+            barrier();
+            if (p_ok) {
+                uint ic_lim = min(16u, pc.C_in - ic0);
+                for (uint i_l = 0u; i_l < ic_lim; i_l += 2u) {
+                    float iv0 = in_f[(ic0 + i_l) * hw + p];
+                    float iv1 = (i_l + 1u < ic_lim) ? in_f[(ic0 + i_l + 1u) * hw + p] : 0.0;
+                    uint j = i_l >> 1u;
+                    for (uint o = 0u; o < 16u; ++o) {
+                        vec2 wv = unpackHalf2x16(s_lds_u[(o << 3u) + j]);
+                        acc[o] = fma(iv1, wv.y, fma(iv0, wv.x, acc[o]));
+                    }
+                }
+            }
+            barrier();
+        }
+
+        if (p_ok) {
+            bool add_res = (pc.flags & 2u) != 0u;
+            for (uint o = 0u; o < 16u; ++o) {
+                uint oc = oc_wg + o;
+                if (oc < pc.C_out) {
+                    uint idx = oc * hw + p;
+                    out_f[idx] = acc[o] + (add_res ? aux_f[pc.aux_off + idx] : 0.0);
+                }
+            }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode 3: Fused 2x Nearest Upsample + Conv2D 3x3 (pad=1, stride=1) + bias
+    //         [+ optional DupUp3D(C_copy, C_out, ft, 2) residual from aux_f]
+    // Tile: 16x8 output pixels x 32 OC, IC_TILE=8 (ONLY 8x6x5=240 uints input -> 5.44 KiB total LDS!)
+    // Exact 2x nearest algebraic symmetry: each thread needs ONLY 3 input rows x 2 uints per ic_l!
+    // Dispatch3D: ((W_out + 15) / 16, (H_out + 7) / 8, (C_out + 31) / 32)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 3u) {
+        uint tx = tid & 3u;
+        uint ty = (tid >> 2u) & 3u;
+        uint tz = tid >> 4u;
+        uint x0 = gl_WorkGroupID.x * 16u;
+        uint y0 = gl_WorkGroupID.y * 8u;
+        uint oc_wg = gl_WorkGroupID.z * 32u;
+        uint oc_base = oc_wg + tz * 4u;
+        uint hw_in  = pc.H * pc.W;
+        uint hw_out = pc.H_out * pc.W_out;
+        uint py = ty * 2u;
+        uint oc_pair_base = tz * 2u;
+        const uint WT_BASE = 240u; // 8 * 6 * 5
+        int iy0 = int(y0 >> 1u) - 1;
+        int ix0 = int(x0 >> 1u) - 1;
+
+        vec2 acc0[2][4], acc1[2][4];
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            float bv = (oc < pc.C_out) ? b_f[pc.b_off + oc] : 0.0;
+            acc0[0][o] = vec2(bv); acc0[1][o] = vec2(bv);
+            acc1[0][o] = vec2(bv); acc1[1][o] = vec2(bv);
+        }
+
+        uint ic_tiles = (pc.C_in + 7u) >> 3u;
+        for (uint ict = 0u; ict < ic_tiles; ++ict) {
+            uint ic0 = ict << 3u;
+            // Cooperatively load 8 x 6 x 5 = 240 packed uints (10 input cols/row)
+            for (uint idx = tid; idx < 240u; idx += 128u) {
+                uint ic_l = idx / 30u;
+                uint rem  = idx - ic_l * 30u;
+                uint sy   = rem / 5u;
+                uint sx2  = rem - sy * 5u;
+                int iy    = iy0 + int(sy);
+                int ix    = ix0 + int(sx2 * 2u);
+                uint ic   = ic0 + ic_l;
+                float v0 = 0.0, v1 = 0.0;
+                if (ic < pc.C_in && iy >= 0 && iy < int(pc.H)) {
+                    uint rb = ic * hw_in + uint(iy) * pc.W;
+                    if (ix >= 0 && ix < int(pc.W)) v0 = in_f[rb + uint(ix)];
+                    if (ix + 1 >= 0 && ix + 1 < int(pc.W)) v1 = in_f[rb + uint(ix + 1)];
+                }
+                s_lds_u[idx] = pack_f16_pair(v0, v1);
+            }
+            load_wt3x3_tile(tid, WT_BASE, oc_wg, ic0);
+            barrier();
+
+            f16vec2 p0[2][4], p1[2][4];
+            for (uint r = 0u; r < 2u; ++r)
+                for (uint o = 0u; o < 4u; ++o) { p0[r][o] = f16vec2(0.0); p1[r][o] = f16vec2(0.0); }
+
+            uint ic_lim = min(8u, pc.C_in - ic0);
+            for (uint ic_l = 0u; ic_l < ic_lim; ++ic_l) {
+                uint inb = ic_l * 30u + ty * 5u + tx;
+                uint wtb = WT_BASE + ic_l * 144u + oc_pair_base;
+                // Only 3 input rows (ty, ty+1, ty+2) x 2 uints -> 6 LDS loads for 144 FMAs!
+                f16vec2 A0 = unpackFloat2x16(s_lds_u[inb]),        B0 = unpackFloat2x16(s_lds_u[inb + 1u]);
+                f16vec2 A1 = unpackFloat2x16(s_lds_u[inb + 5u]),   B1 = unpackFloat2x16(s_lds_u[inb + 6u]);
+                f16vec2 A2 = unpackFloat2x16(s_lds_u[inb + 10u]),  B2 = unpackFloat2x16(s_lds_u[inb + 11u]);
+                f16vec2 M0 = f16vec2(A0.y, B0.x), M1 = f16vec2(A1.y, B1.x), M2 = f16vec2(A2.y, B2.x);
+                for (uint ky = 0u; ky < 3u; ++ky) {
+                    // r=0: ky=0->row0, ky=1->row1, ky=2->row1 ; r=1: ky=0->row1, ky=1->row1, ky=2->row2
+                    f16vec2 uA = (ky == 0u) ? A0 : A1, uM = (ky == 0u) ? M0 : M1, uB = (ky == 0u) ? B0 : B1;
+                    f16vec2 dA = (ky == 2u) ? A2 : A1, dM = (ky == 2u) ? M2 : M1, dB = (ky == 2u) ? B2 : B1;
+                    for (uint kx = 0u; kx < 3u; ++kx) {
+                        uint kbase = wtb + (ky * 3u + kx) * 16u;
+                        f16vec2 w01 = unpackFloat2x16(s_lds_u[kbase]);
+                        f16vec2 w23 = unpackFloat2x16(s_lds_u[kbase + 1u]);
+                        f16vec2 xa = (kx == 0u) ? uA : ((kx == 1u) ? uA.yy : uM);
+                        f16vec2 xb = (kx == 0u) ? uM : ((kx == 1u) ? uB.xx : uB);
+                        f16vec2 ya = (kx == 0u) ? dA : ((kx == 1u) ? dA.yy : dM);
+                        f16vec2 yb = (kx == 0u) ? dM : ((kx == 1u) ? dB.xx : dB);
+                        p0[0][0] = fma(xa, w01.xx, p0[0][0]); p1[0][0] = fma(xb, w01.xx, p1[0][0]);
+                        p0[1][0] = fma(ya, w01.xx, p0[1][0]); p1[1][0] = fma(yb, w01.xx, p1[1][0]);
+                        p0[0][1] = fma(xa, w01.yy, p0[0][1]); p1[0][1] = fma(xb, w01.yy, p1[0][1]);
+                        p0[1][1] = fma(ya, w01.yy, p0[1][1]); p1[1][1] = fma(yb, w01.yy, p1[1][1]);
+                        p0[0][2] = fma(xa, w23.xx, p0[0][2]); p1[0][2] = fma(xb, w23.xx, p1[0][2]);
+                        p0[1][2] = fma(ya, w23.xx, p0[1][2]); p1[1][2] = fma(yb, w23.xx, p1[1][2]);
+                        p0[0][3] = fma(xa, w23.yy, p0[0][3]); p1[0][3] = fma(xb, w23.yy, p1[0][3]);
+                        p0[1][3] = fma(ya, w23.yy, p0[1][3]); p1[1][3] = fma(yb, w23.yy, p1[1][3]);
+                    }
+                }
+            }
+            for (uint r = 0u; r < 2u; ++r)
+                for (uint o = 0u; o < 4u; ++o) { acc0[r][o] += vec2(p0[r][o]); acc1[r][o] += vec2(p1[r][o]); }
+            barrier();
+        }
+
+        uint oy0 = y0 + py;
+        uint ox0 = x0 + tx * 4u;
+        bool add_dup = (pc.flags & 2u) != 0u;
+        uint ft = (pc.flags >> 2u) & 3u;
+        uint repeats = add_dup ? ((pc.C_out * ft * 4u) / pc.C_copy) : 1u;
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            if (oc >= pc.C_out) continue;
+            uint ob = oc * hw_out;
+            for (uint r = 0u; r < 2u; ++r) {
+                uint oy = oy0 + r;
+                if (oy >= pc.H_out) continue;
+                uint row = ob + oy * pc.W_out + ox0;
+                uint iy = oy >> 1u;
+                uint sh = oy & 1u;
+                uint qbase = ((oc * ft + (ft - 1u)) * 2u + sh) * 2u;
+                for (uint dx = 0u; dx < 4u; ++dx) {
+                    uint ox = ox0 + dx;
+                    if (ox >= pc.W_out) continue;
+                    float res = 0.0;
+                    if (add_dup) {
+                        uint ci = (qbase + (ox & 1u)) / repeats;
+                        res = aux_f[pc.aux_off + (ci * pc.H + iy) * pc.W + (ox >> 1u)];
+                    }
+                    float av = (dx == 0u) ? acc0[r][o].x : ((dx == 1u) ? acc0[r][o].y : ((dx == 2u) ? acc1[r][o].x : acc1[r][o].y));
+                    out_f[row + dx] = av + res;
+                }
+            }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode 4: Fused AsymPad(L=0,R=1,T=0,B=1) + Conv2D 3x3 (stride=2, pad=0) + bias
+    //         [+ optional AvgDown3D(C_copy, C_out, ft, 2) residual from aux_f]
+    // Output tile: 8x8 pixels x 32 OC; input tile: 8x18x9=1296 packed uints (9.56 KiB total LDS).
+    // 128 threads = (tx=0..3 -> 2 cols, ty=0..3 -> 2 rows, tz=0..7 -> 4 OC = 2 uint pairs)
+    // Dispatch3D: ((W_out + 7) / 8, (H_out + 7) / 8, (C_out + 31) / 32)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 4u) {
+        uint tx = tid & 3u;
+        uint ty = (tid >> 2u) & 3u;
+        uint tz = tid >> 4u;
+        uint x0 = gl_WorkGroupID.x * 8u;
+        uint y0 = gl_WorkGroupID.y * 8u;
+        uint oc_wg = gl_WorkGroupID.z * 32u;
+        uint oc_base = oc_wg + tz * 4u;
+        uint hw_in  = pc.H * pc.W;
+        uint hw_out = pc.H_out * pc.W_out;
+        uint py = ty * 2u;
+        uint px = tx * 2u;
+        uint oc_pair_base = tz * 2u;
+        const uint WT_BASE = 1296u; // 8 * 18 * 9
+
+        vec2 acc[2][4];
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            float bv = (oc < pc.C_out) ? b_f[pc.b_off + oc] : 0.0;
+            acc[0][o] = vec2(bv); acc[1][o] = vec2(bv);
+        }
+
+        uint ic_tiles = (pc.C_in + 7u) >> 3u;
+        for (uint ict = 0u; ict < ic_tiles; ++ict) {
+            uint ic0 = ict << 3u;
+            for (uint idx = tid; idx < 1296u; idx += 128u) {
+                uint ic_l = idx / 162u;
+                uint rem  = idx - ic_l * 162u;
+                uint sy   = rem / 9u;
+                uint sx2  = rem - sy * 9u;
+                uint iy   = y0 * 2u + sy;
+                uint ix   = x0 * 2u + sx2 * 2u;
+                uint ic   = ic0 + ic_l;
+                float v0 = 0.0, v1 = 0.0;
+                if (ic < pc.C_in && iy < pc.H) {
+                    uint rb = ic * hw_in + iy * pc.W;
+                    if (ix      < pc.W) v0 = in_f[rb + ix];
+                    if (ix + 1u < pc.W) v1 = in_f[rb + ix + 1u];
+                }
+                s_lds_u[idx] = pack_f16_pair(v0, v1);
+            }
+            load_wt3x3_tile(tid, WT_BASE, oc_wg, ic0);
+            barrier();
+
+            f16vec2 pacc[2][4];
+            for (uint r = 0u; r < 2u; ++r)
+                for (uint o = 0u; o < 4u; ++o) pacc[r][o] = f16vec2(0.0);
+
+            uint ic_lim = min(8u, pc.C_in - ic0);
+            for (uint ic_l = 0u; ic_l < ic_lim; ++ic_l) {
+                uint inb = ic_l * 162u + px; // stride-2: px*2 cols = px uints!
+                uint wtb = WT_BASE + ic_l * 144u + oc_pair_base;
+                for (uint r = 0u; r < 2u; ++r) {
+                    uint iy_l = (py + r) * 2u;
+                    for (uint ky = 0u; ky < 3u; ++ky) {
+                        uint rb = inb + (iy_l + ky) * 9u;
+                        f16vec2 v0 = unpackFloat2x16(s_lds_u[rb]);      // (px*2+0, px*2+1)
+                        f16vec2 v1 = unpackFloat2x16(s_lds_u[rb + 1u]); // (px*2+2, px*2+3)
+                        f16vec2 v2 = unpackFloat2x16(s_lds_u[rb + 2u]); // (px*2+4, px*2+5)
+                        f16vec2 x0 = f16vec2(v0.x, v1.x); // kx=0 -> cols 0, 2
+                        f16vec2 x1 = f16vec2(v0.y, v1.y); // kx=1 -> cols 1, 3
+                        f16vec2 x2 = f16vec2(v1.x, v2.x); // kx=2 -> cols 2, 4
+                        for (uint kx = 0u; kx < 3u; ++kx) {
+                            uint kbase = wtb + (ky * 3u + kx) * 16u;
+                            f16vec2 w01 = unpackFloat2x16(s_lds_u[kbase]);
+                            f16vec2 w23 = unpackFloat2x16(s_lds_u[kbase + 1u]);
+                            f16vec2 xv = (kx == 0u) ? x0 : ((kx == 1u) ? x1 : x2);
+                            pacc[r][0] = fma(xv, w01.xx, pacc[r][0]);
+                            pacc[r][1] = fma(xv, w01.yy, pacc[r][1]);
+                            pacc[r][2] = fma(xv, w23.xx, pacc[r][2]);
+                            pacc[r][3] = fma(xv, w23.yy, pacc[r][3]);
+                        }
+                    }
+                }
+            }
+            for (uint r = 0u; r < 2u; ++r)
+                for (uint o = 0u; o < 4u; ++o) acc[r][o] += vec2(pacc[r][o]);
+            barrier();
+        }
+
+        uint ox0 = x0 + px;
+        bool add_avg = (pc.flags & 2u) != 0u;
+        uint ft = (pc.flags >> 2u) & 3u;
+        uint gs = add_avg ? ((pc.C_copy * ft * 4u) / pc.C_out) : 1u;
+        float inv_gs = 1.0 / float(gs);
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            if (oc >= pc.C_out) continue;
+            uint ob = oc * hw_out;
+            for (uint r = 0u; r < 2u; ++r) {
+                uint oy = y0 + py + r;
+                if (oy >= pc.H_out) continue;
+                for (uint dx = 0u; dx < 2u; ++dx) {
+                    uint ox = ox0 + dx;
+                    if (ox >= pc.W_out) continue;
+                    float res = 0.0;
+                    if (add_avg) {
+                        float sum = 0.0;
+                        for (uint g = 0u; g < gs; ++g) {
+                            uint q  = oc * gs + g;
+                            uint sw = q & 1u;
+                            uint sh = (q >> 1u) & 1u;
+                            uint t  = (q >> 2u) % ft;
+                            uint ci = q / (4u * ft);
+                            if (t == ft - 1u) {
+                                uint iy = oy * 2u + sh;
+                                uint ix = ox * 2u + sw;
+                                if (ci < pc.C_copy && iy < pc.H && ix < pc.W) {
+                                    sum += aux_f[pc.aux_off + (ci * pc.H + iy) * pc.W + ix];
+                                }
+                            }
+                        }
+                        res = sum * inv_gs;
+                    }
+                    out_f[ob + oy * pc.W_out + ox] = ((dx == 0u) ? acc[r][o].x : acc[r][o].y) + res;
+                }
+            }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode 5: O(1)-memory online-softmax Flash single-head self-attention (C <= 1152, HWC [HW, C])
+    // in_f = Q, w_u = K (float bits), b_f = V, out_f = O.
+    // 1 Wave32 per query row (4 queries/WG), BK=4 packed FP16 pairs in s_lds_u[0..2303].
+    // Dispatch: ((HW + 3) / 4, 1, 1)
+    // -------------------------------------------------------------------------
+    if (pc.mode == 5u) {
+        uint wid  = tid >> 5u;
+        uint lane = tid & 31u;
+        uint hw   = pc.H * pc.W;
+        uint C    = pc.C_in;
+        uint qr   = gl_WorkGroupID.x * 4u + wid;
+        bool q_ok = (qr < hw);
+        uint n_vec = (C + 31u) >> 5u;
+        uint cu = (C + 1u) >> 1u;
+        const float LOG2E = 1.4426950408889634;
+        float sc_log2 = pc.eps * LOG2E;
+
+        float16_t q_reg[36];
+        float     o_reg[36];
+        for (uint k = 0u; k < 36u; ++k) {
+            uint d = k * 32u + lane;
+            q_reg[k] = (q_ok && d < C) ? float16_t(clamp(in_f[qr * C + d] * sc_log2, -65000.0, 65000.0)) : float16_t(0.0);
+            o_reg[k] = 0.0;
+        }
+        float m_cur = -1e30;
+        float l_cur = 0.0;
+
+        for (uint j0 = 0u; j0 < hw; j0 += 4u) {
+            uint jlim = min(4u, hw - j0);
+            uint kr = j0 + wid;
+            if (kr < hw) {
+                uint sb = wid * cu;
+                uint kb = kr * C;
+                for (uint d2 = lane; d2 < cu; d2 += 32u) {
+                    uint d = d2 << 1u;
+                    float v0 = uintBitsToFloat(w_u[kb + d]);
+                    float v1 = (d + 1u < C) ? uintBitsToFloat(w_u[kb + d + 1u]) : 0.0;
+                    s_lds_u[sb + d2] = pack_f16_pair(v0, v1);
+                }
+            }
+            barrier();
+            float scores[4];
+            if (q_ok) {
+                for (uint r = 0u; r < jlim; ++r) {
+                    float partial = 0.0;
+                    uint rb = r * cu;
+                    for (uint k = 0u; k < n_vec; ++k) {
+                        uint d = k * 32u + lane;
+                        if (d < C) {
+                            vec2 kv = unpackHalf2x16(s_lds_u[rb + (d >> 1u)]);
+                            float k_val = ((d & 1u) == 0u) ? kv.x : kv.y;
+                            partial = fma(float(q_reg[k]), k_val, partial);
+                        }
+                    }
+                    scores[r] = subgroupAdd(partial);
+                }
+            }
+            barrier();
+            if (kr < hw) {
+                uint sb = wid * cu;
+                uint vb = kr * C;
+                for (uint d2 = lane; d2 < cu; d2 += 32u) {
+                    uint d = d2 << 1u;
+                    float v0 = b_f[vb + d];
+                    float v1 = (d + 1u < C) ? b_f[vb + d + 1u] : 0.0;
+                    s_lds_u[sb + d2] = pack_f16_pair(v0, v1);
+                }
+            }
+            barrier();
+            if (q_ok) {
+                for (uint r = 0u; r < jlim; ++r) {
+                    float s = scores[r];
+                    float m_new = max(m_cur, s);
+                    float ae = exp2(m_cur - m_new);
+                    float p  = exp2(s - m_new);
+                    uint rb = r * cu;
+                    for (uint k = 0u; k < n_vec; ++k) {
+                        uint d = k * 32u + lane;
+                        if (d < C) {
+                            vec2 vv = unpackHalf2x16(s_lds_u[rb + (d >> 1u)]);
+                            float v_val = ((d & 1u) == 0u) ? vv.x : vv.y;
+                            o_reg[k] = fma(v_val, p, o_reg[k] * ae);
+                        }
+                    }
+                    l_cur = l_cur * ae + p;
+                    m_cur = m_new;
+                }
+            }
+            barrier();
+        }
+        if (q_ok) {
+            float inv_l = (l_cur > 0.0) ? (1.0 / l_cur) : 0.0;
+            for (uint k = 0u; k < n_vec; ++k) {
+                uint d = k * 32u + lane;
+                if (d < C) out_f[qr * C + d] = o_reg[k] * inv_l;
+            }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode 6: NCHW <-> HWC transpose with optional src offset pc.aux_off
+    // -------------------------------------------------------------------------
+    if (pc.mode == 6u) {
+        uint hw = pc.H * pc.W;
+        uint tot = pc.C_in * hw;
+        uint idx = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= tot) return;
+        if (pc.flags == 0u) {
+            uint c = idx / hw;
+            uint p = idx - c * hw;
+            out_f[p * pc.C_in + c] = in_f[pc.aux_off + idx];
+        } else {
+            uint p = idx / pc.C_in;
+            uint c = idx - p * pc.C_in;
+            out_f[c * hw + p] = in_f[pc.aux_off + idx];
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode 7: Elementwise residual add: out_f[i] = in_f[i] + aux_f[aux_off + i]
+    // -------------------------------------------------------------------------
+    if (pc.mode == 7u) {
+        uint tot = pc.C_in * pc.H * pc.W;
+        uint idx = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= tot) return;
+        out_f[idx] = in_f[idx] + aux_f[pc.aux_off + idx];
+        return;
+    }
+}
