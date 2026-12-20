@@ -777,14 +777,15 @@ static inline ZImageResult run_z_image_pipeline(const ZImageRequest& req) {
         te_eng->reset();
         te_eng->capture_layer_idx = te_eng->model.cfg.num_hidden_layers - 2; // layer 34 (sd.cpp out_layers={35})
         int dummy[DenseVulkanEngine::MAX_PREFILL_B]{};
+        const int te_bmax = te_eng->all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B;
         txt_hidden.reserve((size_t)n_txt * (size_t)H_te);
-        for (int off = 0; off < n_txt; off += DenseVulkanEngine::MAX_PREFILL_B) {
-            int bc = std::min(DenseVulkanEngine::MAX_PREFILL_B, n_txt - off);
+        for (int off = 0; off < n_txt; off += te_bmax) {
+            int bc = std::min(te_bmax, n_txt - off);
             te_eng->captured_hidden.clear();
             te_eng->verify_batch(ids.data() + off, bc, off, true, dummy);
             if ((int)te_eng->captured_hidden.size() != bc * H_te) {
                 teardown_vulkan_engine(*te_eng);
-                res.error = "TE penultimate layer capture failed (ensure all-GPU prefill is active for Qwen3-4B)";
+                res.error = "TE penultimate layer capture failed";
                 return res;
             }
             txt_hidden.insert(txt_hidden.end(), te_eng->captured_hidden.begin(), te_eng->captured_hidden.end());

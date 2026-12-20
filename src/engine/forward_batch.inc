@@ -728,6 +728,11 @@
                     for (int i = 0; i < H; ++i) dst[i] = gx[i] + cs[i];
                 }
             }
+            if (capture_layer_idx == li) { // [v2.0-image] capture exact layer output in dual-brain mode too
+                captured_hidden.resize((size_t)B * (size_t)H);
+                for (int b = 0; b < B; ++b)
+                    std::memcpy(captured_hidden.data() + (size_t)b * (size_t)H, X_b[b].data(), (size_t)H * 4ULL);
+            }
         }
 
         if (skip_lm) {
