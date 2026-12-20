@@ -133,7 +133,6 @@ int main(int argc, char** argv) {
     // [v2.0-audio] Pure Vulkan 1.2 ACE-Step v1.5 Turbo Music/Audio DiT synthesis subcommand
     if (argc >= 2 && std::string(argv[1]) == "compose") {
         audio_dit::ComposeParams cp;
-        bool has_vae_chunk = false;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--dit" && i + 1 < argc) cp.dit_path = argv[++i];
@@ -150,7 +149,7 @@ int main(int argc, char** argv) {
             else if (a == "--steps" && i + 1 < argc) cp.steps = std::max(1, std::atoi(argv[++i]));
             else if (a == "--seed" && i + 1 < argc) cp.seed = std::strtoll(argv[++i], nullptr, 10);
             else if (a == "--lora" && i + 1 < argc) cp.lora_specs.push_back(argv[++i]);
-            else if (a == "--vae-chunk" && i + 1 < argc) { cp.vae_chunk = std::max(32, std::atoi(argv[++i])); has_vae_chunk = true; }
+            else if (a == "--vae-chunk" && i + 1 < argc) { cp.vae_chunk = std::max(32, std::atoi(argv[++i])); cp.vae_chunk_explicit = true; }
             else if (a == "--vae-overlap" && i + 1 < argc) cp.vae_overlap = std::max(0, std::atoi(argv[++i]));
             else if ((a == "-o" || a == "--out") && i + 1 < argc) cp.out_wav = argv[++i];
             else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
@@ -162,7 +161,6 @@ int main(int argc, char** argv) {
         DenseVulkanEngine vk;
         vk.requested_gpu_idx = cli_gpu_idx;
         if (!vk.init_vulkan()) return 1;
-        if (!has_vae_chunk && vk.total_vram_bytes >= (8ULL << 30)) cp.vae_chunk = 1024; // 1-tile 20.1x realtime on >=8 GiB GPUs
         audio_dit::ComposeStats cst;
         bool ok = AudioDitEngine::compose(vk, cp, cst);
         AudioDitEngine::destroy_vk_engine_base(vk);

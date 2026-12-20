@@ -183,7 +183,8 @@ struct ComposeParams {
     int steps = 8;
     int bpm = 0;
     int64_t seed = 42;
-    int vae_chunk = 256;
+    int vae_chunk = 1024;            // matches acestep.cpp default (20.1x RT single-tile; auto-clamps to 256 on <4 GiB)
+    bool vae_chunk_explicit = false;
     int vae_overlap = 64;
 };
 
@@ -1233,7 +1234,12 @@ public:
             st.vae_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tvl0).count();
             auto tv0 = std::chrono::steady_clock::now();
             std::vector<float> audio_planar;
-            if (!vae.decode_tiled(x0_latents.data(), T_lat, audio_planar, p.vae_chunk, p.vae_overlap)) {
+            int eff_vae_chunk = p.vae_chunk;
+            if (!p.vae_chunk_explicit) {
+                uint64_t avail = vk.is_igpu ? vk.calc_igpu_safe_budget(vk.total_vram_bytes) : vk.total_vram_bytes;
+                if (avail > 0 && avail < (4ULL << 30)) eff_vae_chunk = std::min(eff_vae_chunk, 256);
+            }
+            if (!vae.decode_tiled(x0_latents.data(), T_lat, audio_planar, eff_vae_chunk, p.vae_overlap)) {
                 fprintf(stderr, "[AUDIO-DIT ERR] Oobleck VAE decode failed\n");
                 return false;
             }
