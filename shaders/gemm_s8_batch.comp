@@ -1,10 +1,15 @@
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-// OROCHI Pure Vulkan 1.2 — 1-Pass B=16 Planar 8-bit S8 Batched GEMM (Wave32, 0 B scratch)
+// OROCHI Pure Vulkan 1.2 — Planar 8-bit S8 Batched GEMM (Wave32, 0 B scratch) [v1.2-turbo]
 // Exact Q8_0-class precision: signed int8[M, K] row-major + 1 FP16 scale per 32 weights.
-// Explicit scalar accumulators a0..a15 (zero dynamic array indexing, zero scratch spills!).
+//   - B <= 4 / B <= 8 fast streaming path (MTP verify & small-B): 32-lane coalesced Wave32, 0 LDS/barriers,
+//     half-warp K==256 (hc_up 32/32 active lanes), p_off DRAM swizzle (mask_w=15), 1-step-ahead uvec4 prefetch.
+//   - B > 8 path: 1-pass B=16 tiled SMEM GEMM (fallback when OROCHI_NO_IDP=1 or K % 128 != 0).
+// Explicit scalar accumulators (zero dynamic array indexing, zero scratch spills!).
+// Dispatch: ((M+15)/16, (B+15)/16, 1) x 128 (requires Wave32 + REQUIRE_FULL_SUBGROUPS_BIT)
 layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer SlabI8  { uvec4 w_u4[]; };
@@ -23,7 +28,7 @@ layout(push_constant) uniform PC {
     float scale_out;
 } pc;
 
-shared vec4 sh_x[16][4][8]; // 16 tokens x 4 vec4/uvec4 x 8 sub_k = 8 KB SMEM
+shared vec4 sh_x[16][4][8]; // 16 tokens x 4 vec4/uvec4 x 8 sub_k = 8 KB SMEM (used only when B > 8)
 
 vec4 unpack4_i8(uint w, float sc) {
     return vec4(
@@ -34,7 +39,26 @@ vec4 unpack4_i8(uint w, float sc) {
     ) * sc;
 }
 
+float dot4_i8(uint w, vec4 x) {
+    return fma(float(bitfieldExtract(int(w),  0, 8)), x.x,
+           fma(float(bitfieldExtract(int(w),  8, 8)), x.y,
+           fma(float(bitfieldExtract(int(w), 16, 8)), x.z,
+               float(bitfieldExtract(int(w), 24, 8)) * x.w)));
+}
+
+float dot16_i8(uvec4 q, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    return (dot4_i8(q.x, x0) + dot4_i8(q.y, x1)) + (dot4_i8(q.z, x2) + dot4_i8(q.w, x3));
+}
+
 float red8(float v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float red16(float v) {
+    v += subgroupShuffleXor(v, 8u);
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);
     v += subgroupShuffleXor(v, 1u);
@@ -44,17 +68,260 @@ float red8(float v) {
 void main() {
     uint lane  = gl_SubgroupInvocationID; // 0..31
     uint wid   = gl_SubgroupID;           // 0..3
+    uint b0    = gl_WorkGroupID.y * 16u;
+    if (b0 >= pc.B) return;
+
+    uint num_g16 = pc.K >> 4u;
+    uint num_sw  = ((pc.K >> 5u) + 1u) >> 1u;
+
+    // [v1.2-turbo] Streaming zero-barrier Wave32 fast path for B <= 4 (MTP verify d=1..3, B=1..4)
+    if (pc.B <= 4u) {
+        uint nb   = pc.B;
+        uint row0 = (gl_WorkGroupID.x * 4u + wid) * 4u;
+
+        // K == 256 (num_g16 == 16, e.g. qwen4exp hc_up): two 16-lane half-warps, 32/32 active lanes!
+        if (num_g16 == 16u) {
+            uint hw = lane >> 4u;
+            uint g  = lane & 15u;
+            uint rA = row0 + (hw << 1u);
+            uint rB = rA + 1u;
+            bool okA = (rA < pc.M);
+            bool okB = (rB < pc.M);
+            uint qbA = pc.q_off_u4  + rA * 16u + g;
+            uint sbA = pc.s_off_f32 + rA * num_sw;
+            uint s_idx = g >> 1u;
+            uint s_w   = s_idx >> 1u;
+            bool s_hi  = (s_idx & 1u) != 0u;
+            uvec4 qA = okA ? w_u4[qbA]       : uvec4(0u);
+            uvec4 qB = okB ? w_u4[qbA + 16u] : uvec4(0u);
+            vec2 spA = unpackHalf2x16(okA ? w_s16[sbA + s_w]          : 0u);
+            vec2 spB = unpackHalf2x16(okB ? w_s16[sbA + num_sw + s_w] : 0u);
+            float scA = s_hi ? spA.y : spA.x;
+            float scB = s_hi ? spB.y : spB.x;
+            uint gb = g << 2u;
+            float aA0 = 0.0, aA1 = 0.0, aA2 = 0.0, aA3 = 0.0;
+            float aB0 = 0.0, aB1 = 0.0, aB2 = 0.0, aB3 = 0.0;
+            #define S8_HW_TOK(T, AA, AB) { \
+                uint xb = (T) * pc.x_str_v4 + gb; \
+                vec4 x0 = x_v4[xb + 0u], x1 = x_v4[xb + 1u], x2 = x_v4[xb + 2u], x3 = x_v4[xb + 3u]; \
+                if (okA) AA = dot16_i8(qA, x0, x1, x2, x3) * scA; \
+                if (okB) AB = dot16_i8(qB, x0, x1, x2, x3) * scB; \
+            }
+            S8_HW_TOK(0u, aA0, aB0)
+            if (nb > 1u) S8_HW_TOK(1u, aA1, aB1)
+            if (nb > 2u) S8_HW_TOK(2u, aA2, aB2)
+            if (nb > 3u) S8_HW_TOK(3u, aA3, aB3)
+            #undef S8_HW_TOK
+            #define S8_HW_OUT(T, AA, AB) { \
+                float vA = red16(AA) * pc.scale_out; \
+                float vB = red16(AB) * pc.scale_out; \
+                if (g == 0u) { \
+                    if (okA) y_out[(T) * pc.y_str_f32 + rA] = vA; \
+                    if (okB) y_out[(T) * pc.y_str_f32 + rB] = vB; \
+                } \
+            }
+            S8_HW_OUT(0u, aA0, aB0)
+            if (nb > 1u) S8_HW_OUT(1u, aA1, aB1)
+            if (nb > 2u) S8_HW_OUT(2u, aA2, aB2)
+            if (nb > 3u) S8_HW_OUT(3u, aA3, aB3)
+            #undef S8_HW_OUT
+            return;
+        }
+
+        uint row1 = row0 + 1u, row2 = row0 + 2u, row3 = row0 + 3u;
+        bool ok0 = (row0 < pc.M), ok1 = (row1 < pc.M), ok2 = (row2 < pc.M), ok3 = (row3 < pc.M);
+        uint qb0 = pc.q_off_u4  + row0 * num_g16;
+        uint sb0 = pc.s_off_f32 + row0 * num_sw;
+        uint qb1 = qb0 + num_g16, sb1 = sb0 + num_sw;
+        uint qb2 = qb1 + num_g16, sb2 = sb1 + num_sw;
+        uint qb3 = qb2 + num_g16, sb3 = sb2 + num_sw;
+
+        float a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
+        float a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
+        float a02 = 0.0, a12 = 0.0, a22 = 0.0, a32 = 0.0;
+        float a03 = 0.0, a13 = 0.0, a23 = 0.0, a33 = 0.0;
+
+        bool p64 = (num_g16 >= 64u) && ((num_g16 & 63u) == 0u);
+        uint mask_w = (num_g16 >= 512u) ? 15u : ((num_g16 >= 256u) ? 7u : ((num_g16 >= 128u) ? 3u : 1u));
+        uint p_off  = p64 ? (((gl_WorkGroupID.x * 2u + (wid >> 1u)) & mask_w) * 32u) : 0u;
+
+        if (lane < num_g16) {
+            uint g = lane + p_off;
+            if (p64 && g >= num_g16) g -= num_g16;
+            uint s_idx = g >> 1u;
+            uint s_w   = s_idx >> 1u;
+            bool s_hi  = (s_idx & 1u) != 0u;
+            uvec4 q0 = ok0 ? w_u4[qb0 + g] : uvec4(0u);
+            uvec4 q1 = ok1 ? w_u4[qb1 + g] : uvec4(0u);
+            uvec4 q2 = ok2 ? w_u4[qb2 + g] : uvec4(0u);
+            uvec4 q3 = ok3 ? w_u4[qb3 + g] : uvec4(0u);
+            uint sw0 = ok0 ? w_s16[sb0 + s_w] : 0u;
+            uint sw1 = ok1 ? w_s16[sb1 + s_w] : 0u;
+            uint sw2 = ok2 ? w_s16[sb2 + s_w] : 0u;
+            uint sw3 = ok3 ? w_s16[sb3 + s_w] : 0u;
+
+            for (uint g0 = lane; g0 < num_g16; g0 += 32u) {
+                uint gb = g << 2u;
+                vec4 x0 = x_v4[gb + 0u], x1 = x_v4[gb + 1u], x2 = x_v4[gb + 2u], x3 = x_v4[gb + 3u];
+
+                uint gn0 = g0 + 32u;
+                bool has_n = (gn0 < num_g16);
+                uvec4 nq0 = uvec4(0u), nq1 = uvec4(0u), nq2 = uvec4(0u), nq3 = uvec4(0u);
+                uint nsw0 = 0u, nsw1 = 0u, nsw2 = 0u, nsw3 = 0u;
+                uint ng_i = 0u;
+                bool ns_hi = false;
+                if (has_n) {
+                    ng_i = gn0 + p_off;
+                    if (p64 && ng_i >= num_g16) ng_i -= num_g16;
+                    uint ns_idx = ng_i >> 1u;
+                    uint ns_w   = ns_idx >> 1u;
+                    ns_hi = (ns_idx & 1u) != 0u;
+                    if (ok0) { nq0 = w_u4[qb0 + ng_i]; nsw0 = w_s16[sb0 + ns_w]; }
+                    if (ok1) { nq1 = w_u4[qb1 + ng_i]; nsw1 = w_s16[sb1 + ns_w]; }
+                    if (ok2) { nq2 = w_u4[qb2 + ng_i]; nsw2 = w_s16[sb2 + ns_w]; }
+                    if (ok3) { nq3 = w_u4[qb3 + ng_i]; nsw3 = w_s16[sb3 + ns_w]; }
+                }
+
+                float sc0 = 0.0, sc1 = 0.0, sc2 = 0.0, sc3 = 0.0;
+                if (ok0) { vec2 sp = unpackHalf2x16(sw0); sc0 = s_hi ? sp.y : sp.x; a00 = fma(dot16_i8(q0, x0, x1, x2, x3), sc0, a00); }
+                if (ok1) { vec2 sp = unpackHalf2x16(sw1); sc1 = s_hi ? sp.y : sp.x; a10 = fma(dot16_i8(q1, x0, x1, x2, x3), sc1, a10); }
+                if (ok2) { vec2 sp = unpackHalf2x16(sw2); sc2 = s_hi ? sp.y : sp.x; a20 = fma(dot16_i8(q2, x0, x1, x2, x3), sc2, a20); }
+                if (ok3) { vec2 sp = unpackHalf2x16(sw3); sc3 = s_hi ? sp.y : sp.x; a30 = fma(dot16_i8(q3, x0, x1, x2, x3), sc3, a30); }
+
+                #define S8_TOK(T, A0, A1, A2, A3) { \
+                    uint xb = (T) * pc.x_str_v4 + gb; \
+                    vec4 tx0 = x_v4[xb + 0u], tx1 = x_v4[xb + 1u], tx2 = x_v4[xb + 2u], tx3 = x_v4[xb + 3u]; \
+                    if (ok0) A0 = fma(dot16_i8(q0, tx0, tx1, tx2, tx3), sc0, A0); \
+                    if (ok1) A1 = fma(dot16_i8(q1, tx0, tx1, tx2, tx3), sc1, A1); \
+                    if (ok2) A2 = fma(dot16_i8(q2, tx0, tx1, tx2, tx3), sc2, A2); \
+                    if (ok3) A3 = fma(dot16_i8(q3, tx0, tx1, tx2, tx3), sc3, A3); \
+                }
+                if (nb > 1u) S8_TOK(1u, a01, a11, a21, a31)
+                if (nb > 2u) S8_TOK(2u, a02, a12, a22, a32)
+                if (nb > 3u) S8_TOK(3u, a03, a13, a23, a33)
+                #undef S8_TOK
+
+                q0 = nq0; q1 = nq1; q2 = nq2; q3 = nq3;
+                sw0 = nsw0; sw1 = nsw1; sw2 = nsw2; sw3 = nsw3;
+                g = ng_i; s_hi = ns_hi;
+            }
+        }
+
+        #define S8_OUT(T, A0, A1, A2, A3) { \
+            float v0 = subgroupAdd(A0) * pc.scale_out; \
+            float v1 = subgroupAdd(A1) * pc.scale_out; \
+            float v2 = subgroupAdd(A2) * pc.scale_out; \
+            float v3 = subgroupAdd(A3) * pc.scale_out; \
+            if (lane == 0u) { \
+                uint yb = (T) * pc.y_str_f32; \
+                if (ok0) y_out[yb + row0] = v0; \
+                if (ok1) y_out[yb + row1] = v1; \
+                if (ok2) y_out[yb + row2] = v2; \
+                if (ok3) y_out[yb + row3] = v3; \
+            } \
+        }
+        S8_OUT(0u, a00, a10, a20, a30)
+        if (nb > 1u) S8_OUT(1u, a01, a11, a21, a31)
+        if (nb > 2u) S8_OUT(2u, a02, a12, a22, a32)
+        if (nb > 3u) S8_OUT(3u, a03, a13, a23, a33)
+        #undef S8_OUT
+        return;
+    }
+
+    // [v1.2-turbo] Streaming zero-barrier Wave32 fast path for B = 5..8 (MTP draft=4 / N-gram spec)
+    if (pc.B <= 8u) {
+        uint nb   = pc.B;
+        uint row0 = (gl_WorkGroupID.x * 4u + wid) * 4u;
+        uint row1 = row0 + 1u, row2 = row0 + 2u, row3 = row0 + 3u;
+        bool ok0 = (row0 < pc.M), ok1 = (row1 < pc.M), ok2 = (row2 < pc.M), ok3 = (row3 < pc.M);
+        uint qb0 = pc.q_off_u4  + row0 * num_g16;
+        uint sb0 = pc.s_off_f32 + row0 * num_sw;
+        uint qb1 = qb0 + num_g16, sb1 = sb0 + num_sw;
+        uint qb2 = qb1 + num_g16, sb2 = sb1 + num_sw;
+        uint qb3 = qb2 + num_g16, sb3 = sb2 + num_sw;
+
+        float a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
+        float a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
+        float a02 = 0.0, a12 = 0.0, a22 = 0.0, a32 = 0.0;
+        float a03 = 0.0, a13 = 0.0, a23 = 0.0, a33 = 0.0;
+        float a04 = 0.0, a14 = 0.0, a24 = 0.0, a34 = 0.0;
+        float a05 = 0.0, a15 = 0.0, a25 = 0.0, a35 = 0.0;
+        float a06 = 0.0, a16 = 0.0, a26 = 0.0, a36 = 0.0;
+        float a07 = 0.0, a17 = 0.0, a27 = 0.0, a37 = 0.0;
+
+        bool p64 = (num_g16 >= 64u) && ((num_g16 & 63u) == 0u);
+        uint mask_w = (num_g16 >= 512u) ? 15u : ((num_g16 >= 256u) ? 7u : ((num_g16 >= 128u) ? 3u : 1u));
+        uint p_off  = p64 ? (((gl_WorkGroupID.x * 2u + (wid >> 1u)) & mask_w) * 32u) : 0u;
+
+        if (lane < num_g16) {
+            for (uint g0 = lane; g0 < num_g16; g0 += 32u) {
+                uint g = g0 + p_off;
+                if (p64 && g >= num_g16) g -= num_g16;
+                uint s_idx = g >> 1u;
+                uint s_w   = s_idx >> 1u;
+                bool s_hi  = (s_idx & 1u) != 0u;
+                uvec4 q0 = ok0 ? w_u4[qb0 + g] : uvec4(0u);
+                uvec4 q1 = ok1 ? w_u4[qb1 + g] : uvec4(0u);
+                uvec4 q2 = ok2 ? w_u4[qb2 + g] : uvec4(0u);
+                uvec4 q3 = ok3 ? w_u4[qb3 + g] : uvec4(0u);
+                float sc0 = 0.0, sc1 = 0.0, sc2 = 0.0, sc3 = 0.0;
+                if (ok0) { vec2 sp = unpackHalf2x16(w_s16[sb0 + s_w]); sc0 = s_hi ? sp.y : sp.x; }
+                if (ok1) { vec2 sp = unpackHalf2x16(w_s16[sb1 + s_w]); sc1 = s_hi ? sp.y : sp.x; }
+                if (ok2) { vec2 sp = unpackHalf2x16(w_s16[sb2 + s_w]); sc2 = s_hi ? sp.y : sp.x; }
+                if (ok3) { vec2 sp = unpackHalf2x16(w_s16[sb3 + s_w]); sc3 = s_hi ? sp.y : sp.x; }
+                uint gb = g << 2u;
+                #define S8_TOK8(T, A0, A1, A2, A3) { \
+                    uint xb = (T) * pc.x_str_v4 + gb; \
+                    vec4 tx0 = x_v4[xb + 0u], tx1 = x_v4[xb + 1u], tx2 = x_v4[xb + 2u], tx3 = x_v4[xb + 3u]; \
+                    if (ok0) A0 = fma(dot16_i8(q0, tx0, tx1, tx2, tx3), sc0, A0); \
+                    if (ok1) A1 = fma(dot16_i8(q1, tx0, tx1, tx2, tx3), sc1, A1); \
+                    if (ok2) A2 = fma(dot16_i8(q2, tx0, tx1, tx2, tx3), sc2, A2); \
+                    if (ok3) A3 = fma(dot16_i8(q3, tx0, tx1, tx2, tx3), sc3, A3); \
+                }
+                S8_TOK8(0u, a00, a10, a20, a30)
+                S8_TOK8(1u, a01, a11, a21, a31)
+                S8_TOK8(2u, a02, a12, a22, a32)
+                S8_TOK8(3u, a03, a13, a23, a33)
+                S8_TOK8(4u, a04, a14, a24, a34)
+                if (nb > 5u) S8_TOK8(5u, a05, a15, a25, a35)
+                if (nb > 6u) S8_TOK8(6u, a06, a16, a26, a36)
+                if (nb > 7u) S8_TOK8(7u, a07, a17, a27, a37)
+                #undef S8_TOK8
+            }
+        }
+
+        #define S8_OUT8(T, A0, A1, A2, A3) { \
+            float v0 = subgroupAdd(A0) * pc.scale_out; \
+            float v1 = subgroupAdd(A1) * pc.scale_out; \
+            float v2 = subgroupAdd(A2) * pc.scale_out; \
+            float v3 = subgroupAdd(A3) * pc.scale_out; \
+            if (lane == 0u) { \
+                uint yb = (T) * pc.y_str_f32; \
+                if (ok0) y_out[yb + row0] = v0; \
+                if (ok1) y_out[yb + row1] = v1; \
+                if (ok2) y_out[yb + row2] = v2; \
+                if (ok3) y_out[yb + row3] = v3; \
+            } \
+        }
+        S8_OUT8(0u, a00, a10, a20, a30)
+        S8_OUT8(1u, a01, a11, a21, a31)
+        S8_OUT8(2u, a02, a12, a22, a32)
+        S8_OUT8(3u, a03, a13, a23, a33)
+        S8_OUT8(4u, a04, a14, a24, a34)
+        if (nb > 5u) S8_OUT8(5u, a05, a15, a25, a35)
+        if (nb > 6u) S8_OUT8(6u, a06, a16, a26, a36)
+        if (nb > 7u) S8_OUT8(7u, a07, a17, a27, a37)
+        #undef S8_OUT8
+        return;
+    }
+
     uint sub_r = lane >> 3u;              // 0..3
     uint sub_k = lane & 7u;               // 0..7
     uint row   = gl_WorkGroupID.x * 16u + wid * 4u + sub_r;
-    uint b0    = gl_WorkGroupID.y * 16u;
-    if (b0 >= pc.B) return;
-    uint nb       = min(16u, pc.B - b0);
+    uint nb    = min(16u, pc.B - b0);
     bool active_r = (row < pc.M);
 
-    uint num_g16 = pc.K >> 4u;
     uint num_v4  = pc.K >> 2u;
-    uint num_sw  = ((pc.K >> 5u) + 1u) >> 1u;
     uint qb      = pc.q_off_u4  + row * num_g16;
     uint sb      = pc.s_off_f32 + row * num_sw;
 
