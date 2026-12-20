@@ -446,9 +446,9 @@ void main() {
     uint qb0   = qbase + (lane << 3u);
     uint qb1   = qbase + ((lane + 32u) << 3u);
     for (uint j = 0u; j < 8u; ++j) {
-        qv0[j] = is_act0 ? q_rot[qb0 + j] : 0.0;
+        qv0[j] = is_act0 ? (q_rot[qb0 + j] * scale_log2) : 0.0;
         ov0[j] = 0.0;
-        qv1[j] = is_act1 ? q_rot[qb1 + j] : 0.0;
+        qv1[j] = is_act1 ? (q_rot[qb1 + j] * scale_log2) : 0.0;
         ov1[j] = 0.0;
     }
 
@@ -494,33 +494,21 @@ void main() {
                     uint kw = s_tile_k[lb + lane];
                     vec2 kp = unpackHalf2x16(s_tile_k[lb + n_nib_w + sc_w0]);
                     float ksc = sc_hi0 ? kp.y : kp.x;
-                    float d = 0.0;
-                    d = fma(float( kw         & 0xFu) - 8.0, qv0[0], d);
-                    d = fma(float((kw >>  4u) & 0xFu) - 8.0, qv0[1], d);
-                    d = fma(float((kw >>  8u) & 0xFu) - 8.0, qv0[2], d);
-                    d = fma(float((kw >> 12u) & 0xFu) - 8.0, qv0[3], d);
-                    d = fma(float((kw >> 16u) & 0xFu) - 8.0, qv0[4], d);
-                    d = fma(float((kw >> 20u) & 0xFu) - 8.0, qv0[5], d);
-                    d = fma(float((kw >> 24u) & 0xFu) - 8.0, qv0[6], d);
-                    d = fma(float( kw >> 28u        ) - 8.0, qv0[7], d);
+                    vec4 ka = dec4(kw), kb = dec4(kw >> 16u);
+                    float d = dot(ka, vec4(qv0[0], qv0[1], qv0[2], qv0[3]))
+                            + dot(kb, vec4(qv0[4], qv0[5], qv0[6], qv0[7]));
                     dotp = d * ksc;
                 }
                 if (is_act1) {
                     uint kw = s_tile_k[lb + lane + 32u];
                     vec2 kp = unpackHalf2x16(s_tile_k[lb + n_nib_w + sc_w1]);
                     float ksc = sc_hi1 ? kp.y : kp.x;
-                    float d = 0.0;
-                    d = fma(float( kw         & 0xFu) - 8.0, qv1[0], d);
-                    d = fma(float((kw >>  4u) & 0xFu) - 8.0, qv1[1], d);
-                    d = fma(float((kw >>  8u) & 0xFu) - 8.0, qv1[2], d);
-                    d = fma(float((kw >> 12u) & 0xFu) - 8.0, qv1[3], d);
-                    d = fma(float((kw >> 16u) & 0xFu) - 8.0, qv1[4], d);
-                    d = fma(float((kw >> 20u) & 0xFu) - 8.0, qv1[5], d);
-                    d = fma(float((kw >> 24u) & 0xFu) - 8.0, qv1[6], d);
-                    d = fma(float( kw >> 28u        ) - 8.0, qv1[7], d);
+                    vec4 ka = dec4(kw), kb = dec4(kw >> 16u);
+                    float d = dot(ka, vec4(qv1[0], qv1[1], qv1[2], qv1[3]))
+                            + dot(kb, vec4(qv1[4], qv1[5], qv1[6], qv1[7]));
                     dotp += d * ksc;
                 }
-                float score = subgroupAdd(dotp) * scale_log2;
+                float score = subgroupAdd(dotp);
                 float m_new = max(m_max, score);
                 float alpha = exp2(m_max - m_new);
                 float p     = exp2(score - m_new);
@@ -531,27 +519,29 @@ void main() {
                     uint vw = s_tile_v[lb + lane];
                     vec2 vp = unpackHalf2x16(s_tile_v[lb + n_nib_w + sc_w0]);
                     float pv = p * (sc_hi0 ? vp.y : vp.x);
-                    ov0[0] = fma(pv, float( vw         & 0xFu) - 8.0, ov0[0] * alpha);
-                    ov0[1] = fma(pv, float((vw >>  4u) & 0xFu) - 8.0, ov0[1] * alpha);
-                    ov0[2] = fma(pv, float((vw >>  8u) & 0xFu) - 8.0, ov0[2] * alpha);
-                    ov0[3] = fma(pv, float((vw >> 12u) & 0xFu) - 8.0, ov0[3] * alpha);
-                    ov0[4] = fma(pv, float((vw >> 16u) & 0xFu) - 8.0, ov0[4] * alpha);
-                    ov0[5] = fma(pv, float((vw >> 20u) & 0xFu) - 8.0, ov0[5] * alpha);
-                    ov0[6] = fma(pv, float((vw >> 24u) & 0xFu) - 8.0, ov0[6] * alpha);
-                    ov0[7] = fma(pv, float( vw >> 28u        ) - 8.0, ov0[7] * alpha);
+                    vec4 va = dec4(vw), vb = dec4(vw >> 16u);
+                    ov0[0] = fma(pv, va.x, ov0[0] * alpha);
+                    ov0[1] = fma(pv, va.y, ov0[1] * alpha);
+                    ov0[2] = fma(pv, va.z, ov0[2] * alpha);
+                    ov0[3] = fma(pv, va.w, ov0[3] * alpha);
+                    ov0[4] = fma(pv, vb.x, ov0[4] * alpha);
+                    ov0[5] = fma(pv, vb.y, ov0[5] * alpha);
+                    ov0[6] = fma(pv, vb.z, ov0[6] * alpha);
+                    ov0[7] = fma(pv, vb.w, ov0[7] * alpha);
                 }
                 if (is_act1) {
                     uint vw = s_tile_v[lb + lane + 32u];
                     vec2 vp = unpackHalf2x16(s_tile_v[lb + n_nib_w + sc_w1]);
                     float pv = p * (sc_hi1 ? vp.y : vp.x);
-                    ov1[0] = fma(pv, float( vw         & 0xFu) - 8.0, ov1[0] * alpha);
-                    ov1[1] = fma(pv, float((vw >>  4u) & 0xFu) - 8.0, ov1[1] * alpha);
-                    ov1[2] = fma(pv, float((vw >>  8u) & 0xFu) - 8.0, ov1[2] * alpha);
-                    ov1[3] = fma(pv, float((vw >> 12u) & 0xFu) - 8.0, ov1[3] * alpha);
-                    ov1[4] = fma(pv, float((vw >> 16u) & 0xFu) - 8.0, ov1[4] * alpha);
-                    ov1[5] = fma(pv, float((vw >> 20u) & 0xFu) - 8.0, ov1[5] * alpha);
-                    ov1[6] = fma(pv, float((vw >> 24u) & 0xFu) - 8.0, ov1[6] * alpha);
-                    ov1[7] = fma(pv, float( vw >> 28u        ) - 8.0, ov1[7] * alpha);
+                    vec4 va = dec4(vw), vb = dec4(vw >> 16u);
+                    ov1[0] = fma(pv, va.x, ov1[0] * alpha);
+                    ov1[1] = fma(pv, va.y, ov1[1] * alpha);
+                    ov1[2] = fma(pv, va.z, ov1[2] * alpha);
+                    ov1[3] = fma(pv, va.w, ov1[3] * alpha);
+                    ov1[4] = fma(pv, vb.x, ov1[4] * alpha);
+                    ov1[5] = fma(pv, vb.y, ov1[5] * alpha);
+                    ov1[6] = fma(pv, vb.z, ov1[6] * alpha);
+                    ov1[7] = fma(pv, vb.w, ov1[7] * alpha);
                 }
             }
         }
