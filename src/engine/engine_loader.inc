@@ -1094,7 +1094,7 @@
             b_slab_s8 = make_buf(256, S, DL);
         }
 
-        b_misc = make_buf(std::max<size_t>(256, model.misc_f32.size() * 4), S, DL);
+        b_misc = make_buf((std::max<size_t>(256, model.misc_f32.size() * 4) + 15ULL) & ~15ULL, S, DL);
         b_simhash = make_buf(std::max<size_t>(256, simhash_host.size() * 4), S, DL);
         if (!simhash_host.empty()) {
             upload_chunked(b_simhash, simhash_host.data(), simhash_host.size() * 4);
@@ -1240,10 +1240,13 @@
         p_s1_g = p_sl_g[1]; p_s1_u = p_sl_u[1]; p_s1_d = p_sl_d[1]; p_s1_dt = p_sl_dt[1];
         p_s1_qkv = p_sl_qkv[1]; p_s1_z = p_sl_z[1];
 
+        idx_top_pools = (C.has_sparse_indexer && C.indexer_compress_ratio > 0) ? std::max(1, C.indexer_top_k / C.indexer_compress_ratio) : 0;
+        b_idx_sel = make_buf(idx_top_pools > 0 ? (batch_cap * (size_t)(1 + idx_top_pools) * 4ULL) : 256ULL, S, DL);
+
         p_rmsnorm     = make_pipe_mem(rmsnorm_spv, rmsnorm_spv_len, {b_x, b_misc, b_xn}, 16, false);
         p_rmsnorm_sub = make_pipe_mem(rmsnorm_spv, rmsnorm_spv_len, {b_sub, b_misc, b_xn}, 16, false);
         p_rmsnorm_f   = make_pipe_mem(rmsnorm_fused_spv, rmsnorm_fused_spv_len, {b_x, b_sub, b_misc, b_xn}, 32, true);
-        p_attn        = make_pipe_mem(attn_gqa_step_spv, attn_gqa_step_spv_len, {b_q, b_k, b_v, b_misc, b_qrot, b_kcache, b_vcache, b_aout, b_attn_split}, 92, true);
+        p_attn        = make_pipe_mem(attn_gqa_step_spv, attn_gqa_step_spv_len, {b_q, b_k, b_v, b_misc, b_qrot, b_kcache, b_vcache, b_aout, b_attn_split, b_idx_sel}, 92, true);
         p_conv1d      = make_pipe_mem(conv1d_silu_spv, conv1d_silu_spv_len, {b_qkv, b_misc, b_conv, b_qkv_act}, 12, false);
         p_deltanet    = make_pipe_mem(deltanet_off_spv, deltanet_off_spv_len, {b_state, b_qkv_act, b_z, b_xn, b_misc, b_aout}, 44, false);
         p_swiglu      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_gate, b_up, b_h}, 16, false);
@@ -1336,7 +1339,7 @@
             p_scale_xb      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_x_b, b_x_b, b_x_b}, 16, false);
             p_conv1d_b      = make_pipe_mem(conv1d_batch_spv, conv1d_batch_spv_len, {b_qkv_b, b_misc, b_conv, b_qkv_act_b}, 16, false);
             p_deltanet_b    = make_pipe_mem(deltanet_batch_spv, deltanet_batch_spv_len, {b_state, b_qkv_act_b, b_z_b, b_xn_b, b_misc, b_aout_b}, 56, false);
-            p_attn_prefill  = make_pipe_mem(attn_gqa_prefill_spv, attn_gqa_prefill_spv_len, {b_q_b, b_k_b, b_v_b, b_misc, b_qrot_b, b_kcache, b_vcache, b_aout_b}, 92, true);
+            p_attn_prefill  = make_pipe_mem(attn_gqa_prefill_spv, attn_gqa_prefill_spv_len, {b_q_b, b_k_b, b_v_b, b_misc, b_qrot_b, b_kcache, b_vcache, b_aout_b, b_idx_sel}, 96, true);
             if (gpu_s2_active) {
                 VkBuf& s2_xn   = s2_use_fwht ? b_xn_rot   : b_xn;
                 VkBuf& s2_xn_b = s2_use_fwht ? b_xn_rot_b : b_xn_b;
@@ -1708,7 +1711,7 @@
             b_idx_k_save   = make_buf(ngram_spec_enabled ? ((size_t)n_full * (size_t)MAX_NGRAM_B * idim * 4ULL) : 256ULL, S, DL);
             b_idx_pool_k   = make_buf((size_t)n_full * (size_t)idx_max_pools * (size_t)(idim / 2) * 4ULL, S, DL);
             b_idx_scores   = make_buf((size_t)idx_max_pools * 4ULL, S, DL);
-            b_idx_sel      = make_buf(batch_cap * (size_t)(1 + idx_top_pools) * 4ULL, S, DL);
+            // b_idx_sel already allocated upfront before p_attn / p_attn_prefill creation!
             for (int s = 0; s < 4; ++s) {
                 p_idx_q[s]   = make_pipe_mem(gemv_s4_off_spv,   gemv_s4_off_spv_len,   {slabs4[s], slabs4[s], b_xn,   b_idx_q},   32, true);
                 p_idx_k[s]   = make_pipe_mem(gemv_s4_off_spv,   gemv_s4_off_spv_len,   {slabs4[s], slabs4[s], b_xn,   b_idx_k},   32, true);

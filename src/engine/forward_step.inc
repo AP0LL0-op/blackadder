@@ -160,6 +160,7 @@
                 barrier();
                 emit_w(p_sl_o, p_s8_o, L.wout);
             } else {
+                bool qsa_active = false;
                 if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
                     emit_w(p_idx_k, p_s8_idx_k, L.idx_k);
                     barrier();
@@ -187,13 +188,9 @@
                         dispatch(p_idx_ops, &ipc2, sizeof(ipc2), (n_comp + 3u) / 4u);
                         barrier();
                         // mode 3 writes cnt=top_pools at sel_p[0] and unique pool IDs at sel_p[1..top_pools]
-                        // Ready for @cold-eyes M2 hook: flags |= 128u, recall_base = 1u, recall_len = idx_top_pools
                         IdxPC ipc3 = ipc1; ipc3.mode = 3u; ipc3.B = 0u;
                         dispatch(p_idx_ops, &ipc3, sizeof(ipc3), 1u);
-                        if (!idx_dense_warned) {
-                            idx_dense_warned = true;
-                            fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: b_idx_sel populated; dense attn active until M2 attn_gqa sparse hook is merged.\n", pos, C.indexer_top_k);
-                        }
+                        qsa_active = true;
                     }
                 }
                 emit_w(p_sl_q, p_s8_q, L.wq);
@@ -209,10 +206,13 @@
                 uint32_t flags = (L.has_qk_norm ? 1u : 0u) | (C.one_plus_w_norm ? 2u : 0u)
                                | (L.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
                                | (C.has_v_norm ? 16u : 0u) | (L.k_eq_v ? 32u : 0u)
-                               | (C.layer_rope_prop(li) ? 64u : 0u);
+                               | (C.layer_rope_prop(li) ? 64u : 0u)
+                               | (qsa_active ? 128u : 0u);
                 uint32_t max_sp = MAX_ATTN_SPLITS;
                 if (const char* es = std::getenv("OROCHI_ATTN_SPLITS")) max_sp = (uint32_t)std::max(1, std::min((int)MAX_ATTN_SPLITS, std::atoi(es)));
-                uint32_t eff_t = (win_len > 0u) ? std::min<uint32_t>((uint32_t)pos + 1u, win_len) : ((uint32_t)pos + 1u);
+                uint32_t eff_t = qsa_active
+                    ? ((uint32_t)idx_top_pools * (uint32_t)std::max(1, C.indexer_compress_ratio) + (((uint32_t)pos + 1u) & 3u))
+                    : ((win_len > 0u) ? std::min<uint32_t>((uint32_t)pos + 1u, win_len) : ((uint32_t)pos + 1u));
                 uint32_t G = (uint32_t)C.num_attention_heads / std::max(1u, lnkv);
                 uint32_t g_chunks = (lhd == 128u) ? ((G + 15u) >> 4u) : ((G + 7u) >> 3u);
                 uint32_t base_wg = std::max(1u, lnkv * g_chunks);
@@ -233,9 +233,10 @@
                            lhd, lrd, flags,
                            L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                            C.rms_norm_eps, l_theta, l_asc, n_splits, win_len,
-                           kv_wslot, kv_hlen, kv_vault.hot_limit, 0u};
+                           kv_wslot, kv_hlen, qsa_active ? 1u : kv_vault.hot_limit,
+                           qsa_active ? (uint32_t)idx_top_pools : 0u};
                 dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads + lnkv);
-                if (win_len == 0u && kv_vault.has_vault_pages() && kv_vault.layer_to_vault[li] >= 0) {
+                if (!qsa_active && win_len == 0u && kv_vault.has_vault_pages() && kv_vault.layer_to_vault[li] >= 0) {
                     uint32_t rlen = kv_vault_recall_for_layer(li, (uint32_t)C.num_attention_heads, lhd, kv_do_refresh);
                     apc.recall_len = rlen;
                     kv_step_rlen = rlen;

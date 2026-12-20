@@ -270,7 +270,7 @@
                         uint32_t ph, kv_base, pos0, B, max_slots, nq, nkv, D, rd, flags;
                         uint32_t qn, kn, qb, kb, vb, q_ts, kv_ts, ao_ts;
                         float eps, theta, asc;
-                        uint32_t win_len, slot0;
+                        uint32_t win_len, slot0, qsa_sel_stride;
                     };
                     uint32_t flags = (L.has_qk_norm ? 1u : 0u) | (C.one_plus_w_norm ? 2u : 0u)
                                    | (L.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
@@ -280,7 +280,7 @@
                                        (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                        L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                                        (uint32_t)q_proj_out, (uint32_t)kv_dim, (uint32_t)aout_dim,
-                                       C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0};
+                                       C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, 0u};
                     dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), (uint32_t)C.num_attention_heads + lnkv, (uint32_t)B);
                     barrier();
                     pfpc.ph = 1;
@@ -484,7 +484,7 @@
                         uint32_t ph, kv_base, pos0, B, max_slots, nq, nkv, D, rd, flags;
                         uint32_t qn, kn, qb, kb, vb, q_ts, kv_ts, ao_ts;
                         float eps, theta, asc;
-                        uint32_t win_len, slot0;
+                        uint32_t win_len, slot0, qsa_sel_stride;
                     };
                     uint32_t flags = (L.has_qk_norm ? 1u : 0u) | (C.one_plus_w_norm ? 2u : 0u)
                                    | (L.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
@@ -494,7 +494,7 @@
                                        (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                        L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                                        (uint32_t)q_proj_out, (uint32_t)kv_dim, (uint32_t)aout_dim,
-                                       C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0};
+                                       C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, 0u};
                     dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), (uint32_t)C.num_attention_heads + lnkv, (uint32_t)B);
                     barrier();
                     pfpc.ph = 1;
@@ -1269,6 +1269,7 @@
                 float l_theta = C.layer_rope_theta(li);
                 float l_asc   = (C.attn_scale_override > 0.0f) ? C.attn_scale_override : (1.0f / std::sqrt((float)lhd));
                 uint32_t win_len = (L.is_sliding && C.sliding_window > 0) ? (uint32_t)C.sliding_window : 0u;
+                uint32_t qsa_sel_stride = 0u;
                 if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
                     uint32_t fi = (uint32_t)layer_to_full_idx[li];
                     uint32_t idim = (uint32_t)C.indexer_key_length;
@@ -1299,7 +1300,6 @@
                                    &pq, sizeof(pq), ((uint32_t)L.idx_q.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
                         barrier();
                         // Populate b_idx_sel[b * (1 + top_pools) ..] strictly causally per token b
-                        // Ready for @cold-eyes M2 hook: flags |= 128u, qsa_sel_stride = 1u + idx_top_pools
                         const uint32_t qsa_stride = 1u + (uint32_t)idx_top_pools;
                         for (int b = 0; b < B; ++b) {
                             uint32_t pb = (uint32_t)(pos0 + b);
@@ -1323,10 +1323,7 @@
                                 barrier();
                             }
                         }
-                        if (!idx_dense_warned) {
-                            idx_dense_warned = true;
-                            fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: b_idx_sel populated; dense attn active until M2 attn_gqa sparse hook is merged.\n", pos0 + B - 1, C.indexer_top_k);
-                        }
+                        qsa_sel_stride = qsa_stride;
                     }
                 }
                 quant_in(p_qx_xn, (uint32_t)H, (uint32_t)H);
@@ -1338,17 +1335,18 @@
                     uint32_t ph, kv_base, pos0, B, max_slots, nq, nkv, D, rd, flags;
                     uint32_t qn, kn, qb, kb, vb, q_ts, kv_ts, ao_ts;
                     float eps, theta, asc;
-                    uint32_t win_len, slot0;
+                    uint32_t win_len, slot0, qsa_sel_stride;
                 };
                 uint32_t flags = (L.has_qk_norm ? 1u : 0u) | (C.one_plus_w_norm ? 2u : 0u)
                                | (L.has_qkv_bias ? 4u : 0u) | (C.has_q_gate ? 8u : 0u)
                                | (C.has_v_norm ? 16u : 0u) | (L.k_eq_v ? 32u : 0u)
-                               | (C.layer_rope_prop(li) ? 64u : 0u);
+                               | (C.layer_rope_prop(li) ? 64u : 0u)
+                               | (qsa_sel_stride > 0u ? 128u : 0u);
                 AttnPrefillPC pfpc{0, kv_layer_base_u32[li], (uint32_t)pos0, (uint32_t)B, kv_layer_max_slots[li],
                                    (uint32_t)C.num_attention_heads, lnkv, lhd, lrd, flags,
                                    L.q_norm_off, L.k_norm_off, L.q_bias_off, L.k_bias_off, L.v_bias_off,
                                    (uint32_t)q_proj_out, (uint32_t)kv_dim, (uint32_t)aout_dim,
-                                   C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0};
+                                   C.rms_norm_eps, l_theta, l_asc, win_len, batch_slot0, qsa_sel_stride};
                 dispatch2d(p_attn_prefill, &pfpc, sizeof(pfpc), (uint32_t)C.num_attention_heads + lnkv, (uint32_t)B);
                 barrier();
                 pfpc.ph = 1;

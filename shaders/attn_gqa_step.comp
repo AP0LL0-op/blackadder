@@ -27,6 +27,7 @@ layout(std430, binding = 5) buffer          KCache   { uint  k_cache[]; };
 layout(std430, binding = 6) buffer          VCache   { uint  v_cache[]; };
 layout(std430, binding = 7) writeonly buffer AOut    { float a_out[]; };
 layout(std430, binding = 8) buffer          SplitBuf { float split_buf[]; };
+layout(std430, binding = 9) readonly buffer SelPools { uint  sel_pools[]; };
 
 layout(push_constant) uniform PC {
     uint phase;       // 0 = Q/K/V norm + RoPE + 4-bit S4 KV write; 1 = Split-KV GQA Flash-Decode; 2 = Split reduce
@@ -37,7 +38,7 @@ layout(push_constant) uniform PC {
     uint n_kv;
     uint head_dim;    // 64, 128, 256, or 512
     uint rot_dim;
-    uint flags;       // b0:qk_norm b1:1+w_qk b2:qkv_bias b3:q_gate b4:v_norm b5:k_eq_v b6:rope_proportional
+    uint flags;       // b0:qk_norm b1:1+w_qk b2:qkv_bias b3:q_gate b4:v_norm b5:k_eq_v b6:rope_proportional b7:qsa_sparse
     uint qn_off;
     uint kn_off;
     uint qb_off;
@@ -521,6 +522,60 @@ void main() {
                 o1a = fma(vec4(pv.y), va, o1a); o1b = fma(vec4(pv.y), vb, o1b); \
             }
 
+            if ((pc.flags & 128u) != 0u) {
+                // QSA sparse attention (qwen4exp >2K): pc.recall_len unique 4-token pools at sel_pools[recall_base..]
+                // + incomplete tail [((pos+1)&~3)..pos] handled on last split. Zero extra VGPRs, 4-tok unrolled!
+                uint n_pools = pc.recall_len;
+                uint p_start = (sp * n_pools) / pc.n_splits;
+                uint p_end   = ((sp + 1u) * n_pools) / pc.n_splits;
+                for (uint pi = p_start + w_t; pi < p_end; pi += warps_per_g) {
+                    uint t   = sel_pools[pc.recall_base + pi] * 4u;
+                    uint kb0 = base_h + t * 36u, kb1 = kb0 + 36u, kb2 = kb0 + 72u, kb3 = kb0 + 108u;
+                    uint kw0 = k_cache[kb0 + lane], ks0 = k_cache[kb0 + 32u + sc_w];
+                    uint kw1 = k_cache[kb1 + lane], ks1 = k_cache[kb1 + 32u + sc_w];
+                    uint kw2 = k_cache[kb2 + lane], ks2 = k_cache[kb2 + 32u + sc_w];
+                    uint kw3 = k_cache[kb3 + lane], ks3 = k_cache[kb3 + 32u + sc_w];
+                    uint vw0 = v_cache[kb0 + lane], vs0 = v_cache[kb0 + 32u + sc_w];
+                    uint vw1 = v_cache[kb1 + lane], vs1 = v_cache[kb1 + 32u + sc_w];
+                    uint vw2 = v_cache[kb2 + lane], vs2 = v_cache[kb2 + 32u + sc_w];
+                    uint vw3 = v_cache[kb3 + lane], vs3 = v_cache[kb3 + 32u + sc_w];
+                    vec2 s0, s1, s2, s3;
+                    KDF256(kw0, ks0, s0); KDF256(kw1, ks1, s1); KDF256(kw2, ks2, s2); KDF256(kw3, ks3, s3);
+                    vec2 mn = max(mm, max(max(s0, s1), max(s2, s3)));
+                    vec2 al = exp2(mm - mn);
+                    mm = mn;
+                    ll *= al;
+                    o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                    vec2 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
+                    ll += p0 + p1 + p2 + p3;
+                    VAF256(vw0, vs0, p0); VAF256(vw1, vs1, p1); VAF256(vw2, vs2, p2); VAF256(vw3, vs3, p3);
+                }
+                if (sp + 1u == pc.n_splits) {
+                    uint tail_base  = (pc.pos + 1u) & ~3u;
+                    uint tail_end   = pc.pos + 1u;
+                    uint tail_iters = (tail_end - tail_base + warps_per_g - 1u) / warps_per_g;
+                    for (uint ti = 0u; ti < tail_iters; ++ti) {
+                        uint t  = tail_base + ti * warps_per_g + w_t;
+                        bool tv = (t < tail_end);
+                        uint kb = base_h + (tv ? t : tail_base) * 36u;
+                        uint kw = tv ? k_cache[kb + lane] : 0u;
+                        uint ks = tv ? k_cache[kb + 32u + sc_w] : 0u;
+                        uint vw = tv ? v_cache[kb + lane] : 0u;
+                        uint vs = tv ? v_cache[kb + 32u + sc_w] : 0u;
+                        vec2 s;
+                        KDF256(kw, ks, s);
+                        if (tv) {
+                            vec2 mn = max(mm, s);
+                            vec2 al = exp2(mm - mn);
+                            vec2 p  = exp2(s - mn);
+                            mm = mn;
+                            ll = ll * al + p;
+                            o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                            VAF256(vw, vs, p);
+                        }
+                    }
+                }
+            } else {
             uint t_abs_start = (pc.win_len > 0u && (pc.pos + 1u) > pc.win_len) ? (pc.pos + 1u - pc.win_len) : 0u;
             uint split_len   = t_end - t_start;
             for (uint seg = 0u; seg < 2u; ++seg) {
@@ -587,6 +642,7 @@ void main() {
                         VAF256(vw, vs, p);
                     }
                 }
+            }
             }
             #undef KDF256
             #undef VAF256

@@ -581,6 +581,26 @@ static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
     eng.free_pipe(eng.p_fwht128_xn); eng.free_pipe(eng.p_fwht128_xnb); eng.free_pipe(eng.p_fwht128_h);
     eng.free_pipe(eng.p_lm_s4); eng.free_pipe(eng.p_lm_topk); eng.free_pipe(eng.p_lm_s4_b); eng.free_pipe(eng.p_lm_topk_b);
     eng.free_pipe(eng.p_swiglu_pcie_b); eng.free_pipe(eng.p_add_pcie_sub_b);
+    // Qwen4-exp / MoE grouped GPU / HC / PLE / Indexer / S8 pipelines
+    for (int s = 0; s < 4; ++s) {
+        eng.free_pipe(eng.p_sl_eg_m[s]); eng.free_pipe(eng.p_sl_eu_m[s]); eng.free_pipe(eng.p_sl_ed_m[s]);
+        eng.free_pipe(eng.p_bl_eg_dyn[s]); eng.free_pipe(eng.p_bl_eu_dyn[s]); eng.free_pipe(eng.p_bl_ed_dyn[s]);
+        eng.free_pipe(eng.p_hc_dn[s]); eng.free_pipe(eng.p_hc_up[s]); eng.free_pipe(eng.p_hc_dn_b[s]); eng.free_pipe(eng.p_hc_up_b[s]);
+        eng.free_pipe(eng.p_ple_k[s]); eng.free_pipe(eng.p_ple_v[s]); eng.free_pipe(eng.p_ple_k_b[s]); eng.free_pipe(eng.p_ple_v_b[s]);
+        eng.free_pipe(eng.p_idx_q[s]); eng.free_pipe(eng.p_idx_k[s]); eng.free_pipe(eng.p_idx_q_b[s]); eng.free_pipe(eng.p_idx_k_b[s]);
+    }
+    eng.free_pipe(eng.p_eswiglu_m); eng.free_pipe(eng.p_add_sub_dyn); eng.free_pipe(eng.p_add_moe_dyn);
+    eng.free_pipe(eng.p_hc_ops_attn); eng.free_pipe(eng.p_hc_ops_moe); eng.free_pipe(eng.p_hc_ops_attn_b); eng.free_pipe(eng.p_hc_ops_moe_b);
+    eng.free_pipe(eng.p_ple_fuse); eng.free_pipe(eng.p_ple_fuse_b);
+    eng.free_pipe(eng.p_idx_ops); eng.free_pipe(eng.p_idx_ops_b);
+    eng.free_pipe(eng.p_s8_q); eng.free_pipe(eng.p_s8_k); eng.free_pipe(eng.p_s8_v); eng.free_pipe(eng.p_s8_o);
+    eng.free_pipe(eng.p_s8_g); eng.free_pipe(eng.p_s8_u); eng.free_pipe(eng.p_s8_d); eng.free_pipe(eng.p_s8_qkv); eng.free_pipe(eng.p_s8_z);
+    eng.free_pipe(eng.p_s8_hc_dn); eng.free_pipe(eng.p_s8_hc_up); eng.free_pipe(eng.p_s8_ple_k); eng.free_pipe(eng.p_s8_ple_v);
+    eng.free_pipe(eng.p_s8_idx_q); eng.free_pipe(eng.p_s8_idx_k);
+    eng.free_pipe(eng.p_bs8_q); eng.free_pipe(eng.p_bs8_k); eng.free_pipe(eng.p_bs8_v); eng.free_pipe(eng.p_bs8_o);
+    eng.free_pipe(eng.p_bs8_g); eng.free_pipe(eng.p_bs8_u); eng.free_pipe(eng.p_bs8_d); eng.free_pipe(eng.p_bs8_qkv); eng.free_pipe(eng.p_bs8_z);
+    eng.free_pipe(eng.p_bs8_hc_dn); eng.free_pipe(eng.p_bs8_hc_up); eng.free_pipe(eng.p_bs8_ple_k); eng.free_pipe(eng.p_bs8_ple_v);
+    eng.free_pipe(eng.p_bs8_idx_q); eng.free_pipe(eng.p_bs8_idx_k);
 
     // 3. All VkBuf allocations (KV-Vault staging, slabs, caches, scratch, batch, MoE, S2, LM, ngram, PCIe, bidir)
     eng.free_buf(eng.kv_vault.b_stg_k); eng.free_buf(eng.kv_vault.b_stg_v); eng.free_buf(eng.kv_vault.b_q_rb);
@@ -607,7 +627,18 @@ static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
     eng.free_buf(eng.b_xn_lin_save); eng.free_buf(eng.b_qkv_lin_save); eng.free_buf(eng.b_z_lin_save);
     for (int s = 0; s < DenseVulkanEngine::MAX_PCIE_SLABS; ++s) eng.free_buf(eng.b_pcie_slabs[s]);
     eng.free_buf(eng.b_pcie_gate_b); eng.free_buf(eng.b_pcie_up_b); eng.free_buf(eng.b_pcie_h_b); eng.free_buf(eng.b_pcie_sub_b);
-    // Integration hook: free any future qwen4exp HC/PLE/Indexer VkBuf/VkPipe resources here.
+    // Qwen4-exp / MoE grouped GPU / HC / PLE / Indexer / S8 buffers + shard-1 PLE mmap
+    eng.free_buf(eng.b_slab_s8);
+    eng.free_buf(eng.b_moe_xin); eng.free_buf(eng.b_moe_g); eng.free_buf(eng.b_moe_u); eng.free_buf(eng.b_moe_h); eng.free_buf(eng.b_moe_out);
+    eng.free_buf(eng.b_hc_x); eng.free_buf(eng.b_hc_xn); eng.free_buf(eng.b_hc_lo_inj); eng.free_buf(eng.b_hc_gate);
+    eng.free_buf(eng.b_hc_x_b); eng.free_buf(eng.b_hc_xn_b); eng.free_buf(eng.b_hc_lo_inj_b); eng.free_buf(eng.b_hc_gate_b);
+    eng.free_buf(eng.b_ple_emb_stg); eng.free_buf(eng.b_ple_emb); eng.free_buf(eng.b_ple_k); eng.free_buf(eng.b_ple_v);
+    eng.free_buf(eng.b_ple_emb_b_stg); eng.free_buf(eng.b_ple_emb_b); eng.free_buf(eng.b_ple_k_b); eng.free_buf(eng.b_ple_v_b);
+    eng.free_buf(eng.b_ple_conv); eng.free_buf(eng.b_ple_conv_snap); eng.free_buf(eng.b_ple_norm_save);
+    eng.free_buf(eng.b_idx_q); eng.free_buf(eng.b_idx_k); eng.free_buf(eng.b_idx_q_b); eng.free_buf(eng.b_idx_k_b);
+    eng.free_buf(eng.b_idx_qrot); eng.free_buf(eng.b_idx_pool_acc); eng.free_buf(eng.b_idx_pool_acc_snap);
+    eng.free_buf(eng.b_idx_k_save); eng.free_buf(eng.b_idx_pool_k); eng.free_buf(eng.b_idx_scores); eng.free_buf(eng.b_idx_sel);
+    eng.model.ple_mmap.close();
 
     // 4. Destroy sync/command/device/instance
     if (eng.sync_fence) { vkDestroyFence(eng.dev, eng.sync_fence, nullptr); eng.sync_fence = VK_NULL_HANDLE; }
@@ -712,7 +743,7 @@ static inline void read_spec_stats(const DenseVulkanEngine& eng, bool& out_en, c
         out_mode = "draft";
         out_acc = eng.spec_accept_tot;
         out_draft = eng.spec_draft_tot;
-    } else if (eng.ngram_spec_enabled && eng.all_gpu_batch_active) {
+    } else if (eng.ngram_spec_enabled && (eng.all_gpu_batch_active || eng.model.cfg.is_moe)) {
         out_en = true;
         out_mode = "ngram";
         out_acc = eng.ngram_acc_tot;
@@ -735,6 +766,7 @@ static inline const char* read_kv_mode(const DenseVulkanEngine& eng) {
 }
 
 static inline const char* read_quant_label(const DenseVulkanEngine& eng) {
+    if (eng.s8_active) return "S8-BB + S4-MoE";
     if (eng.gpu_s2_active || (eng.dual_brain_active && eng.use_cold_s2)) return "Mixed 4-bit / 2-bit";
     if (eng.dual_brain_active && eng.use_cold_s3) return "Mixed 4-bit / 3-bit";
     return "4-bit S4";
@@ -1629,7 +1661,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             eng.probe_prompt_hm = true; eng.step(ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
                             i++;
                         } else {
-                            int bs = (int)std::min<size_t>(eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B, batch_end - i);
+                            int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), batch_end - i);
                             if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&ids[i], bs, (int)i);
                             else                      eng.verify_batch(&ids[i], bs, (int)i, true, nullptr);
                             i += (size_t)bs;
@@ -1658,7 +1690,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             eng.kv_vault.decode_ticks_since_recall = 0u;
                         } else {
                             while (i < pf_end && !bg.cancel_req.load()) {
-                                int bs = (int)std::min<size_t>(eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B, pf_end - i);
+                                int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), pf_end - i);
                                 if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&ids[i], bs, (int)i);
                                 else                      eng.verify_batch(&ids[i], bs, (int)i, true, nullptr);
                                 i += (size_t)bs;
@@ -1749,7 +1781,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         }
                         nxt = emitted.back();
                     }
-                } else if (eng.ngram_spec_enabled && eng.all_gpu_batch_active && eng.samp_temp <= 1e-4f) {
+                } else if (eng.ngram_spec_enabled && (eng.all_gpu_batch_active || eng.model.cfg.is_moe) && eng.samp_temp <= 1e-4f) {
                     std::vector<int> emitted;
                     bool stop_hit = false;
                     while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && !bg.cancel_req.load() && !stop_hit) {
@@ -1955,7 +1987,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
                             i++;
                         } else {
-                            int bs = (int)std::min<size_t>(eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B, batch_end - i);
+                            int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), batch_end - i);
                             if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                             else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
                             i += (size_t)bs;
@@ -1972,7 +2004,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         } else {
                             while (i < pf_end) {
                                 if (oro_client_disconnected(sock)) { cancelled = true; break; }
-                                int bs = (int)std::min<size_t>(eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B, pf_end - i);
+                                int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), pf_end - i);
                                 if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                                 else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
                                 i += (size_t)bs;
@@ -2108,7 +2140,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         }
                         nxt = emitted.back();
                     }
-                } else if (eng.ngram_spec_enabled && eng.all_gpu_batch_active && eng.samp_temp <= 1e-4f) {
+                } else if (eng.ngram_spec_enabled && (eng.all_gpu_batch_active || eng.model.cfg.is_moe) && eng.samp_temp <= 1e-4f) {
                     std::vector<int> emitted;
                     bool stop_hit = false;
                     while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
@@ -2243,7 +2275,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     }
                     nxt = emitted.back();
                 }
-            } else if (eng.ngram_spec_enabled && eng.all_gpu_batch_active && eng.samp_temp <= 1e-4f) {
+            } else if (eng.ngram_spec_enabled && (eng.all_gpu_batch_active || eng.model.cfg.is_moe) && eng.samp_temp <= 1e-4f) {
                 std::vector<int> emitted;
                 int pos_cur = (int)ids.size();
                 bool stop_hit = false;

@@ -25,6 +25,7 @@ layout(std430, binding = 4) buffer          QRot   { float q_rot[]; };
 layout(std430, binding = 5) buffer          KCache { uint  k_cache[]; };
 layout(std430, binding = 6) buffer          VCache { uint  v_cache[]; };
 layout(std430, binding = 7) writeonly buffer AOut  { float a_out[]; };
+layout(std430, binding = 8) readonly buffer SelPools { uint sel_pools[]; };
 
 layout(push_constant) uniform PC {
     uint phase;           // 0 = Q/K/V prep + KV write; 1 = Batched Causal Flash-Attention
@@ -36,7 +37,7 @@ layout(push_constant) uniform PC {
     uint n_kv;
     uint head_dim;        // 64, 128, 256, or 512
     uint rot_dim;
-    uint flags;           // b0:qk_norm b1:1+w_qk b2:qkv_bias b3:q_gate b4:v_norm b5:k_eq_v b6:rope_prop
+    uint flags;           // b0:qk_norm b1:1+w_qk b2:qkv_bias b3:q_gate b4:v_norm b5:k_eq_v b6:rope_prop b7:qsa_sparse
     uint qn_off;
     uint kn_off;
     uint qb_off;
@@ -50,6 +51,7 @@ layout(push_constant) uniform PC {
     float attn_scale;
     uint win_len;         // 0 = full context, >0 = sliding window ring buffer
     uint slot0;           // physical starting KV slot for batch (== pos0 when KvVault off)
+    uint qsa_sel_stride;  // 0 = dense; >0 = 1 + top_pools stride in sel_pools (sel_pools[b*stride] = K)
 } pc;
 
 // Aliased LDS: s_tile_k/s_tile_v double as s_knib/s_vnib in phase 0; s_red[0..15]/[16..31] + s_tile_k[0..511] merge D==128 warps (6,912 B total).
@@ -462,6 +464,77 @@ void main() {
     float m_max = -1e30;
     float l_sum = 0.0;
 
+    if ((pc.flags & 128u) != 0u && pc.qsa_sel_stride > 0u) {
+        // QSA sparse causal attention (qwen4exp >2K): warp-local direct reads (0 SMEM barriers, per-token pool lists)
+        if (active_w) {
+            uint qsa_off = b * pc.qsa_sel_stride;
+            uint qsa_k   = sel_pools[qsa_off];
+            uint n_tot   = (qsa_k > 0u) ? (qsa_k * 4u + ((pos_lim + 1u) - ((pos_lim + 1u) & ~3u))) : (pos_lim + 1u);
+            uint tail_b  = (pos_lim + 1u) & ~3u;
+            uint pool_t  = qsa_k * 4u;
+            for (uint idx = 0u; idx < n_tot; ++idx) {
+                uint phys = (qsa_k > 0u)
+                    ? ((idx < pool_t) ? (sel_pools[qsa_off + 1u + (idx >> 2u)] * 4u + (idx & 3u))
+                                      : (tail_b + (idx - pool_t)))
+                    : idx;
+                uint gb = base_h + phys * head_stride;
+                float dotp = 0.0;
+                if (lane < n_nib_w) {
+                    uint kw = k_cache[gb + lane];
+                    vec2 kp = unpackHalf2x16(k_cache[gb + n_nib_w + sc_w0]);
+                    float ksc = sc_hi0 ? kp.y : kp.x;
+                    vec4 ka = dec4(kw), kb = dec4(kw >> 16u);
+                    float d = dot(ka, vec4(qv0[0], qv0[1], qv0[2], qv0[3]))
+                            + dot(kb, vec4(qv0[4], qv0[5], qv0[6], qv0[7]));
+                    dotp = d * ksc;
+                }
+                if (is_act1) {
+                    uint kw = k_cache[gb + lane + 32u];
+                    vec2 kp = unpackHalf2x16(k_cache[gb + n_nib_w + sc_w1]);
+                    float ksc = sc_hi1 ? kp.y : kp.x;
+                    vec4 ka = dec4(kw), kb = dec4(kw >> 16u);
+                    float d = dot(ka, vec4(qv1[0], qv1[1], qv1[2], qv1[3]))
+                            + dot(kb, vec4(qv1[4], qv1[5], qv1[6], qv1[7]));
+                    dotp += d * ksc;
+                }
+                float score = subgroupAdd(dotp);
+                float m_new = max(m_max, score);
+                float alpha = exp2(m_max - m_new);
+                float p     = exp2(score - m_new);
+                l_sum = l_sum * alpha + p;
+                m_max = m_new;
+
+                if (lane < n_nib_w) {
+                    uint vw = v_cache[gb + lane];
+                    vec2 vp = unpackHalf2x16(v_cache[gb + n_nib_w + sc_w0]);
+                    float pv = p * (sc_hi0 ? vp.y : vp.x);
+                    vec4 va = dec4(vw), vb = dec4(vw >> 16u);
+                    ov0[0] = fma(pv, va.x, ov0[0] * alpha);
+                    ov0[1] = fma(pv, va.y, ov0[1] * alpha);
+                    ov0[2] = fma(pv, va.z, ov0[2] * alpha);
+                    ov0[3] = fma(pv, va.w, ov0[3] * alpha);
+                    ov0[4] = fma(pv, vb.x, ov0[4] * alpha);
+                    ov0[5] = fma(pv, vb.y, ov0[5] * alpha);
+                    ov0[6] = fma(pv, vb.z, ov0[6] * alpha);
+                    ov0[7] = fma(pv, vb.w, ov0[7] * alpha);
+                }
+                if (is_act1) {
+                    uint vw = v_cache[gb + lane + 32u];
+                    vec2 vp = unpackHalf2x16(v_cache[gb + n_nib_w + sc_w1]);
+                    float pv = p * (sc_hi1 ? vp.y : vp.x);
+                    vec4 va = dec4(vw), vb = dec4(vw >> 16u);
+                    ov1[0] = fma(pv, va.x, ov1[0] * alpha);
+                    ov1[1] = fma(pv, va.y, ov1[1] * alpha);
+                    ov1[2] = fma(pv, va.z, ov1[2] * alpha);
+                    ov1[3] = fma(pv, va.w, ov1[3] * alpha);
+                    ov1[4] = fma(pv, vb.x, ov1[4] * alpha);
+                    ov1[5] = fma(pv, vb.y, ov1[5] * alpha);
+                    ov1[6] = fma(pv, vb.z, ov1[6] * alpha);
+                    ov1[7] = fma(pv, vb.w, ov1[7] * alpha);
+                }
+            }
+        }
+    } else {
     for (uint tb = t_start; tb < t_end; tb += t_tile) {
         uint n_t = min(t_tile, t_end - tb);
         uint n_w = n_t * head_stride;
@@ -546,6 +619,7 @@ void main() {
             }
         }
         barrier();
+    }
     }
 
     if (active_w) {
