@@ -1,0 +1,324 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BLACKADDER v2.0 — Pure Vulkan 1.2 Audio DiT Ops (ACE-Step v1.5 Turbo + Qwen3-0.6B + CondEnc)
+// Forced Wave32 safe (local_size_x = 128, % 32 == 0, shared s_red[8] safe for Wave32 & Wave64).
+// Pure FP32 SSBOs (no shaderFloat16 / shaderInt8 / storageBuffer8BitAccess required).
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer BufA { float A[]; };
+layout(std430, binding = 1)           buffer BufB { float B[]; };
+layout(std430, binding = 2) readonly  buffer BufC { float C[]; };
+layout(std430, binding = 3)           buffer BufD { float D[]; };
+layout(std430, binding = 4) readonly  buffer BufE { float E[]; };
+layout(std430, binding = 5) readonly  buffer BufF { float F[]; };
+
+layout(push_constant) uniform PC {
+    uint  op;        // 0=rmsnorm/adaln, 1=qknorm+rope, 2=gqa_attn, 3=swiglu, 4=add/gated_add, 5=bias_add, 6=euler, 7=pack_lat, 8=silu, 9=final_adaln
+    uint  S;         // primary sequence len (Q / hidden / tokens)
+    uint  S_kv;      // secondary sequence len (K/V; equals S for self-attn, enc_S for cross-attn)
+    uint  H;         // hidden dim / row stride
+    uint  n_q;       // query heads (e.g. 16)
+    uint  n_kv;      // key/value heads (e.g. 8)
+    uint  head_dim;  // per-head dim (<= 256, ACE-Step=128)
+    uint  window;    // op=1: mode (0=QK no rope, 1=QK+rope, 2=Q only, 3=K only); op=2: 0=full, 0xFFFFFFFF=causal, W=sliding |qi-ki|<=W
+    float eps;       // rms_norm_eps (1e-6)
+    float scale;     // op=2: 1/sqrt(head_dim); op=6: dt = t_curr - t_next (or t_curr on final step)
+    uint  w_off;     // float offset in BufE (norm_w / q_norm / bias)
+    uint  b_off;     // float offset in BufB/BufE (0xFFFFFFFF=none; op=0: adaln offset; op=1: k_norm off; op=4: gate off; op=5: mod stride)
+} pc;
+
+shared float s_v[256];
+shared float s_red[8];
+shared float s_red4[4][8];
+
+float wg_sum_128(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_red[i];
+    barrier();
+    return tot;
+}
+
+vec4 wg_sum4_128(vec4 v) {
+    vec4 sg = vec4(subgroupAdd(v.x), subgroupAdd(v.y), subgroupAdd(v.z), subgroupAdd(v.w));
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red4[0][gl_SubgroupID] = sg.x;
+        s_red4[1][gl_SubgroupID] = sg.y;
+        s_red4[2][gl_SubgroupID] = sg.z;
+        s_red4[3][gl_SubgroupID] = sg.w;
+    }
+    barrier();
+    vec4 tot = vec4(0.0);
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        tot.x += s_red4[0][i];
+        tot.y += s_red4[1][i];
+        tot.z += s_red4[2][i];
+        tot.w += s_red4[3][i];
+    }
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.op == 0u) {
+        // RMSNorm + optional AdaLN modulate: out = rmsnorm(A, E[w_off], eps) * (1 + scale) + shift
+        // Dispatch: (S, 1, 1). BufB holds adaln[6*H] when b_off != 0xFFFFFFFFu.
+        uint t = gl_WorkGroupID.x;
+        if (t >= pc.S) return;
+        uint base = t * pc.H;
+        float ss = 0.0;
+        for (uint i = tid; i < pc.H; i += 128u) {
+            float v = A[base + i];
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(wg_sum_128(ss) / float(pc.H) + pc.eps);
+        bool use_adaln = (pc.b_off != 0xFFFFFFFFu);
+        for (uint i = tid; i < pc.H; i += 128u) {
+            float y = A[base + i] * inv * E[pc.w_off + i];
+            if (use_adaln) {
+                float shift = B[pc.b_off + i];
+                float sc    = B[pc.b_off + pc.H + i];
+                y = fma(y, 1.0 + sc, shift);
+            }
+            D[base + i] = y;
+        }
+        return;
+    }
+
+    if (pc.op == 1u) {
+        // Per-head QK-RMSNorm + optional 1D NEOX split-half RoPE (in-place on D=Q and B=K)
+        // Dispatch: (max(S, S_kv), n_q + n_kv, 1).
+        // pc.window: 0 = Q+K no rope, 1 = Q+K + NEOX rope, 2 = Q only no rope, 3 = K only no rope
+        // BufD = Q [S, n_q * head_dim], BufB = K [S_kv, n_kv * head_dim]
+        // BufE[w_off..] = q_norm [head_dim], BufE[b_off..] = k_norm [head_dim], BufC = inv_freq [head_dim/2]
+        uint t   = gl_WorkGroupID.x;
+        uint blk = gl_WorkGroupID.y;
+        uint mode = pc.window;
+        bool is_q = (blk < pc.n_q);
+        if (mode == 2u && !is_q) return;
+        if (mode == 3u &&  is_q) return;
+        if (is_q && t >= pc.S) return;
+        if (!is_q && t >= pc.S_kv) return;
+
+        uint hd = pc.head_dim;
+        uint h  = is_q ? blk : (blk - pc.n_q);
+        uint base = is_q ? ((t * pc.n_q + h) * hd) : ((t * pc.n_kv + h) * hd);
+        uint nw_off = is_q ? pc.w_off : pc.b_off;
+
+        float ss = 0.0;
+        for (uint d = tid; d < hd; d += 128u) {
+            float v = is_q ? D[base + d] : B[base + d];
+            s_v[d] = v;
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(wg_sum_128(ss) / float(hd) + pc.eps);
+        for (uint d = tid; d < hd; d += 128u) {
+            s_v[d] = s_v[d] * inv * E[nw_off + d];
+        }
+        barrier();
+
+        bool do_rope = (mode == 1u);
+        uint half_d = hd >> 1u;
+        for (uint d = tid; d < hd; d += 128u) {
+            float out_v = s_v[d];
+            if (do_rope) {
+                if (d < half_d) {
+                    float ang = float(t) * C[d];
+                    out_v = s_v[d] * cos(ang) - s_v[d + half_d] * sin(ang);
+                } else {
+                    uint j = d - half_d;
+                    float ang = float(t) * C[j];
+                    out_v = s_v[d] * cos(ang) + s_v[j] * sin(ang);
+                }
+            }
+            if (is_q) D[base + d] = out_v;
+            else      B[base + d] = out_v;
+        }
+        return;
+    }
+
+    if (pc.op == 2u) {
+        // Exact FP32 Online-Softmax GQA Attention (sliding-window, full bidir, cross-attn, or causal)
+        // Dispatch: (S, n_q, 1). BufA=Q [S, n_q*hd], BufB=K [S_kv, n_kv*hd], BufC=V [S_kv, n_kv*hd], BufD=O [S, n_q*hd]
+        // pc.window: 0 = full bidir, 0xFFFFFFFF = causal, else sliding |qi - ki| <= window
+        uint qi = gl_WorkGroupID.x;
+        uint qh = gl_WorkGroupID.y;
+        if (qi >= pc.S || qh >= pc.n_q) return;
+
+        uint hd  = pc.head_dim;
+        uint G   = pc.n_q / pc.n_kv;
+        uint kvh = qh / G;
+        uint kv_stride = pc.n_kv * hd;
+        uint q_base = (qi * pc.n_q + qh) * hd;
+
+        uint k_lo = 0u;
+        uint k_hi = pc.S_kv;
+        if (pc.window == 0xFFFFFFFFu) {
+            k_hi = min(pc.S_kv, qi + 1u);
+        } else if (pc.window != 0u) {
+            k_lo = (qi > pc.window) ? (qi - pc.window) : 0u;
+            k_hi = min(pc.S_kv, qi + pc.window + 1u);
+        }
+
+        float q0 = (tid < hd) ? A[q_base + tid] : 0.0;
+        float q1 = (tid + 128u < hd) ? A[q_base + tid + 128u] : 0.0;
+        float o0 = 0.0;
+        float o1 = 0.0;
+        float m_max = -1e30;
+        float l_sum = 0.0;
+
+        uint s = k_lo;
+        for (; s + 3u < k_hi; s += 4u) {
+            uint kv0 = (s + 0u) * kv_stride + kvh * hd;
+            uint kv1 = (s + 1u) * kv_stride + kvh * hd;
+            uint kv2 = (s + 2u) * kv_stride + kvh * hd;
+            uint kv3 = (s + 3u) * kv_stride + kvh * hd;
+            vec4 p = vec4(0.0);
+            if (tid < hd) {
+                p.x = q0 * B[kv0 + tid];
+                p.y = q0 * B[kv1 + tid];
+                p.z = q0 * B[kv2 + tid];
+                p.w = q0 * B[kv3 + tid];
+            }
+            if (tid + 128u < hd) {
+                p.x = fma(q1, B[kv0 + tid + 128u], p.x);
+                p.y = fma(q1, B[kv1 + tid + 128u], p.y);
+                p.z = fma(q1, B[kv2 + tid + 128u], p.z);
+                p.w = fma(q1, B[kv3 + tid + 128u], p.w);
+            }
+            vec4 sc = wg_sum4_128(p) * pc.scale;
+            float m_blk = max(max(sc.x, sc.y), max(sc.z, sc.w));
+            float m_new = max(m_max, m_blk);
+            float alpha = exp(m_max - m_new);
+            vec4 w = exp(sc - vec4(m_new));
+            l_sum = l_sum * alpha + (w.x + w.y + w.z + w.w);
+            m_max = m_new;
+            if (tid < hd) {
+                o0 = o0 * alpha + w.x * C[kv0 + tid] + w.y * C[kv1 + tid] + w.z * C[kv2 + tid] + w.w * C[kv3 + tid];
+            }
+            if (tid + 128u < hd) {
+                o1 = o1 * alpha + w.x * C[kv0 + tid + 128u] + w.y * C[kv1 + tid + 128u] + w.z * C[kv2 + tid + 128u] + w.w * C[kv3 + tid + 128u];
+            }
+        }
+        for (; s < k_hi; ++s) {
+            uint kv_base = s * kv_stride + kvh * hd;
+            float prod = 0.0;
+            if (tid < hd) prod = q0 * B[kv_base + tid];
+            if (tid + 128u < hd) prod = fma(q1, B[kv_base + tid + 128u], prod);
+            float score = wg_sum_128(prod) * pc.scale;
+            float m_new = max(m_max, score);
+            float alpha = exp(m_max - m_new);
+            float w = exp(score - m_new);
+            l_sum = l_sum * alpha + w;
+            m_max = m_new;
+            if (tid < hd) o0 = fma(w, C[kv_base + tid], o0 * alpha);
+            if (tid + 128u < hd) o1 = fma(w, C[kv_base + tid + 128u], o1 * alpha);
+        }
+
+        float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+        if (tid < hd) D[q_base + tid] = o0 * inv_l;
+        if (tid + 128u < hd) D[q_base + tid + 128u] = o1 * inv_l;
+        return;
+    }
+
+    if (pc.op == 3u) {
+        // SwiGLU: D[i] = silu(A[i]) * B[i]
+        uint i = gl_GlobalInvocationID.x;
+        uint n = pc.S * pc.H;
+        if (i >= n) return;
+        float g = A[i];
+        D[i] = (g / (1.0 + exp(-g))) * B[i];
+        return;
+    }
+
+    if (pc.op == 4u) {
+        // Residual Add / AdaLN Gated Residual Add:
+        // b_off == 0xFFFFFFFFu -> D[i] += A[i]
+        // else                 -> D[t*H + c] += A[t*H + c] * B[b_off + c]
+        uint i = gl_GlobalInvocationID.x;
+        uint n = pc.S * pc.H;
+        if (i >= n) return;
+        if (pc.b_off == 0xFFFFFFFFu) {
+            D[i] += A[i];
+        } else {
+            uint c = i % pc.H;
+            D[i] = fma(A[i], B[pc.b_off + c], D[i]);
+        }
+        return;
+    }
+
+    if (pc.op == 5u) {
+        // Bias Add with optional modulo broadcast (handles proj_out_b [64] -> [128]!)
+        uint i = gl_GlobalInvocationID.x;
+        uint n = pc.S * pc.H;
+        if (i >= n) return;
+        uint c = i % pc.H;
+        uint m = (pc.b_off != 0u && pc.b_off != 0xFFFFFFFFu) ? pc.b_off : pc.H;
+        D[i] += E[pc.w_off + (c % m)];
+        return;
+    }
+
+    if (pc.op == 6u) {
+        // Flow-Matching Euler Step: D[i] = D[i] - A[i] * pc.scale
+        // (For intermediate steps: scale = t_curr - t_next; for final step: scale = t_curr -> x0)
+        uint i = gl_GlobalInvocationID.x;
+        uint n = pc.S * pc.H;
+        if (i >= n) return;
+        D[i] = fma(-A[i], pc.scale, D[i]);
+        return;
+    }
+
+    if (pc.op == 7u) {
+        // Pack context_latents [T, ctx_ch] + xt [T, out_ch] -> input_latents [T, ctx_ch + out_ch]
+        // pc.S = T, pc.H = in_ch (192), pc.b_off = ctx_ch (128)
+        uint i = gl_GlobalInvocationID.x;
+        uint n = pc.S * pc.H;
+        if (i >= n) return;
+        uint t = i / pc.H;
+        uint c = i - t * pc.H;
+        if (c < pc.b_off) {
+            D[i] = A[t * pc.b_off + c];
+        } else {
+            uint oc = pc.H - pc.b_off;
+            D[i] = C[t * oc + (c - pc.b_off)];
+        }
+        return;
+    }
+
+    if (pc.op == 8u) {
+        // SiLU: D[i] = A[i] / (1 + exp(-A[i]))
+        uint i = gl_GlobalInvocationID.x;
+        uint n = pc.S * pc.H;
+        if (i >= n) return;
+        float v = A[i];
+        D[i] = v / (1.0 + exp(-v));
+        return;
+    }
+
+    if (pc.op == 9u) {
+        // Final Output AdaLN (ACE-Step dit-graph.h:593-607):
+        // out_shift = C[i] + B[i], out_scale = C[H + i] + B[i] (BufC=oss[2H], BufB=temb[H], BufE[w_off]=norm_out[H])
+        uint t = gl_WorkGroupID.x;
+        if (t >= pc.S) return;
+        uint base = t * pc.H;
+        float ss = 0.0;
+        for (uint i = tid; i < pc.H; i += 128u) {
+            float v = A[base + i];
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(wg_sum_128(ss) / float(pc.H) + pc.eps);
+        for (uint i = tid; i < pc.H; i += 128u) {
+            float y = A[base + i] * inv * E[pc.w_off + i];
+            float out_shift = C[i] + B[i];
+            float out_scale = C[pc.H + i] + B[i];
+            D[base + i] = fma(y, 1.0 + out_scale, out_shift);
+        }
+        return;
+    }
+}

@@ -1,0 +1,216 @@
+#version 450
+
+// BLACKADDER v2.0 — Pure Vulkan 1.2 Oobleck 1D Stereo Audio VAE Ops (48 kHz)
+// Forced Wave32 safe (local_size_x = 128, % 32 == 0, 0 spills, pure FP32 SSBOs).
+// Channel-major activation layout [C, T] for coalesced memory access along T.
+// Pre-transposed weight layout [K, C_out, C_in] for coalesced IC loads in both Conv1d and ConvTranspose1d.
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly  buffer InX    { float x[]; };
+layout(std430, binding = 1) readonly  buffer WBuf   { float w[]; };
+layout(std430, binding = 2) readonly  buffer ParBuf { float par[]; }; // bias [C_out] OR snake inv_b [C]
+layout(std430, binding = 3) readonly  buffer AuxBuf { float aux[]; }; // residual skip [C_out, T_out] OR snake exp_a [C]
+layout(std430, binding = 4) writeonly buffer OutY   { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint op;       // 0=snake_beta, 1=conv1d, 2=conv_transpose1d, 3=transpose_2d, 4=add_inplace
+    uint C_in;
+    uint C_out;
+    uint T_in;
+    uint T_out;
+    uint kernel;
+    uint stride;
+    uint pad;
+    uint dilation;
+    uint flags;    // op=1/2: bit0=has_bias, bit1=add_aux_skip; op=3: 0= [T,C]->[C,T]
+    uint w_off;    // float offset into WBuf (op=0: exp_a off in ParBuf)
+    uint b_off;    // float offset into ParBuf (bias or inv_b)
+} pc;
+
+// +1 padding on inner dim prevents LDS bank conflicts
+shared float s_X[16][33];
+shared float s_W[16][17];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.op == 0u) {
+        // SnakeBeta: y[c,t] = x[c,t] + sin(exp_a[c] * x[c,t])^2 * inv_b[c]
+        // ParBuf[w_off + c] = exp(alpha[c]), ParBuf[b_off + c] = 1/exp(beta[c])
+        uint gid = gl_GlobalInvocationID.x;
+        uint tot = pc.C_in * pc.T_in;
+        if (gid >= tot) return;
+        uint c = gid / pc.T_in;
+        float v = x[gid];
+        float s = sin(par[pc.w_off + c] * v);
+        y[gid] = fma(s * s, par[pc.b_off + c], v);
+        return;
+    }
+
+    if (pc.op == 1u) {
+        // Tiled Conv1d: [C_in, T_in] * W[K, C_out, C_in] -> [C_out, T_out]
+        // WG computes TILE_OC=16 x TILE_T=32 outputs (tx=0..31 time, ty=0..3 x 4 OC rows).
+        // Dispatch: ((C_out + 15) / 16, (T_out + 31) / 32, 1)
+        uint tx  = tid & 31u;
+        uint ty  = tid >> 5u;
+        uint oc0 = gl_WorkGroupID.x * 16u;
+        uint t0  = gl_WorkGroupID.y * 32u;
+        uint to  = t0 + tx;
+
+        vec4 acc = vec4(0.0); // 4 output channels: oc0 + ty*4 + {0,1,2,3}
+        uint r_oc = ty * 4u;
+        uint oc_c = pc.C_out * pc.C_in;
+
+        for (uint ic0 = 0u; ic0 < pc.C_in; ic0 += 16u) {
+            for (uint k = 0u; k < pc.kernel; ++k) {
+                // Cooperative load s_X[16][32]: 128 threads x 4 loads, coalesced along tx
+                int t_in = int(to * pc.stride) + int(k * pc.dilation) - int(pc.pad);
+                bool t_ok = (to < pc.T_out) && (t_in >= 0) && (t_in < int(pc.T_in));
+                for (uint r = 0u; r < 16u; r += 4u) {
+                    uint ic_l = r + ty;
+                    uint ic = ic0 + ic_l;
+                    s_X[ic_l][tx] = (t_ok && ic < pc.C_in) ? x[ic * pc.T_in + uint(t_in)] : 0.0;
+                }
+                // Cooperative load s_W[16][16]: 128 threads x 2 loads, coalesced along ic
+                uint w_base_k = pc.w_off + k * oc_c;
+                for (uint idx = tid; idx < 256u; idx += 128u) {
+                    uint wl_oc = idx >> 4u;
+                    uint wl_ic = idx & 15u;
+                    uint g_oc = oc0 + wl_oc;
+                    uint g_ic = ic0 + wl_ic;
+                    s_W[wl_oc][wl_ic] = (g_oc < pc.C_out && g_ic < pc.C_in)
+                        ? w[w_base_k + g_oc * pc.C_in + g_ic] : 0.0;
+                }
+                barrier();
+
+                for (uint ic_l = 0u; ic_l < 16u; ++ic_l) {
+                    float xv = s_X[ic_l][tx];
+                    acc.x = fma(s_W[r_oc + 0u][ic_l], xv, acc.x);
+                    acc.y = fma(s_W[r_oc + 1u][ic_l], xv, acc.y);
+                    acc.z = fma(s_W[r_oc + 2u][ic_l], xv, acc.z);
+                    acc.w = fma(s_W[r_oc + 3u][ic_l], xv, acc.w);
+                }
+                barrier();
+            }
+        }
+
+        if (to < pc.T_out) {
+            bool has_b = (pc.flags & 1u) != 0u;
+            bool add_s = (pc.flags & 2u) != 0u;
+            #define STORE_CONV_OC(I, V) do { \
+                uint oc = oc0 + r_oc + (I); \
+                if (oc < pc.C_out) { \
+                    float vv = (V); \
+                    if (has_b) vv += par[pc.b_off + oc]; \
+                    uint oidx = oc * pc.T_out + to; \
+                    if (add_s) vv += aux[oidx]; \
+                    y[oidx] = vv; \
+                } \
+            } while (false)
+            STORE_CONV_OC(0u, acc.x);
+            STORE_CONV_OC(1u, acc.y);
+            STORE_CONV_OC(2u, acc.z);
+            STORE_CONV_OC(3u, acc.w);
+            #undef STORE_CONV_OC
+        }
+        return;
+    }
+
+    if (pc.op == 2u) {
+        // Exact Gather-Form Tiled ConvTranspose1d (ZERO atomics, ZERO col2im scratch!)
+        // Output index t_out = q * stride + ph - pad, where ph = gl_WorkGroupID.z in [0..stride-1].
+        // Only kernel taps k = ph + m * stride (< kernel) contribute, from input frame t_in = q - m.
+        // Weight layout: W[K, C_out, C_in] (pre-transposed at load time for coalesced IC loads).
+        // Dispatch: ((C_out + 15) / 16, (n_q + 31) / 32, stride), n_q = (T_out - 1 + pad) / stride + 1.
+        uint tx  = tid & 31u;
+        uint ty  = tid >> 5u;
+        uint oc0 = gl_WorkGroupID.x * 16u;
+        uint q0  = gl_WorkGroupID.y * 32u;
+        uint ph  = gl_WorkGroupID.z;
+        uint q   = q0 + tx;
+        int  to_i = int(q * pc.stride) + int(ph) - int(pc.pad);
+        bool to_ok = (to_i >= 0) && (to_i < int(pc.T_out));
+
+        vec4 acc = vec4(0.0);
+        uint r_oc = ty * 4u;
+        uint oc_c = pc.C_out * pc.C_in;
+
+        for (uint ic0 = 0u; ic0 < pc.C_in; ic0 += 16u) {
+            for (uint m = 0u; ; ++m) {
+                uint k = ph + m * pc.stride;
+                if (k >= pc.kernel) break;
+                int t_in = int(q) - int(m);
+                bool t_ok = (t_in >= 0) && (t_in < int(pc.T_in));
+                for (uint r = 0u; r < 16u; r += 4u) {
+                    uint ic_l = r + ty;
+                    uint ic = ic0 + ic_l;
+                    s_X[ic_l][tx] = (t_ok && ic < pc.C_in) ? x[ic * pc.T_in + uint(t_in)] : 0.0;
+                }
+                uint w_base_k = pc.w_off + k * oc_c;
+                for (uint idx = tid; idx < 256u; idx += 128u) {
+                    uint wl_oc = idx >> 4u;
+                    uint wl_ic = idx & 15u;
+                    uint g_oc = oc0 + wl_oc;
+                    uint g_ic = ic0 + wl_ic;
+                    s_W[wl_oc][wl_ic] = (g_oc < pc.C_out && g_ic < pc.C_in)
+                        ? w[w_base_k + g_oc * pc.C_in + g_ic] : 0.0;
+                }
+                barrier();
+
+                for (uint ic_l = 0u; ic_l < 16u; ++ic_l) {
+                    float xv = s_X[ic_l][tx];
+                    acc.x = fma(s_W[r_oc + 0u][ic_l], xv, acc.x);
+                    acc.y = fma(s_W[r_oc + 1u][ic_l], xv, acc.y);
+                    acc.z = fma(s_W[r_oc + 2u][ic_l], xv, acc.z);
+                    acc.w = fma(s_W[r_oc + 3u][ic_l], xv, acc.w);
+                }
+                barrier();
+            }
+        }
+
+        if (to_ok) {
+            bool has_b = (pc.flags & 1u) != 0u;
+            uint to = uint(to_i);
+            #define STORE_CT_OC(I, V) do { \
+                uint oc = oc0 + r_oc + (I); \
+                if (oc < pc.C_out) { \
+                    float vv = (V); \
+                    if (has_b) vv += par[pc.b_off + oc]; \
+                    y[oc * pc.T_out + to] = vv; \
+                } \
+            } while (false)
+            STORE_CT_OC(0u, acc.x);
+            STORE_CT_OC(1u, acc.y);
+            STORE_CT_OC(2u, acc.z);
+            STORE_CT_OC(3u, acc.w);
+            #undef STORE_CT_OC
+        }
+        return;
+    }
+
+    if (pc.op == 3u) {
+        // Transpose [T_in, C_in] -> [C_in, T_in] (flags==0) or [C_in, T_in] -> [T_in, C_in] (flags!=0)
+        uint gid = gl_GlobalInvocationID.x;
+        uint tot = pc.C_in * pc.T_in;
+        if (gid >= tot) return;
+        if (pc.flags == 0u) {
+            uint t = gid / pc.C_in;
+            uint c = gid - t * pc.C_in;
+            y[c * pc.T_in + t] = x[gid];
+        } else {
+            uint c = gid / pc.T_in;
+            uint t = gid - c * pc.T_in;
+            y[t * pc.C_in + c] = x[gid];
+        }
+        return;
+    }
+
+    if (pc.op == 4u) {
+        // Elementwise residual add: y[i] = x[i] + aux[i]
+        uint gid = gl_GlobalInvocationID.x;
+        uint tot = pc.C_in * pc.T_in;
+        if (gid >= tot) return;
+        y[gid] = x[gid] + aux[gid];
+        return;
+    }
+}
