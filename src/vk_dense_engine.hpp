@@ -354,6 +354,10 @@ public:
     // Cooperative cancellation flag for aborting long prefills cleanly between layers
     std::atomic<bool> cancel_requested{false};
 
+    // [v2.0-image] Optional penultimate hidden-state capture hook (zero overhead when capture_layer_idx < 0)
+    int capture_layer_idx = -1;
+    std::vector<float> captured_hidden;
+
     // [v1.2-turbo] Idempotent cleanup hook for v1.2-turbo pipes; call from teardown_vulkan_engine() before destroying dev.
     void free_v12_turbo_resources() {
         if (!dev) return;

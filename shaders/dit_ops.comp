@@ -1,0 +1,276 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BLACKADDER v2.0 — Native Zero-ROCm Vulkan 1.2 DiT Compute Shader (Z-Image-Turbo S3-DiT)
+// Forced Wave32 (local_size_x = 128, % 32 == 0), O(1)-memory online-softmax Flash bidirectional attention (D=128).
+// Modes:
+//   0: RMSNorm(buf_a -> buf_b) * weight [optional *(1 + scale) if extra != 0]
+//   1: Post-RMSNorm(buf_b) * [optional tanh(gate) if extra != 0] + residual -> buf_a
+//   2: QK-RMSNorm + 3-axis interleaved M-RoPE on packed QKV [T, 3*n_heads*128] (in-place on buf_b)
+//   3: Online-softmax Flash bidirectional self-attention (D=128, QKV in buf_b -> aout in buf_e)
+//   4: SwiGLU (buf_b = silu(buf_b) * buf_c)
+//   5: Final LayerNorm (no affine, eps=pc.eps) * (1 + scale) (buf_a -> buf_b)
+//   6: Broadcast bias add (buf_a[t*H+i] += buf_c[w_off+i])
+//   7: Broadcast pad-token fill (buf_a[(a_off+t)*H+i] = buf_c[w_off+i])
+//   8: Flow-matching Euler step (buf_a[i] += pc.alpha * buf_b[i])
+//   9: SiLU in-place (buf_a[i] = silu(buf_a[i]))
+//  10: Slice copy (buf_e[i] = buf_a[a_off + i])
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer BufA { vec4 a4[]; };
+layout(std430, binding = 1) buffer BufB { vec4 b4[]; };
+layout(std430, binding = 2) readonly buffer BufC { vec4 c4[]; };
+layout(std430, binding = 3) readonly buffer BufD { vec4 d4[]; };
+layout(std430, binding = 4) writeonly buffer BufE { vec4 e4[]; };
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  T;       // sequence length
+    uint  H;       // hidden_size (multiple of 4) or total vec4 count for elemwise modes
+    uint  N;       // aux: n_heads (30) / n_copy_rows
+    uint  w_off;   // offset in c4 (vec4 units)
+    uint  b_off;   // offset in d4 (vec4 units)
+    uint  a_off;   // offset in a4 (vec4 units)
+    uint  extra;   // mode 0/1: 0=no mod, 1=mod; mode 2: rope_off in d4 (vec4 units); mode 3: qkv_stride_v4
+    float eps;
+    float alpha;
+} pc;
+
+// Shared memory kept small (<= 16 KiB) for high RDNA2 occupancy & 0 spills
+shared float s_red[4];
+shared vec4  s_k[16][32];
+shared vec4  s_v[16][32];
+
+float silu_f(float x) {
+    return x / (1.0 + exp(-clamp(x, -80.0, 80.0)));
+}
+
+float block_sum(float v, uint tid) {
+    float sg = subgroupAdd(v);
+    uint lane = tid & 31u;
+    uint wid  = tid >> 5u;
+    if (lane == 0u) s_red[wid] = sg;
+    barrier();
+    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupID.x;
+
+    // Mode 0: RMSNorm(a4 -> b4) * w * (1 + scale if extra != 0)
+    if (pc.mode == 0u) {
+        if (wg >= pc.T) return;
+        uint hv4 = pc.H >> 2u;
+        uint base = wg * hv4;
+        float ss = 0.0;
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 v = a4[base + i];
+            ss += dot(v, v);
+        }
+        float inv = inversesqrt(block_sum(ss, tid) / float(pc.H) + pc.eps);
+        if (pc.extra != 0u) {
+            for (uint i = tid; i < hv4; i += 128u) {
+                vec4 v = a4[base + i] * inv * c4[pc.w_off + i];
+                b4[base + i] = v * (vec4(1.0) + d4[pc.b_off + i]);
+            }
+        } else {
+            for (uint i = tid; i < hv4; i += 128u) {
+                b4[base + i] = a4[base + i] * inv * c4[pc.w_off + i];
+            }
+        }
+        return;
+    }
+
+    // Mode 1: a4 += post_rmsnorm(b4) * (tanh(gate) if extra != 0)
+    if (pc.mode == 1u) {
+        if (wg >= pc.T) return;
+        uint hv4 = pc.H >> 2u;
+        uint base = wg * hv4;
+        float ss = 0.0;
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 v = b4[base + i];
+            ss += dot(v, v);
+        }
+        float inv = inversesqrt(block_sum(ss, tid) / float(pc.H) + pc.eps);
+        if (pc.extra != 0u) {
+            for (uint i = tid; i < hv4; i += 128u) {
+                vec4 v = b4[base + i] * inv * c4[pc.w_off + i];
+                a4[base + i] += v * tanh(clamp(d4[pc.b_off + i], -20.0, 20.0));
+            }
+        } else {
+            for (uint i = tid; i < hv4; i += 128u) {
+                a4[base + i] += b4[base + i] * inv * c4[pc.w_off + i];
+            }
+        }
+        return;
+    }
+
+    // Mode 2: QK-RMSNorm + 3-axis interleaved M-RoPE on packed QKV [T, 3*N*128]
+    // Dispatch2D: (T, (N + 3) / 4) — 1 Wave32 per head, 4 heads per WG, 0 LDS, 0 barriers!
+    if (pc.mode == 2u) {
+        uint t = gl_WorkGroupID.x;
+        uint h = gl_WorkGroupID.y * 4u + (tid >> 5u);
+        uint lane = tid & 31u;
+        if (t >= pc.T || h >= pc.N) return;
+        uint qkv_str4 = pc.N * 96u; // 3 * N * 32 vec4s
+        uint qb = t * qkv_str4 + h * 32u + lane;
+        uint kb = t * qkv_str4 + (pc.N + h) * 32u + lane;
+
+        vec4 q = b4[qb];
+        vec4 k = b4[kb];
+        float q_inv = inversesqrt(subgroupAdd(dot(q, q)) * (1.0 / 128.0) + pc.eps);
+        float k_inv = inversesqrt(subgroupAdd(dot(k, k)) * (1.0 / 128.0) + pc.eps);
+        q *= q_inv * c4[pc.w_off + lane];
+        k *= k_inv * c4[pc.w_off + 32u + lane];
+
+        // d4[extra + t*32 + lane] stores (cos0, sin0, cos1, sin1) for interleaved pairs (2k, 2k+1)
+        vec4 cs = d4[pc.extra + t * 32u + lane];
+        b4[qb] = vec4(q.x * cs.x - q.y * cs.y, q.x * cs.y + q.y * cs.x,
+                      q.z * cs.z - q.w * cs.w, q.z * cs.w + q.w * cs.z);
+        b4[kb] = vec4(k.x * cs.x - k.y * cs.y, k.x * cs.y + k.y * cs.x,
+                      k.z * cs.z - k.w * cs.w, k.z * cs.w + k.w * cs.z);
+        return;
+    }
+
+    // Mode 3: O(1)-memory Online-Softmax Flash Bidirectional Self-Attention (D=128)
+    // Dispatch2D: ((T + 3) / 4, N) — 1 Wave32 per query row, 4 query rows per WG, BC=16 KV tile (16 KiB LDS).
+    if (pc.mode == 3u) {
+        uint wid  = tid >> 5u;
+        uint lane = tid & 31u;
+        uint h    = gl_WorkGroupID.y;
+        uint q_row = gl_WorkGroupID.x * 4u + wid;
+        bool q_ok = (q_row < pc.T);
+
+        uint qkv_str4 = pc.extra; // 3 * N * 32
+        uint q_off = q_row * qkv_str4 + h * 32u + lane;
+        const float LOG2E = 1.4426950408889634;
+        float sc_log2 = pc.alpha * LOG2E;
+
+        vec4 q = q_ok ? (b4[q_off] * sc_log2) : vec4(0.0);
+        vec4 o = vec4(0.0);
+        float m_cur = -1e30;
+        float l_cur = 0.0;
+
+        uint k_base_h = (pc.N + h) * 32u + lane;
+        uint v_base_h = (2u * pc.N + h) * 32u + lane;
+
+        for (uint j0 = 0u; j0 < pc.T; j0 += 16u) {
+            uint jlim = min(16u, pc.T - j0);
+            for (uint r = wid; r < 16u; r += 4u) {
+                uint kr = j0 + r;
+                if (kr < pc.T) {
+                    s_k[r][lane] = b4[kr * qkv_str4 + k_base_h];
+                    s_v[r][lane] = b4[kr * qkv_str4 + v_base_h];
+                } else {
+                    s_k[r][lane] = vec4(0.0);
+                    s_v[r][lane] = vec4(0.0);
+                }
+            }
+            barrier();
+
+            if (q_ok) {
+                for (uint r = 0u; r < jlim; ++r) {
+                    float s = subgroupAdd(dot(q, s_k[r][lane]));
+                    float m_new = max(m_cur, s);
+                    float alpha_e = exp2(m_cur - m_new);
+                    float p = exp2(s - m_new);
+                    o = o * alpha_e + s_v[r][lane] * p;
+                    l_cur = l_cur * alpha_e + p;
+                    m_cur = m_new;
+                }
+            }
+            barrier();
+        }
+
+        if (q_ok) {
+            float inv_l = (l_cur > 0.0) ? (1.0 / l_cur) : 0.0;
+            uint o_off = (q_row * pc.N + h) * 32u + lane;
+            e4[o_off] = o * inv_l;
+        }
+        return;
+    }
+
+    // Mode 4: SwiGLU (b4[i] = silu(b4[i]) * c4[i]), pc.H = total vec4 count
+    if (pc.mode == 4u) {
+        uint idx = wg * 128u + tid;
+        if (idx >= pc.H) return;
+        vec4 g = b4[idx];
+        vec4 u = c4[idx];
+        b4[idx] = vec4(silu_f(g.x), silu_f(g.y), silu_f(g.z), silu_f(g.w)) * u;
+        return;
+    }
+
+    // Mode 5: Final LayerNorm (no affine, eps=pc.eps) * (1 + scale), a4 -> b4
+    if (pc.mode == 5u) {
+        if (wg >= pc.T) return;
+        uint hv4 = pc.H >> 2u;
+        uint base = wg * hv4;
+        float sum = 0.0;
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 v = a4[base + i];
+            sum += v.x + v.y + v.z + v.w;
+        }
+        float mean = block_sum(sum, tid) / float(pc.H);
+        float var = 0.0;
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 d = a4[base + i] - vec4(mean);
+            var += dot(d, d);
+        }
+        float inv = inversesqrt(block_sum(var, tid) / float(pc.H) + pc.eps);
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 y = (a4[base + i] - vec4(mean)) * inv;
+            b4[base + i] = y * (vec4(1.0) + d4[pc.b_off + i]);
+        }
+        return;
+    }
+
+    // Mode 6: Broadcast bias add (a4[t*hv4+i] += c4[w_off+i])
+    if (pc.mode == 6u) {
+        uint hv4 = pc.H >> 2u;
+        uint idx = wg * 128u + tid;
+        uint tot = pc.T * hv4;
+        if (idx >= tot) return;
+        uint col = idx % hv4;
+        a4[pc.a_off + idx] += c4[pc.w_off + col];
+        return;
+    }
+
+    // Mode 7: Broadcast pad-token fill (a4[a_off + t*hv4 + i] = c4[w_off + i])
+    if (pc.mode == 7u) {
+        uint hv4 = pc.H >> 2u;
+        uint idx = wg * 128u + tid;
+        uint tot = pc.T * hv4;
+        if (idx >= tot) return;
+        uint col = idx % hv4;
+        a4[pc.a_off + idx] = c4[pc.w_off + col];
+        return;
+    }
+
+    // Mode 8: Flow-Matching Euler step (a4[i] += pc.alpha * b4[i]), pc.H = total vec4 count
+    if (pc.mode == 8u) {
+        uint idx = wg * 128u + tid;
+        if (idx >= pc.H) return;
+        a4[idx] += b4[idx] * pc.alpha;
+        return;
+    }
+
+    // Mode 9: SiLU in-place (a4[i] = silu(a4[i])), pc.H = total vec4 count
+    if (pc.mode == 9u) {
+        uint idx = wg * 128u + tid;
+        if (idx >= pc.H) return;
+        vec4 v = a4[idx];
+        a4[idx] = vec4(silu_f(v.x), silu_f(v.y), silu_f(v.z), silu_f(v.w));
+        return;
+    }
+
+    // Mode 10: Slice copy (e4[w_off + i] = a4[a_off + i]), pc.H = total vec4 count
+    if (pc.mode == 10u) {
+        uint idx = wg * 128u + tid;
+        if (idx >= pc.H) return;
+        e4[pc.w_off + idx] = a4[pc.a_off + idx];
+        return;
+    }
+}

@@ -4,6 +4,7 @@
 #include "chat_format.hpp"
 #include "../chat_ui.hpp"
 #include "../decision.hpp"
+#include "../dit_image_engine.hpp" // [v2.0-image]
 #include "../vk_dense_engine.hpp"
 
 #ifdef _WIN32
@@ -90,6 +91,7 @@ struct HttpServerConfig {
     std::vector<std::string> lora_specs; // [v1.2-platform]
     int  mtp_draft_max = 2;              // [v1.2-mtp]
     bool no_mtp = false;                 // [v1.2-mtp]
+    std::string dit_path, vae_path, te_path; // [v2.0-image]
 };
 
 static const char* http_reason(int code) {
@@ -708,6 +710,145 @@ struct HealthSnapshot {
     uint64_t spec_acc = 0;
     uint64_t spec_draft = 0;
 };
+
+// [v2.0-image] Shared zero-ROCm Z-Image-Turbo generation pipeline (CLI `imagine` + POST /v1/images/generations)
+struct ZImageRequest {
+    std::string dit_path, vae_path, te_path, prompt;
+    int width = 1024, height = 1024, steps = 8, threads = 8, gpu_idx = -1;
+    float shift = 3.0f;
+    uint64_t seed = 42;
+    bool use_cache = true;
+    std::vector<std::string> lora_specs;
+};
+
+struct ZImageResult {
+    bool ok = false;
+    std::string error;
+    std::vector<uint8_t> png_bytes;
+    double te_ms = 0.0, dit_ms = 0.0, vae_ms = 0.0, total_s = 0.0;
+    double peak_vram_gib = 0.0, leak_gib = 0.0;
+    int n_txt = 0;
+};
+
+static inline ZImageResult run_z_image_pipeline(const ZImageRequest& req) {
+    ZImageResult res;
+    auto wall0 = std::chrono::steady_clock::now();
+    if (req.dit_path.empty() || req.vae_path.empty() || req.te_path.empty()) {
+        res.error = "Missing required --dit, --vae, or --te path";
+        return res;
+    }
+    if (req.width < 64 || req.height < 64 || req.width > 2048 || req.height > 2048 ||
+        (req.width % 16) != 0 || (req.height % 16) != 0) {
+        res.error = "Width and height must be multiples of 16 in [64, 2048]";
+        return res;
+    }
+    int steps = std::max(1, std::min(50, req.steps));
+
+    // Stage 1: Built-in Qwen3-4B penultimate layer (-2) text encoder
+    std::vector<float> txt_hidden;
+    int n_txt = 0;
+    {
+        auto te_tok = std::make_unique<BpeTokenizer>();
+        if (!gguf::is_gguf_spec(req.te_path) || !gguf::load_tokenizer_from_gguf(req.te_path, *te_tok)) {
+            res.error = "Failed loading TE GGUF tokenizer: " + req.te_path;
+            return res;
+        }
+        std::string wrapped = z_image_prompt_wrap(req.prompt);
+        std::vector<int> ids = te_tok->encode(wrapped);
+        if (ids.empty()) { res.error = "Empty tokenized prompt"; return res; }
+        n_txt = (int)ids.size();
+
+        auto te_eng = std::make_unique<DenseVulkanEngine>();
+        te_eng->requested_gpu_idx = req.gpu_idx;
+        te_eng->mtp_disabled = true;
+        int te_ctx = std::max(512, n_txt + 64);
+        if (!te_eng->load_model(req.te_path, "", te_ctx, req.threads, req.use_cache)) {
+            teardown_vulkan_engine(*te_eng);
+            res.error = "Failed loading TE model: " + req.te_path;
+            return res;
+        }
+        int H_te = te_eng->model.cfg.hidden_size;
+        if (H_te != 2560 || te_eng->model.cfg.num_hidden_layers < 2) {
+            teardown_vulkan_engine(*te_eng);
+            res.error = "Z-Image-Turbo requires Qwen3-4B TE (hidden_size=2560, got " + std::to_string(H_te) + ")";
+            return res;
+        }
+        auto t_te0 = std::chrono::steady_clock::now();
+        te_eng->reset();
+        te_eng->capture_layer_idx = te_eng->model.cfg.num_hidden_layers - 2; // layer 34 (sd.cpp out_layers={35})
+        int dummy[DenseVulkanEngine::MAX_PREFILL_B]{};
+        const int te_bmax = te_eng->all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B;
+        txt_hidden.reserve((size_t)n_txt * (size_t)H_te);
+        for (int off = 0; off < n_txt; off += te_bmax) {
+            int bc = std::min(te_bmax, n_txt - off);
+            te_eng->captured_hidden.clear();
+            te_eng->verify_batch(ids.data() + off, bc, off, true, dummy);
+            if ((int)te_eng->captured_hidden.size() != bc * H_te) {
+                teardown_vulkan_engine(*te_eng);
+                res.error = "TE penultimate layer capture failed";
+                return res;
+            }
+            txt_hidden.insert(txt_hidden.end(), te_eng->captured_hidden.begin(), te_eng->captured_hidden.end());
+        }
+        res.te_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_te0).count();
+        res.peak_vram_gib = std::max(res.peak_vram_gib, te_eng->vram_used_gib);
+        teardown_vulkan_engine(*te_eng);
+        res.leak_gib = std::max(res.leak_gib, std::fabs(te_eng->vram_used_gib));
+    }
+
+    // Stage 2: Z-Image-Turbo S3-DiT + Flux.1 2D VAE decoder (sequentially shares one VkDevice, low peak VRAM!)
+    {
+        auto img_eng = std::make_unique<DenseVulkanEngine>();
+        img_eng->requested_gpu_idx = req.gpu_idx;
+        if (!img_eng->init_vulkan()) {
+            teardown_vulkan_engine(*img_eng);
+            res.error = "Failed initializing Vulkan 1.2 device for DiT/VAE";
+            return res;
+        }
+        ZImageDiTEngine dit;
+        if (!dit.load(*img_eng, req.dit_path, req.lora_specs, req.threads)) {
+            dit.free_vulkan(*img_eng);
+            teardown_vulkan_engine(*img_eng);
+            res.error = "Failed loading DiT model: " + req.dit_path;
+            return res;
+        }
+        std::vector<float> latent;
+        bool ok_dit = dit.generate_latent(*img_eng, txt_hidden.data(), n_txt,
+                                          req.width, req.height, steps, req.shift, req.seed,
+                                          latent, res.dit_ms);
+        res.peak_vram_gib = std::max(res.peak_vram_gib, img_eng->vram_used_gib);
+        dit.free_vulkan(*img_eng);
+        if (!ok_dit) {
+            teardown_vulkan_engine(*img_eng);
+            res.error = "DiT latent generation failed";
+            return res;
+        }
+
+        FluxVaeDecoder vae;
+        if (!vae.load(*img_eng, req.vae_path, (uint32_t)req.height, (uint32_t)req.width)) {
+            vae.free_vulkan(*img_eng);
+            teardown_vulkan_engine(*img_eng);
+            res.error = "Failed loading Flux VAE: " + req.vae_path;
+            return res;
+        }
+        auto t_v0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> rgb;
+        bool ok_vae = vae.decode(*img_eng, latent.data(), (uint32_t)req.height, (uint32_t)req.width, rgb);
+        res.vae_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();
+        res.peak_vram_gib = std::max(res.peak_vram_gib, img_eng->vram_used_gib);
+        vae.free_vulkan(*img_eng);
+        teardown_vulkan_engine(*img_eng);
+        res.leak_gib = std::max(res.leak_gib, std::fabs(img_eng->vram_used_gib));
+        if (!ok_vae) { res.error = "Flux VAE decode failed"; return res; }
+        res.png_bytes = encode_png_rgb24(req.width, req.height, rgb.data());
+        if (res.png_bytes.empty()) { res.error = "PNG encoding failed"; return res; }
+    }
+
+    res.n_txt = n_txt;
+    res.total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
+    res.ok = true;
+    return res;
+}
 
 static std::string execute_decision_json(DenseVulkanEngine& eng, const BpeTokenizer& tok,
                                          const std::string& model_name, const std::string& body,
@@ -1533,6 +1674,48 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             int code = 200;
             std::string resp = execute_decision_json(*eng_ptr, *tok_ptr, model_name, body_str, code);
             reply_http(code, resp);
+            continue;
+        }
+        if (method == "POST" && req_path == "/v1/images/generations") { // [v2.0-image]
+            if (cfg.dit_path.empty() || cfg.vae_path.empty() || cfg.te_path.empty()) {
+                reply_http(503, "{\"error\":{\"message\":\"Image generation not configured (pass --dit, --vae, --te)\",\"type\":\"server_error\"}}");
+                continue;
+            }
+            ZImageRequest ireq;
+            ireq.dit_path = cfg.dit_path;
+            ireq.vae_path = cfg.vae_path;
+            ireq.te_path  = cfg.te_path;
+            ireq.threads  = cfg.threads;
+            ireq.gpu_idx  = cfg.gpu_idx;
+            ireq.use_cache = cfg.use_cache;
+            ireq.lora_specs = cfg.lora_specs;
+            if (!parse_json_string_field(body_str, "prompt", ireq.prompt) || ireq.prompt.empty()) {
+                reply_http(400, "{\"error\":{\"message\":\"Missing required field 'prompt'\",\"type\":\"invalid_request_error\"}}");
+                continue;
+            }
+            std::string sz_str;
+            if (parse_json_string_field(body_str, "size", sz_str)) {
+                int w = 0, h = 0;
+                if (std::sscanf(sz_str.c_str(), "%dx%d", &w, &h) == 2 || std::sscanf(sz_str.c_str(), "%dX%d", &w, &h) == 2) {
+                    ireq.width = w; ireq.height = h;
+                }
+            }
+            parse_json_int_field(body_str, "steps", ireq.steps);
+            double sh_d = 3.0;
+            if (parse_json_double_field(body_str, "shift", sh_d)) ireq.shift = (float)sh_d;
+            double sd_d = 42.0;
+            if (parse_json_double_field(body_str, "seed", sd_d)) ireq.seed = (uint64_t)(sd_d >= 0.0 ? sd_d : 42.0);
+            std::lock_guard<std::mutex> lk(gpu_mu);
+            ZImageResult ires = run_z_image_pipeline(ireq);
+            if (!ires.ok) {
+                reply_http(500, "{\"error\":{\"message\":\"" + json_escape(ires.error) + "\",\"type\":\"server_error\"}}");
+                continue;
+            }
+            std::string b64 = base64_encode_bytes(ires.png_bytes.data(), ires.png_bytes.size());
+            std::ostringstream os;
+            os << "{\"created\":" << (long long)std::time(nullptr)
+               << ",\"data\":[{\"b64_json\":\"" << b64 << "\"}]}";
+            reply_http(200, os.str());
             continue;
         }
         if (method == "POST" && req_path == "/api/stop") {
