@@ -1,6 +1,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 // BLACKADDER v2.0 — Pure Vulkan 1.2 Vision Transformer (ViT) Compute Kernels [v2.0-vision]
 // Forced Wave32 (local_size_x = 128, 128 % 32 == 0, MaxVGPR <= 128, 0 spills, 0 B scratch).
@@ -54,9 +55,15 @@ layout(push_constant) uniform PC {
     float rope_theta; // 10000.0 for ViT RoPE
 } pc;
 
-// Shared memory budget: max 16 * 76 * 4 * 2 = 9,728 B for D=72 (or 16 * 128 * 4 * 2 = 16,384 B for D <= 128).
-// Single aliased scratch array keeps total LDS <= 16.5 KiB (high RDNA2 occupancy!).
-shared float s_kv[4096]; // mode 0: s_kv[0..K-1] patch input (K<=4096); mode 5: s_kv[0..2047] K tile, s_kv[2048..4095] V tile
+// Shared memory budget: 2560 * 4 B + 16 * 4 B = 10,304 B (~10.06 KiB -> 6 WGs/CU = 24 waves/CU on RDNA2!).
+//   mode 0: s_kv[0..K-1] patch input (K <= 2560; Qwen3-VL patch_size=16 -> K=768)
+//   mode 5 (D=72, Wave32 Flash-Attention 2, BK=32 packed FP16):
+//     s_kv[0..1187]    = K_T[36][33] (FP16 pairs, +1 pad -> conflict-free row & col access!)
+//     s_kv[1188..2339] = V[32][36]   (FP16 pairs, conflict-free row access!)
+//     (before loop, s_kv[0..143] transiently holds Q[4][36] packed FP16 for warp-uniform load)
+//   mode 5 (generic D <= 128, BK=8 FP32):
+//     s_kv[0..1023] = K, s_kv[1024..2047] = V
+shared float s_kv[2560];
 shared float s_red[16];  // subgroup reductions (max 4 warps on Wave32, headroom for Wave64)
 
 float wg_sum(float v) {
@@ -200,7 +207,14 @@ void main() {
     }
 
     // -------------------------------------------------------------------------
-    // mode 5: Bidirectional Full ViT Self-Attention (O(1) memory flash tiling)
+    // mode 5: Bidirectional Full ViT Self-Attention (LDS-tiled Wave32 Flash-Attention 2)
+    //   Fast path (D == 72, Wave32): BK=32 packed FP16 K_T[36][33] + V[32][36] in 10 KiB LDS
+    //     - 1 lane = 1 key in Q@K^T (zero subgroupAdd shuffles, 100% lane util!)
+    //     - Q pre-scaled by scale_log2 and packed once in warp-uniform registers (uvec4 q0..q8)
+    //     - Tile-level online softmax: 1 subgroupMax, 1 rescale exp2, 1 o*=alpha per 32 keys
+    //       (32x fewer rescales & serial softmax stalls than per-key online softmax!)
+    //     - Zero bank conflicts on K write (stride 33), K read (stride 33), and V read/write (stride 36)
+    //     - Generic D <= 128 fallback uses BK=8 FP32 inside the same s_kv[2560] budget.
     // -------------------------------------------------------------------------
     if (pc.mode == 5u) {
         uint h      = gl_WorkGroupID.x;
@@ -211,7 +225,7 @@ void main() {
         uint N      = pc.N;
         if (h >= n_head || D == 0u || D > 128u) return;
 
-        uint warp   = gl_SubgroupID;          // 0..3 on Wave32
+        uint warp   = gl_SubgroupID;           // 0..3 on Wave32
         uint lane   = gl_SubgroupInvocationID; // 0..31 on Wave32
         uint q_tok  = q_blk * gl_NumSubgroups + warp;
         bool is_active = (q_tok < N);
@@ -222,6 +236,159 @@ void main() {
         uint h_off       = h * D;
         uint q_base      = q_tok * stride_qkv + h_off;
 
+        if (D == 72u && gl_SubgroupSize == 32u && gl_NumSubgroups == 4u) {
+            const uint K_OFF = 0u;    // 36 * 33 = 1188 uints (0..1187)
+            const uint V_OFF = 1188u; // 32 * 36 = 1152 uints (1188..2339)
+            const uint d_lo  = lane * 2u;              // 0, 2, ..., 62
+            const uint d_hi  = 64u + (lane & 3u) * 2u; // 64, 66, 68, 70
+
+            // Stage Q[4][36] (pre-scaled by scale_log2, packed FP16) via s_kv[0..143] into warp-uniform regs
+            if (is_active) {
+                uint qb_w = warp * 36u;
+                vec2 qv0 = vec2(buf_in[q_base + d_lo], buf_in[q_base + d_lo + 1u]) * scale_log2;
+                s_kv[qb_w + lane] = uintBitsToFloat(packHalf2x16(clamp(qv0, vec2(-65500.0), vec2(65500.0))));
+                if (lane < 4u) {
+                    vec2 qv1 = vec2(buf_in[q_base + d_hi], buf_in[q_base + d_hi + 1u]) * scale_log2;
+                    s_kv[qb_w + 32u + lane] = uintBitsToFloat(packHalf2x16(clamp(qv1, vec2(-65500.0), vec2(65500.0))));
+                }
+            }
+            barrier();
+
+            uvec4 q0 = uvec4(0u), q1 = uvec4(0u), q2 = uvec4(0u);
+            uvec4 q3 = uvec4(0u), q4 = uvec4(0u), q5 = uvec4(0u);
+            uvec4 q6 = uvec4(0u), q7 = uvec4(0u), q8 = uvec4(0u);
+            if (is_active) {
+                uint qb = warp * 36u;
+                #define LDQ4(DST, O) DST = uvec4( \
+                    floatBitsToUint(s_kv[qb + (O) + 0u]), floatBitsToUint(s_kv[qb + (O) + 1u]), \
+                    floatBitsToUint(s_kv[qb + (O) + 2u]), floatBitsToUint(s_kv[qb + (O) + 3u]))
+                LDQ4(q0, 0u);  LDQ4(q1, 4u);  LDQ4(q2, 8u);
+                LDQ4(q3, 12u); LDQ4(q4, 16u); LDQ4(q5, 20u);
+                LDQ4(q6, 24u); LDQ4(q7, 28u); LDQ4(q8, 32u);
+                #undef LDQ4
+            }
+            barrier(); // ensure all warps read Q before K/V overwrite s_kv[0..143]
+
+            float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+            float m_max = -1e30;
+            float l_sum = 0.0;
+
+            for (uint tb = 0u; tb < N; tb += 32u) {
+                uint nt = min(32u, N - tb);
+
+                // Cooperative coalesced load of 32 K and V vectors -> packed FP16 into s_kv
+                if (nt == 32u) {
+                    uint k_row0 = (tb + warp * 8u) * stride_qkv + h_off + H;
+                    for (uint r = 0u; r < 8u; ++r) {
+                        uint dt = warp * 8u + r;
+                        uint bk = k_row0 + r * stride_qkv;
+                        uint bv = bk + H;
+                        vec2 kv0 = vec2(buf_in[bk + d_lo], buf_in[bk + d_lo + 1u]);
+                        vec2 vv0 = vec2(buf_in[bv + d_lo], buf_in[bv + d_lo + 1u]);
+                        s_kv[K_OFF + lane * 33u + dt] = uintBitsToFloat(packHalf2x16(clamp(kv0, vec2(-65500.0), vec2(65500.0))));
+                        s_kv[V_OFF + dt * 36u + lane] = uintBitsToFloat(packHalf2x16(clamp(vv0, vec2(-65500.0), vec2(65500.0))));
+                        if (lane < 4u) {
+                            vec2 kv1 = vec2(buf_in[bk + d_hi], buf_in[bk + d_hi + 1u]);
+                            vec2 vv1 = vec2(buf_in[bv + d_hi], buf_in[bv + d_hi + 1u]);
+                            s_kv[K_OFF + (32u + lane) * 33u + dt] = uintBitsToFloat(packHalf2x16(clamp(kv1, vec2(-65500.0), vec2(65500.0))));
+                            s_kv[V_OFF + dt * 36u + 32u + lane]   = uintBitsToFloat(packHalf2x16(clamp(vv1, vec2(-65500.0), vec2(65500.0))));
+                        }
+                    }
+                } else {
+                    for (uint r = 0u; r < 8u; ++r) {
+                        uint dt = warp * 8u + r;
+                        if (dt < nt) {
+                            uint bk = (tb + dt) * stride_qkv + h_off + H;
+                            uint bv = bk + H;
+                            vec2 kv0 = vec2(buf_in[bk + d_lo], buf_in[bk + d_lo + 1u]);
+                            vec2 vv0 = vec2(buf_in[bv + d_lo], buf_in[bv + d_lo + 1u]);
+                            s_kv[K_OFF + lane * 33u + dt] = uintBitsToFloat(packHalf2x16(clamp(kv0, vec2(-65500.0), vec2(65500.0))));
+                            s_kv[V_OFF + dt * 36u + lane] = uintBitsToFloat(packHalf2x16(clamp(vv0, vec2(-65500.0), vec2(65500.0))));
+                            if (lane < 4u) {
+                                vec2 kv1 = vec2(buf_in[bk + d_hi], buf_in[bk + d_hi + 1u]);
+                                vec2 vv1 = vec2(buf_in[bv + d_hi], buf_in[bv + d_hi + 1u]);
+                                s_kv[K_OFF + (32u + lane) * 33u + dt] = uintBitsToFloat(packHalf2x16(clamp(kv1, vec2(-65500.0), vec2(65500.0))));
+                                s_kv[V_OFF + dt * 36u + 32u + lane]   = uintBitsToFloat(packHalf2x16(clamp(vv1, vec2(-65500.0), vec2(65500.0))));
+                            }
+                        }
+                    }
+                }
+                barrier();
+
+                if (is_active) {
+                    // 1. Q @ K^T: lane l computes exact score for key (tb + l) — ZERO subgroupAdd!
+                    float my_sc = -1e30;
+                    if (lane < nt) {
+                        float dp = 0.0;
+                        #define QKP(P, QPK) { \
+                            vec2 qv = unpackHalf2x16(QPK); \
+                            vec2 kv = unpackHalf2x16(floatBitsToUint(s_kv[K_OFF + (P) * 33u + lane])); \
+                            dp = fma(qv.x, kv.x, fma(qv.y, kv.y, dp)); \
+                        }
+                        #define QK4(PB, Q4) \
+                            QKP((PB) + 0u, (Q4).x) QKP((PB) + 1u, (Q4).y) \
+                            QKP((PB) + 2u, (Q4).z) QKP((PB) + 3u, (Q4).w)
+                        QK4(0u,  q0) QK4(4u,  q1) QK4(8u,  q2)
+                        QK4(12u, q3) QK4(16u, q4) QK4(20u, q5)
+                        QK4(24u, q6) QK4(28u, q7) QK4(32u, q8)
+                        #undef QK4
+                        #undef QKP
+                        my_sc = dp;
+                    }
+
+                    // 2. Tile-level online softmax (1 subgroupMax, 1 rescale exp2, 1 subgroupAdd per 32 keys!)
+                    float tile_max = subgroupMax(my_sc);
+                    float m_new    = max(m_max, tile_max);
+                    float alpha    = (tb == 0u) ? 0.0 : exp2(m_max - m_new);
+                    float my_p     = (lane < nt) ? exp2(my_sc - m_new) : 0.0;
+                    float tile_l   = subgroupAdd(my_p);
+                    l_sum = l_sum * alpha + tile_l;
+                    m_max = m_new;
+                    o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+
+                    // 3. P @ V: lane l accumulates dims (2*l, 2*l+1) and lane 0..3 accumulates (64+2*l, 65+2*l)
+                    uint v_col1 = 32u + (lane & 3u);
+                    if (nt == 32u) {
+                        for (uint dt = 0u; dt < 32u; ++dt) {
+                            float pw = subgroupBroadcast(my_p, dt);
+                            uint  vb = V_OFF + dt * 36u;
+                            vec2  v0 = unpackHalf2x16(floatBitsToUint(s_kv[vb + lane]));
+                            vec2  v1 = unpackHalf2x16(floatBitsToUint(s_kv[vb + v_col1]));
+                            o0 = fma(pw, v0.x, o0);
+                            o1 = fma(pw, v0.y, o1);
+                            o2 = fma(pw, v1.x, o2);
+                            o3 = fma(pw, v1.y, o3);
+                        }
+                    } else {
+                        for (uint dt = 0u; dt < nt; ++dt) {
+                            float pw = subgroupBroadcast(my_p, dt);
+                            uint  vb = V_OFF + dt * 36u;
+                            vec2  v0 = unpackHalf2x16(floatBitsToUint(s_kv[vb + lane]));
+                            vec2  v1 = unpackHalf2x16(floatBitsToUint(s_kv[vb + v_col1]));
+                            o0 = fma(pw, v0.x, o0);
+                            o1 = fma(pw, v0.y, o1);
+                            o2 = fma(pw, v1.x, o2);
+                            o3 = fma(pw, v1.y, o3);
+                        }
+                    }
+                }
+                barrier();
+            }
+
+            if (is_active) {
+                float inv_l = 1.0 / (l_sum + 1e-12);
+                uint o_base = q_tok * H + h_off;
+                buf_out[o_base + d_lo]      = o0 * inv_l;
+                buf_out[o_base + d_lo + 1u] = o1 * inv_l;
+                if (lane < 4u) {
+                    buf_out[o_base + d_hi]      = o2 * inv_l;
+                    buf_out[o_base + d_hi + 1u] = o3 * inv_l;
+                }
+            }
+            return;
+        }
+
+        // Generic fallback for any D != 72 (D <= 128) or non-Wave32 subgroup size (BK=8 FP32 inside s_kv[2560])
         float q0 = (is_active && lane < D)        ? buf_in[q_base + lane]        * scale_log2 : 0.0;
         float q1 = (is_active && lane + 32u < D)  ? buf_in[q_base + lane + 32u]  * scale_log2 : 0.0;
         float q2 = (is_active && lane + 64u < D)  ? buf_in[q_base + lane + 64u]  * scale_log2 : 0.0;
@@ -231,8 +398,7 @@ void main() {
         float m_max = -1e30;
         float l_sum = 0.0;
 
-        // Tile height: 16 tokens when D <= 128 (16 * 128 = 2048 floats for K + 2048 for V = 16 KiB LDS).
-        const uint T_TILE = 16u;
+        const uint T_TILE = 8u;
         uint d_stride = D;
         for (uint tb = 0u; tb < N; tb += T_TILE) {
             uint nt = min(T_TILE, N - tb);
@@ -240,10 +406,9 @@ void main() {
             for (uint i = tid; i < n_elem; i += 128u) {
                 uint dt = i / d_stride;
                 uint d  = i - dt * d_stride;
-                uint kv_tok = tb + dt;
-                uint kv_base = kv_tok * stride_qkv + h_off + d;
-                s_kv[i]          = buf_in[kv_base + H];
-                s_kv[2048u + i]  = buf_in[kv_base + 2u * H];
+                uint kv_base = (tb + dt) * stride_qkv + h_off + d;
+                s_kv[i]         = buf_in[kv_base + H];
+                s_kv[1024u + i] = buf_in[kv_base + 2u * H];
             }
             barrier();
 
@@ -261,7 +426,7 @@ void main() {
                     float p_w   = exp2(sc - m_new);
                     l_sum = l_sum * alpha + p_w;
                     m_max = m_new;
-                    uint vb = 2048u + lb;
+                    uint vb = 1024u + lb;
                     if (lane < D)       o0 = fma(p_w, s_kv[vb + lane],       o0 * alpha);
                     if (lane + 32u < D) o1 = fma(p_w, s_kv[vb + lane + 32u], o1 * alpha);
                     if (lane + 64u < D) o2 = fma(p_w, s_kv[vb + lane + 64u], o2 * alpha);
