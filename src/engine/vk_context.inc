@@ -1,4 +1,30 @@
 // vk_context.inc — Vulkan 1.2 device init, VRAM/host-pinned buffers, pipelines, and GPU probe
+    // [v1.2-platform] Query host MemAvailable for unified-memory iGPU pool safety clamping.
+    static uint64_t query_host_available_ram() {
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
+        return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0ULL;
+#else
+        FILE* f = std::fopen("/proc/meminfo", "r");
+        if (!f) return 0ULL;
+        char line[256];
+        uint64_t avail_kb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %llu kB", (unsigned long long*)&avail_kb) == 1) break;
+        }
+        std::fclose(f);
+        return avail_kb * 1024ULL;
+#endif
+    }
+
+    uint64_t calc_igpu_safe_budget(uint64_t raw_avail) const {
+        if (!is_igpu) return raw_avail;
+        uint64_t pool_avail = raw_avail;
+        if (host_avail_bytes > 0) pool_avail = std::min(pool_avail, host_avail_bytes);
+        if (pool_avail > igpu_reserve_bytes) return pool_avail - igpu_reserve_bytes;
+        return pool_avail / 2ULL;
+    }
+
     void query_vram_budget(uint64_t& out_raw, uint64_t& out_avail) {
         out_raw = 0; out_avail = 0;
         VkPhysicalDeviceMemoryBudgetPropertiesEXT mbp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -127,6 +153,21 @@
 
         query_vram_budget(raw_vram_bytes, avail_vram_bytes);
         total_vram_bytes = avail_vram_bytes;
+        is_igpu = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU); // [v1.2-platform]
+        host_avail_bytes = query_host_available_ram();
+        if (is_igpu) {
+            if (const char* res_env = std::getenv("OROCHI_IGPU_RESERVE_MB")) {
+                igpu_reserve_bytes = (uint64_t)std::max(0, std::atoi(res_env)) * 1048576ULL;
+            } else if (raw_vram_bytes >= (8ULL << 30)) {
+                igpu_reserve_bytes = 2048ULL * 1048576ULL; // desktop compositor + OS headroom
+            } else if (raw_vram_bytes >= (6ULL << 30)) {
+                igpu_reserve_bytes = 1536ULL * 1048576ULL;
+            } else {
+                igpu_reserve_bytes = raw_vram_bytes / 4ULL;
+            }
+        } else {
+            igpu_reserve_bytes = 0ULL;
+        }
         has_rebar = false;
         for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
             VkMemoryPropertyFlags pf = mem_props.memoryTypes[i].propertyFlags;
@@ -195,6 +236,14 @@
                can_force_wave32 ? "forced" : (default_subgroup_size == 32u ? "native" : "NO"),
                has_compute_full_subgroups ? "+full" : "",
                (unsigned long long)(max_storage_buffer_range >> 20));
+        if (is_igpu) {
+            uint64_t safe_b = calc_igpu_safe_budget(avail_vram_bytes);
+            printf("[OROCHI iGPU UMA] Direct-upload=%s | HostAvail=%.2f GiB | Reserve=%.2f GiB | SafeBudget=%.2f GiB\n",
+                   (has_rebar && !std::getenv("OROCHI_IGPU_NO_DIRECT")) ? "ON" : "OFF",
+                   (double)host_avail_bytes / 1073741824.0,
+                   (double)igpu_reserve_bytes / 1073741824.0,
+                   (double)safe_b / 1073741824.0);
+        }
         fflush(stdout);
         return true;
     }
@@ -298,11 +347,55 @@
         if (p.dsl)    { vkDestroyDescriptorSetLayout(dev, p.dsl, nullptr); p.dsl = VK_NULL_HANDLE; }
     }
 
+    // [v1.2-platform] Weight buffer allocator: on unified-memory iGPU (RADV PHOENIX / Strix Halo),
+    // use DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT when available so upload_chunked() writes directly
+    // via memcpy without a redundant 64 MiB staging buffer or DRAM->DRAM vkCmdCopyBuffer.
+    // On dGPU, allocates pure DEVICE_LOCAL_BIT unchanged.
+    VkBuf make_weight_buf(VkDeviceSize sz, VkBufferUsageFlags u) {
+        if (is_igpu && has_rebar && !std::getenv("OROCHI_IGPU_NO_DIRECT")) {
+            VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                                       | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                       | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            VkBuf b{}; b.size = sz; b.is_device_local = true;
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.size = sz; bci.usage = u; bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ORO_VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &b.buf));
+            VkMemoryRequirements req{}; vkGetBufferMemoryRequirements(dev, b.buf, &req);
+            uint32_t mt = UINT32_MAX;
+            for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+                if ((req.memoryTypeBits & (1u << i)) &&
+                    ((mem_props.memoryTypes[i].propertyFlags & want) == want) &&
+                    ((mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD) == 0)) {
+                    mt = i; break;
+                }
+            }
+            if (mt != UINT32_MAX) {
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                mai.allocationSize = req.size; mai.memoryTypeIndex = mt;
+                if (vkAllocateMemory(dev, &mai, nullptr, &b.mem) == VK_SUCCESS) {
+                    ORO_VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
+                    b.alloc_size = req.size;
+                    vram_used_gib += (double)req.size / 1073741824.0;
+                    ORO_VK_CHECK(vkMapMemory(dev, b.mem, 0, sz, 0, &b.mapped));
+                    return b;
+                }
+            }
+            vkDestroyBuffer(dev, b.buf, nullptr);
+        }
+        return make_buf(sz, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
+
     void upload_chunked(const VkBuf& dst, const void* src, size_t nbytes) {
         if (nbytes == 0 || !src) return;
         if ((VkDeviceSize)nbytes > dst.size) {
             fprintf(stderr, "[OROCHI-VK ERR] upload_chunked overflow: %zu > %llu\n", nbytes, (unsigned long long)dst.size);
             std::exit(1);
+        }
+        // [v1.2-platform] Zero-staging direct memcpy on mapped HOST_VISIBLE | HOST_COHERENT UMA buffers!
+        if (dst.mapped != nullptr && is_igpu) {
+            std::memcpy(dst.mapped, src, nbytes);
+            std::atomic_thread_fence(std::memory_order_release);
+            return;
         }
         const size_t CHUNK = 64ULL * 1024 * 1024;
         VkBuf stg = make_host_pinned_buf(std::min(nbytes, CHUNK), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
@@ -462,31 +555,40 @@
 
         double vram_gib = (double)total_vram_bytes / 1073741824.0;
         double raw_gib  = (double)raw_vram_bytes / 1073741824.0;
+        double safe_gib = is_igpu ? ((double)calc_igpu_safe_budget(total_vram_bytes) / 1073741824.0) : vram_gib;
         if (verbose) {
             printf("================================================================\n");
             printf("  OROCHI Vulkan 1.2 Hardware Probe (0%% CUDA · 0%% Python)\n");
             printf("================================================================\n");
-            printf("  GPU Device        : %s\n", gpu_name.c_str());
+            printf("  GPU Device        : %s (%s)\n", gpu_name.c_str(), is_igpu ? "iGPU UMA" : "dGPU");
             printf("  VRAM (avail/raw)  : %.2f / %.2f GiB (%s, ReBAR=%s)\n",
                    vram_gib, raw_gib, has_memory_budget ? "budget" : "heap", has_rebar ? "ON" : "OFF");
+            if (is_igpu) {
+                printf("  UMA Safe Budget   : %.2f GiB (HostAvail=%.2f GiB, Reserve=%.2f GiB)\n",
+                       safe_gib, (double)host_avail_bytes / 1073741824.0,
+                       (double)igpu_reserve_bytes / 1073741824.0);
+            }
             printf("  Subgroup / Wave32 : default=%u (%u-%u) | Wave32=%s%s\n",
                    default_subgroup_size, min_subgroup_size, max_subgroup_size,
                    can_force_wave32 ? "forced" : (default_subgroup_size == 32u ? "native" : "NO"),
                    has_compute_full_subgroups ? "+full" : "");
-            printf("  Real GDDR BW      : %.1f GB/s (measured live)\n", measured_bw_gbs);
-            printf("  Max Slab Cap      : %.2f GiB (maxSSBO=%.2f GiB)\n",
-                   (double)calc_max_slab_bytes() / 1073741824.0,
+            printf("  %-18s: %.1f GB/s (measured live)\n", is_igpu ? "Real UMA DDR BW" : "Real GDDR BW", measured_bw_gbs);
+            printf("  Max Slab Cap      : %.2f GiB x %d = %.1f GiB (maxSSBO=%.2f GiB)\n",
+                   (double)calc_max_slab_bytes() / 1073741824.0, MAX_S4_SLABS,
+                   (double)((uint64_t)MAX_S4_SLABS * calc_max_slab_bytes()) / 1073741824.0,
                    (double)max_storage_buffer_range / 1073741824.0);
             printf("  35B MoE (Q4)      : %s\n",
-                   (vram_gib >= 7.5) ? "READY (Dual-Brain GPU+RAM)" : "Needs >= 8 GB VRAM");
+                   (safe_gib >= 7.5) ? "READY (Dual-Brain GPU+RAM)" : "Desktop-safe cap < 7.5 GiB (use <=8B or override OROCHI_IGPU_RESERVE_MB)");
             printf("  27B-31B Dense(Q4) : %s\n",
-                   (vram_gib >= 14.5) ? "READY (Max 4-bit S4 + S3/PCIe overflow)" : "READY (Dual-Brain GPU+RAM)");
+                   (safe_gib >= 14.5) ? "READY (Max 4-bit S4 + S3/PCIe overflow)"
+                   : (is_igpu ? "LIMITED on unified iGPU (desktop-safe reserve active)" : "READY (Dual-Brain GPU+RAM)"));
             printf("  <=14B Dense (Q4)  : %s\n",
-                   (vram_gib >= 7.5) ? "FITS 100% ON GPU (4-bit S4)" : "Dual-Brain GPU+RAM (4-bit S4)");
+                   (safe_gib >= 8.5) ? "FITS 100% ON GPU (4-bit S4)"
+                   : (safe_gib >= 4.0 ? "<=8B FITS 100% ON GPU (4-bit S4)" : "Dual-Brain GPU+RAM (4-bit S4)"));
             printf("================================================================\n");
         } else {
-            printf("[OROCHI PROBE] %s | %.2f/%.2f GiB VRAM | %.1f GB/s BW | Wave32=%s | Vulkan 1.2\n",
-                   gpu_name.c_str(), vram_gib, raw_gib, measured_bw_gbs,
+            printf("[OROCHI PROBE] %s | %.2f/%.2f GiB VRAM%s | %.1f GB/s BW | Wave32=%s | Vulkan 1.2\n",
+                   gpu_name.c_str(), vram_gib, raw_gib, is_igpu ? " (iGPU UMA)" : "", measured_bw_gbs,
                    can_force_wave32 ? "forced" : "native");
         }
         fflush(stdout);

@@ -1044,7 +1044,8 @@ static bool open_ple_mmap_from_gguf(const GgufIndex& idx, JitPackedModel& out) {
 
 static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                           int n_threads, bool use_cache, JitPackedModel& out,
-                          uint64_t max_slab_bytes = 3850ULL * 1024 * 1024) {
+                          uint64_t max_slab_bytes = 3850ULL * 1024 * 1024,
+                          const std::vector<std::string>& lora_raw_specs = {}) { // [v1.2-platform]
     auto t0 = std::chrono::steady_clock::now();
     GgufIndex idx;
     if (!open_gguf_index(spec, false, idx)) return false;
@@ -1069,19 +1070,40 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         }
     }
 
-    // Cache file right next to the primary GGUF file -> instant <3s reloads!
-    std::string cache_path = idx.files[0] + ".orochi_s4.v10." +
-                             std::to_string(vram_budget_bytes / (1024ULL * 1024ULL)) + "M" + s8_cache_sfx + ".cache";
-    if (use_cache && try_load_oro_cache(cache_path, vram_budget_bytes, out)) {
+    // [v1.2-platform] Cache v11 ("OROCHIB\0") with .lora_<hex> suffix + backward-compat read of legacy v10 caches!
+    const auto lora_specs = lora::parse_lora_specs(lora_raw_specs);
+    const std::string lora_sfx = lora::compute_cache_suffix(lora_specs);
+    std::string budget_mb_s = std::to_string(vram_budget_bytes / (1024ULL * 1024ULL)) + "M";
+    std::string cache_path = idx.files[0] + ".orochi_s4.v11." + budget_mb_s + s8_cache_sfx + lora_sfx + ".cache";
+    std::string legacy_v10_path = idx.files[0] + ".orochi_s4.v10." + budget_mb_s + s8_cache_sfx + ".cache";
+    bool cache_hit = false;
+    if (use_cache) {
+        cache_hit = try_load_oro_cache(cache_path, vram_budget_bytes, out);
+        if (!cache_hit && lora_sfx.empty())
+            cache_hit = try_load_oro_cache(legacy_v10_path, vram_budget_bytes, out);
+    }
+    if (cache_hit) {
         if (!open_ple_mmap_from_gguf(idx, out)) return false;
         out.loaded_from_cache = true;
         out.raw_model_bytes = idx.total_file_bytes;
         out.jit_compress_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("[OROCHI GGUF CACHE] Instant load: %.2f GiB GPU + %.2f GiB RAM in %.2fs!\n",
-               (double)(out.gpu_slab0.size() + out.gpu_slab1.size() + out.gpu_slab2.size() + out.gpu_slab3.size()) / 1073741824.0,
+        printf("[OROCHI GGUF CACHE] Instant load: %.2f GiB GPU (%d slabs) + %.2f GiB RAM in %.2fs!\n",
+               (double)out.total_s4_bytes() / 1073741824.0, out.num_s4_slabs(),
                (double)out.cpu_slab.size() / 1073741824.0, out.jit_compress_sec);
         fflush(stdout);
         return true;
+    }
+
+    lora::LoraSet loras;
+    if (!lora_raw_specs.empty()) {
+        std::string lerr;
+        if (!loras.load_all(lora_raw_specs, lerr)) {
+            fprintf(stderr, "[OROCHI LORA ERR] %s\n", lerr.c_str());
+            return false;
+        }
+        printf("[OROCHI LORA] Loaded %zu adapter(s) for FP32 JIT fusion: %s\n",
+               loras.loaded_infos.size(), loras.summary_string().c_str());
+        fflush(stdout);
     }
 
     const auto& C = out.cfg;
@@ -1101,7 +1123,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     const uint64_t MAX_SLAB = max_slab_bytes;
     uint64_t frag_slack = (vram_budget_bytes > MAX_SLAB) ? (512ULL * 1024 * 1024) : 0ULL;
     uint64_t eff_budget = (vram_budget_bytes > frag_slack) ? (vram_budget_bytes - frag_slack) : vram_budget_bytes;
-    uint64_t gpu_avail = std::min<uint64_t>(4ULL * MAX_SLAB, eff_budget);
+    uint64_t gpu_avail = std::min<uint64_t>((uint64_t)MAX_S4_SLABS * MAX_SLAB, eff_budget); // [v1.2-platform]
 
     uint64_t full_attn_s4 = 0, lin_s4 = 0, extra_bb_s4 = 0;
     const int hc_w = C.hc_width();
@@ -1187,23 +1209,40 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     }
     out.gpu_mlp_layers = C.is_moe ? C.num_hidden_layers : n_gpu_dense_mlps;
 
-    uint64_t cur0 = 0, cur1 = 0, cur2 = 0, cur3 = 0, curs8 = 0, curc = 0;
+    // [v1.2-platform] Dynamic multi-slab allocator (1..MAX_S4_SLABS)
+    std::vector<uint64_t> cur_slabs;
+    uint64_t curs8 = 0, curc = 0;
     bool slab_overflow = false;
+    auto alloc_slab_slot = [&](uint64_t tot, int& out_sid, uint64_t& out_off) -> bool {
+        for (size_t s = 0; s < cur_slabs.size(); ++s) {
+            if (cur_slabs[s] + tot <= MAX_SLAB) {
+                out_sid = (int)s; out_off = cur_slabs[s]; cur_slabs[s] += tot;
+                return true;
+            }
+        }
+        if ((int)cur_slabs.size() < MAX_S4_SLABS && tot <= MAX_SLAB) {
+            out_sid = (int)cur_slabs.size();
+            out_off = 0;
+            cur_slabs.push_back(tot);
+            return true;
+        }
+        return false;
+    };
     auto alloc_gpu = [&](int M, int K) -> S4Matrix {
         S4Matrix m{}; m.M = M; m.K = K; m.fmt = FMT_S4;
         uint64_t qb = ((uint64_t)M * (K / 2) + 15ULL) & ~15ULL;
         uint64_t sb = s4_scale_bytes(M, K);
         uint64_t tot = qb + sb;
-        if (cur0 + tot <= MAX_SLAB)      { m.slab_id = 0; m.off_q = cur0; m.off_s = cur0 + qb; cur0 += tot; }
-        else if (cur1 + tot <= MAX_SLAB) { m.slab_id = 1; m.off_q = cur1; m.off_s = cur1 + qb; cur1 += tot; }
-        else if (cur2 + tot <= MAX_SLAB) { m.slab_id = 2; m.off_q = cur2; m.off_s = cur2 + qb; cur2 += tot; }
-        else if (cur3 + tot <= MAX_SLAB) { m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot; }
-        else {
-            fprintf(stderr, "[OROCHI GGUF ERR] GPU slab 3 overflow: need %llu B (MAX_SLAB=%llu B, cur3=%llu B)\n",
-                    (unsigned long long)tot, (unsigned long long)MAX_SLAB, (unsigned long long)cur3);
+        int sid = 0; uint64_t off = 0;
+        if (!alloc_slab_slot(tot, sid, off)) {
+            fprintf(stderr, "[OROCHI GGUF ERR] GPU slab pool exhausted (%zu/%d slabs, need %llu B, MAX_SLAB=%llu B)\n",
+                    cur_slabs.size(), MAX_S4_SLABS, (unsigned long long)tot, (unsigned long long)MAX_SLAB);
             slab_overflow = true;
-            m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot;
+            sid = cur_slabs.empty() ? 0 : (int)cur_slabs.size() - 1;
+            if (cur_slabs.empty()) cur_slabs.push_back(tot);
+            else { off = cur_slabs[sid]; cur_slabs[sid] += tot; }
         }
+        m.slab_id = sid; m.off_q = off; m.off_s = off + qb;
         return m;
     };
     auto alloc_s8 = [&](int M, int K) -> S4Matrix {
@@ -1211,7 +1250,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             fprintf(stderr, "[OROCHI GGUF ERR] FMT_S8 requires K%%32==0 (got M=%d, K=%d)\n", M, K);
             slab_overflow = true;
         }
-        S4Matrix m{}; m.M = M; m.K = K; m.fmt = FMT_S8; m.slab_id = 4;
+        S4Matrix m{}; m.M = M; m.K = K; m.fmt = FMT_S8; m.slab_id = S8_SLAB_ID; // [v1.2-platform]
         uint64_t qb = s8_q_bytes(M, K);
         uint64_t sb = s8_scale_bytes(M, K);
         uint64_t tot = qb + sb;
@@ -1499,11 +1538,10 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             int hot = out.gpu_hot_per_layer;
             uint64_t hot_bytes = (uint64_t)hot * out.exp_one_bytes;
             if (hot > 0) {
-                if (cur0 + hot_bytes <= MAX_SLAB)      { L.gpu_exp_slab = 0; L.gpu_exp_off = cur0; cur0 += hot_bytes; }
-                else if (cur1 + hot_bytes <= MAX_SLAB) { L.gpu_exp_slab = 1; L.gpu_exp_off = cur1; cur1 += hot_bytes; }
-                else if (cur2 + hot_bytes <= MAX_SLAB) { L.gpu_exp_slab = 2; L.gpu_exp_off = cur2; cur2 += hot_bytes; }
-                else if (cur3 + hot_bytes <= MAX_SLAB) { L.gpu_exp_slab = 3; L.gpu_exp_off = cur3; cur3 += hot_bytes; }
-                else hot = 0;
+                int esid = 0; uint64_t eoff = 0;
+                if (alloc_slab_slot(hot_bytes, esid, eoff)) {
+                    L.gpu_exp_slab = esid; L.gpu_exp_off = eoff;
+                } else hot = 0;
             }
             L.gpu_hot_experts = hot;
             int cold = C.num_experts - hot;
@@ -1516,10 +1554,14 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     out.final_norm_off = alloc_misc(H);
     misc_targets["output_norm.weight"] = out.final_norm_off;
 
-    out.gpu_slab0.assign(std::max<uint64_t>(256, cur0), 0);
-    out.gpu_slab1.assign(std::max<uint64_t>(256, cur1), 0);
-    out.gpu_slab2.assign(std::max<uint64_t>(256, cur2), 0);
-    out.gpu_slab3.assign(std::max<uint64_t>(256, cur3), 0);
+    if (cur_slabs.empty()) cur_slabs.push_back(0);
+    out.gpu_slabs.clear();
+    out.gpu_slabs.resize(cur_slabs.size());
+    uint64_t tot_s4_cur = 0;
+    for (size_t s = 0; s < cur_slabs.size(); ++s) {
+        out.gpu_slabs[s].assign(std::max<uint64_t>(256, cur_slabs[s]), 0);
+        tot_s4_cur += cur_slabs[s];
+    }
     if (curs8 > 0) out.s8_slab.assign(curs8, 0);
     else out.s8_slab.clear();
     out.cpu_slab.assign(std::max<uint64_t>(256, curc), 0);
@@ -1532,18 +1574,18 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
            C.n_lin_layers, C.n_full_layers, H);
     if (C.is_moe) {
         if (curs8 > 0) {
-            printf("[OROCHI GGUF PLAN] Mode=DUAL-BRAIN S8-BB + S4-MoE (0%% 2-bit!) | S4=%.2f GiB + S8=%.2f GiB (%d/%d hot experts/L) | Host RAM=%.2f GiB\n",
-                   (double)(cur0 + cur1 + cur2 + cur3) / 1073741824.0, (double)curs8 / 1073741824.0,
+            printf("[OROCHI GGUF PLAN] Mode=DUAL-BRAIN S8-BB + S4-MoE (0%% 2-bit!) | S4=%.2f GiB (%d slabs) + S8=%.2f GiB (%d/%d hot experts/L) | Host RAM=%.2f GiB\n",
+                   (double)tot_s4_cur / 1073741824.0, out.num_s4_slabs(), (double)curs8 / 1073741824.0,
                    out.gpu_hot_per_layer, C.num_experts, (double)curc / 1073741824.0);
         } else {
-            printf("[OROCHI GGUF PLAN] Mode=DUAL-BRAIN FULL 4-BIT S4 MoE (0%% 2-bit!) | GPU VRAM=%.2f GiB (Backbone + %d/%d hot experts/L) | Host RAM=%.2f GiB\n",
-                   (double)(cur0 + cur1 + cur2 + cur3) / 1073741824.0, out.gpu_hot_per_layer, C.num_experts,
+            printf("[OROCHI GGUF PLAN] Mode=DUAL-BRAIN FULL 4-BIT S4 MoE (0%% 2-bit!) | GPU VRAM=%.2f GiB (%d slabs, Backbone + %d/%d hot experts/L) | Host RAM=%.2f GiB\n",
+                   (double)tot_s4_cur / 1073741824.0, out.num_s4_slabs(), out.gpu_hot_per_layer, C.num_experts,
                    (double)curc / 1073741824.0);
         }
     } else {
-        printf("[OROCHI GGUF PLAN] Mode=%s | GPU VRAM=%.2f GiB | Host RAM=%.2f GiB\n",
+        printf("[OROCHI GGUF PLAN] Mode=%s | GPU VRAM=%.2f GiB (%d slabs) | Host RAM=%.2f GiB\n",
                dense_hot_mode ? "SPLIT-NEURON DUAL-BRAIN" : "100% GPU 4-BIT S4",
-               (double)(cur0 + cur1 + cur2 + cur3) / 1073741824.0, (double)curc / 1073741824.0);
+               (double)tot_s4_cur / 1073741824.0, out.num_s4_slabs(), (double)curc / 1073741824.0);
     }
     fflush(stdout);
 
@@ -1569,6 +1611,8 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     auto repack_s4_rows = [&](const GgufTensor& gt, int M, int K, uint8_t* q_dst_b, uint8_t* s_dst_b,
                               int64_t src_row_base, std::vector<float>* sal_out, uint8_t fmt = FMT_S4) {
         if (!check_ggml_type(gt)) return;
+        const bool has_lora = loras.has_gguf_target(gt.name); // [v1.2-platform]
+        if (has_lora) loras.mark_tensor_fused(gt.name);
         size_t rb = ggml_row_bytes(gt.type, K);
         int workers = (M >= 64) ? nt : 1;
         auto run_chunk = [&](int t) {
@@ -1590,6 +1634,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                         dequant_err.store(true);
                         break;
                     }
+                    if (has_lora) loras.apply_row_gguf(gt.name, src_row_base + r, K, row_f.data());
                     int8_t* rq = q_dst + (size_t)r * (size_t)K;
                     uint16_t* rs = s_dst + (size_t)r * s_str;
                     for (int g = 0; g < ng32; ++g)
@@ -1607,6 +1652,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                         dequant_err.store(true);
                         break;
                     }
+                    if (has_lora) loras.apply_row_gguf(gt.name, src_row_base + r, K, row_f.data());
                     if (sal_out) {
                         double ss = 0.0;
                         for (int c = 0; c < K; ++c) ss += (double)row_f[c] * row_f[c];
@@ -1683,6 +1729,9 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             size_t rb = ggml_row_bytes(gt.type, K);
             size_t s_str = s4_row_s16_stride(K);
             int ng128 = K >> 7;
+            const bool has_lora_gguf = loras.has_gguf_layout(name, false); // [v1.2-platform]
+            const bool has_lora_hf   = loras.has_gguf_layout(name, true);
+            if (has_lora_gguf || has_lora_hf) loras.mark_tensor_fused(name);
             int workers = (total_src_rows >= 64) ? nt : 1;
             auto run_remap = [&](int t) {
                 FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
@@ -1696,6 +1745,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                         !dequant_ggml_row(raw_row.data(), gt.type, K, row_f.data())) {
                         dequant_err.store(true); break;
                     }
+                    if (has_lora_gguf) loras.apply_row_gguf(name, sr, K, row_f.data(), 0);
                     int h = sr / rt.D;
                     int d = sr % rt.D;
                     int dd = d;
@@ -1703,6 +1753,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                         int half_r = rt.rope_unperm_rd >> 1;
                         dd = (d & 1) ? (half_r + (d >> 1)) : (d >> 1);
                     }
+                    if (has_lora_hf) loras.apply_row_gguf(name, h * rt.D + dd, K, row_f.data(), 1);
                     int dr = h * rt.dst_head_stride + rt.dst_head_off + dd;
                     uint32_t* rq = q_dst + (size_t)dr * (K / 8);
                     uint16_t* rs = s_dst + (size_t)dr * s_str;
@@ -1848,6 +1899,8 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             // Dequantize [H, I] rows into float buffer and transpose -> neuron-major [I, H] S4!
             int li = itdd->second;
             const S4Matrix& m = cpu_ddownT[li];
+            const bool has_lora_dd = loras.has_gguf_target(name); // [v1.2-platform]
+            if (has_lora_dd) loras.mark_tensor_fused(name);
             std::vector<float> mat_f((size_t)H * I);
             size_t rb = ggml_row_bytes(gt.type, I);
             {
@@ -1864,6 +1917,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                                 !dequant_ggml_row(raw_row.data(), gt.type, I, mat_f.data() + (size_t)r * I)) {
                                 dequant_err.store(true); break;
                             }
+                            if (has_lora_dd) loras.apply_row_gguf(name, r, I, mat_f.data() + (size_t)r * I);
                         }
                         std::fclose(f);
                     });
@@ -1977,6 +2031,8 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
             auto& dst_bf16 = (name == "token_embd.weight") ? out.embed_bf16 : out.lm_bf16;
             int V = C.vocab_size;
             dst_bf16.resize((size_t)V * H);
+            const bool has_lora_ev = loras.has_gguf_target(name); // [v1.2-platform]
+            if (has_lora_ev) loras.mark_tensor_fused(name);
             size_t rb = ggml_row_bytes(gt.type, H);
             std::vector<std::thread> ths;
             for (int t = 0; t < nt; ++t) {
@@ -1992,6 +2048,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                             !dequant_ggml_row(raw_row.data(), gt.type, H, row_f.data())) {
                             dequant_err.store(true); break;
                         }
+                        if (has_lora_ev) loras.apply_row_gguf(name, v, H, row_f.data());
                         uint16_t* dp = dst_bf16.data() + (size_t)v * H;
                         for (int c = 0; c < H; ++c) dp[c] = f32_to_bf16(row_f[c]);
                     }
@@ -2080,9 +2137,16 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
 
     if (!open_ple_mmap_from_gguf(idx, out)) return false;
 
+    if (!loras.empty()) {
+        printf("[OROCHI LORA] Fused %llu/%zu target tensor(s) in FP32 prior to quantization (0%% runtime overhead, 0 MiB extra VRAM)\n",
+               (unsigned long long)loras.fused_tensors.load(), loras.matrices.size());
+        if (loras.fused_tensors.load() == 0)
+            fprintf(stderr, "[OROCHI LORA WARN] 0 LoRA targets matched model tensor names!\n");
+        fflush(stdout);
+    }
     out.jit_compress_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("[OROCHI GGUF JIT DONE] %.2f GB GGUF -> %.2f GiB GPU + %.2f GiB RAM in %.1fs (0%% Python, 0%% CUDA!)\n",
-           (double)idx.total_file_bytes / 1e9, (double)(cur0 + cur1 + cur2 + cur3) / 1073741824.0,
+    printf("[OROCHI GGUF JIT DONE] %.2f GB GGUF -> %.2f GiB GPU (%d slabs) + %.2f GiB RAM in %.1fs (0%% Python, 0%% CUDA!)\n",
+           (double)idx.total_file_bytes / 1e9, (double)tot_s4_cur / 1073741824.0, out.num_s4_slabs(),
            (double)curc / 1073741824.0, out.jit_compress_sec);
     fflush(stdout);
 

@@ -3,7 +3,7 @@
         auto fp = [&](VkPipe& p) { if (p.pipe) free_pipe(p); };
         auto fb = [&](VkBuf& b)  { if (b.buf)  free_buf(b);  };
         fp(p_bd_rms); fp(p_bd_attn); fp(p_bd_swiglu); fp(p_bd_add);
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < MAX_S4_SLABS; ++s) { // [v1.2-platform]
             fp(p_bd_q[s]); fp(p_bd_k[s]); fp(p_bd_v[s]); fp(p_bd_o[s]);
             fp(p_bd_g[s]); fp(p_bd_u[s]); fp(p_bd_d[s]);
         }
@@ -89,15 +89,15 @@
         p_bd_swiglu = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_bd_gate, b_bd_up, b_bd_h}, 16);
         p_bd_add    = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_bd_sub, b_bd_sub, b_bd_x}, 16);
 
-        VkBuf slabs4[4] = {b_slab0, b_slab1, b_slab2, b_slab3};
-        for (int s = 0; s < 4; ++s) {
-            p_bd_q[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_xn,   b_bd_q},    32);
-            p_bd_k[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_xn,   b_bd_k},    32);
-            p_bd_v[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_xn,   b_bd_v},    32);
-            p_bd_o[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_aout, b_bd_sub},  32);
-            p_bd_g[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_mxn,  b_bd_gate}, 32);
-            p_bd_u[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_mxn,  b_bd_up},   32);
-            p_bd_d[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {slabs4[s], slabs4[s], b_bd_h,    b_bd_msub}, 32);
+        for (int s = 0; s < n_s4_slabs; ++s) { // [v1.2-platform]
+            const VkBuf& sb = b_slabs[s];
+            p_bd_q[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {sb, sb, b_bd_xn,   b_bd_q},    32);
+            p_bd_k[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {sb, sb, b_bd_xn,   b_bd_k},    32);
+            p_bd_v[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {sb, sb, b_bd_xn,   b_bd_v},    32);
+            p_bd_o[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {sb, sb, b_bd_aout, b_bd_sub},  32);
+            p_bd_g[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {sb, sb, b_bd_mxn,  b_bd_gate}, 32);
+            p_bd_u[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {sb, sb, b_bd_mxn,  b_bd_up},   32);
+            p_bd_d[s] = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {sb, sb, b_bd_h,    b_bd_msub}, 32);
         }
 
         double ws_gib = (double)(b_bd_x.size + b_bd_xn.size + b_bd_q.size + b_bd_k.size + b_bd_v.size +
@@ -151,7 +151,7 @@
         auto emit_gemm = [&](const VkPipe* pipes, const S4Matrix& m, uint32_t x_str, uint32_t y_str, uint32_t B_cur) {
             GemmBatchPC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2),
                            x_str >> 2, y_str, (uint32_t)m.M, (uint32_t)m.K, B_cur, 1.0f};
-            dispatch2d(pipes[m.slab_id & 3], &pc, sizeof(pc), ((uint32_t)m.M + 127u) / 128u, (B_cur + 63u) / 64u);
+            dispatch2d(pipes[m.slab_id], &pc, sizeof(pc), ((uint32_t)m.M + 127u) / 128u, (B_cur + 63u) / 64u); // [v1.2-platform]
         };
 
         uint32_t opw = C.one_plus_w_norm ? 1u : 0u;

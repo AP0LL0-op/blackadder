@@ -27,7 +27,7 @@ $(BUILD)/embedded_spv.hpp: $(SPVS)
 
 ENGINE_HDRS := $(wildcard src/engine/*.hpp src/engine/*.inc)
 SERVER_HDRS := $(wildcard src/server/*.hpp)
-CORE_HDRS   := src/chat_ui.hpp src/model_config.hpp src/safetensors_jit.hpp src/gguf_jit.hpp src/bpe_tokenizer.hpp src/decision.hpp src/gemma4_draft.hpp src/vq4_lut.hpp src/vk_dense_engine.hpp $(ENGINE_HDRS) $(SERVER_HDRS)
+CORE_HDRS   := src/chat_ui.hpp src/model_config.hpp src/lora_jit.hpp src/safetensors_jit.hpp src/gguf_jit.hpp src/bpe_tokenizer.hpp src/decision.hpp src/gemma4_draft.hpp src/vq4_lut.hpp src/vk_dense_engine.hpp $(ENGINE_HDRS) $(SERVER_HDRS)
 
 $(BUILD)/orochi: src/main.cpp $(CORE_HDRS) $(BUILD)/embedded_spv.hpp
 	$(CXX) $(CXXFLAGS) -I$(BUILD) -Isrc src/main.cpp -o $@ $(LDFLAGS)

@@ -289,11 +289,11 @@
             }
         });
 
-        // Upload recycled slabs + 100% Full-Cold SimHash straight to existing GPU buffers (0 VkBuffer realloc!)
-        upload_chunked(b_slab0, model.gpu_slab0.data(), model.gpu_slab0.size());
-        if (model.gpu_slab1.size() > 256) upload_chunked(b_slab1, model.gpu_slab1.data(), model.gpu_slab1.size());
-        if (model.gpu_slab2.size() > 256) upload_chunked(b_slab2, model.gpu_slab2.data(), model.gpu_slab2.size());
-        if (model.gpu_slab3.size() > 256) upload_chunked(b_slab3, model.gpu_slab3.data(), model.gpu_slab3.size());
+        // [v1.2-platform] Upload all dynamic S4 slabs straight to existing GPU buffers (0 VkBuffer realloc!)
+        for (int s = 0; s < n_s4_slabs; ++s) {
+            if (s == 0 || model.gpu_slabs[s].size() > 256)
+                upload_chunked(b_slabs[s], model.gpu_slabs[s].data(), model.gpu_slabs[s].size());
+        }
         if (has_simhash_gpu) upload_chunked(b_simhash, new_sh.data(), new_sh.size() * 4ULL);
         if (use_cold_s3) build_cold_s3();
         if (use_cold_s2) build_cold_s2(spec_k == 0 && s2_cand_k > 0);
@@ -346,8 +346,7 @@
             if (cold.empty()) continue;
             std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
             std::sort(hot.begin(),  hot.end(),  [](const auto& a, const auto& b){ return a.first < b.first; });
-            VkBuffer slabs4[4] = {b_slab0.buf, b_slab1.buf, b_slab2.buf, b_slab3.buf};
-            VkBuffer slab = slabs4[L.gpu_exp_slab & 3];
+            VkBuffer slab = b_slabs[L.gpu_exp_slab].buf; // [v1.2-platform]
             int lim = std::min<int>(max_swaps_per_layer, std::min<int>((int)cold.size(), (int)hot.size()));
             for (int k = 0; k < lim; ++k) {
                 if (cold[k].first < hot[k].first + 3) break;

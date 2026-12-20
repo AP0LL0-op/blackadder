@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
         printf("BLACKADDER v1.1 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% Python)\n");
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
-        printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--gpu <idx>]\n", argv[0]);
+        printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--lora <path[:scale]>] [--gpu <idx>]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144]\n", argv[0]);
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
@@ -164,6 +164,7 @@ int main(int argc, char** argv) {
     bool default_think = false;
     bool has_cli_reasoning = false;
     bool ngram_spec = (std::getenv("OROCHI_NGRAM_SPEC") != nullptr && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0);
+    std::vector<std::string> lora_specs; // [v1.2-platform] repeatable --lora path[:scale]
     int compat_ignored = 0;
 
     for (int i = parse_start; i < argc; ++i) {
@@ -184,6 +185,7 @@ int main(int argc, char** argv) {
         else if (a == "--temp" && i + 1 < argc) { temp = std::strtof(argv[++i], nullptr); has_cli_temp = true; }
         else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
         else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
+        else if (a == "--lora" && i + 1 < argc) lora_specs.push_back(argv[++i]); // [v1.2-platform]
         else if (a == "--spec") ngram_spec = true;
         else if (a == "--no-cache") use_cache = false;
         else if (a == "--reasoning" && need_val(tmpv)) {
@@ -228,7 +230,13 @@ int main(int argc, char** argv) {
     auto eng_uptr = std::make_unique<DenseVulkanEngine>();
     eng_uptr->requested_gpu_idx = cli_gpu_idx;
     eng_uptr->ngram_spec_enabled = ngram_spec;
+    eng_uptr->lora_specs = lora_specs; // [v1.2-platform]
     if (!eng_uptr->load_model(model_dir, hf_repo, ctx, threads, use_cache)) return 1;
+    if (!eng_uptr->lora_summary.empty()) {
+        printf("[OROCHI LORA ACTIVE] %s (JIT-fused FP32, 0%% runtime overhead, 0 MiB extra VRAM)\n",
+               eng_uptr->lora_summary.c_str());
+        fflush(stdout);
+    }
     register_eos_tokens(*tok_uptr, eng_uptr->model.cfg);
     // Model-agnostic core syntax/ASCII/whitespace/control token pinning for Stage-2 exact BF16 LM rerank
     pin_core_tokens(*tok_uptr, *eng_uptr);
@@ -306,6 +314,7 @@ int main(int argc, char** argv) {
         scfg.use_cache = use_cache;
         scfg.gpu_idx = cli_gpu_idx;
         scfg.ngram_spec = ngram_spec;
+        scfg.lora_specs = lora_specs; // [v1.2-platform]
         scfg.display_name = !alias.empty() ? alias : make_display_name(spec, derive_models_root(spec, models_dir));
         run_http_server_managed(std::move(eng_uptr), std::move(tok_uptr), scfg);
         return 0;
