@@ -113,10 +113,15 @@ int main(int argc, char** argv) {
 #endif
 
     int cli_gpu_idx = -1;
-    if (const char* eg = std::getenv("OROCHI_GPU")) cli_gpu_idx = std::atoi(eg);
+    bool has_explicit_gpu = false;
+    int main_gpu_idx = -1;
+    if (const char* eg = std::getenv("OROCHI_GPU")) { cli_gpu_idx = std::atoi(eg); has_explicit_gpu = true; }
     for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) == "--gpu") cli_gpu_idx = std::atoi(argv[i + 1]);
+        std::string a = argv[i];
+        if (a == "--gpu") { cli_gpu_idx = std::atoi(argv[i + 1]); has_explicit_gpu = true; }
+        else if (a == "--main-gpu") { main_gpu_idx = std::atoi(argv[i + 1]); }
     }
+    if (!has_explicit_gpu && main_gpu_idx >= 0) cli_gpu_idx = main_gpu_idx;
 
     if (argc >= 2 && std::string(argv[1]) == "probe") {
         DenseVulkanEngine eng;
@@ -124,84 +129,111 @@ int main(int argc, char** argv) {
         return eng.probe_gpu(true) ? 0 : 1;
     }
 
-    if (argc < 3 || (std::string(argv[1]) != "run" && std::string(argv[1]) != "decide")) {
-        printf("OROCHI Native v0.2.3 (Pure C++17 + Vulkan 1.2 · Open Source AGPL-3.0 · 0%% CUDA · 0%% Python)\n");
+    std::string subcmd = (argc >= 2) ? std::string(argv[1]) : "";
+    bool is_decide_cmd = (subcmd == "decide");
+    bool has_subcmd = (subcmd == "run" || is_decide_cmd);
+    std::string spec;
+    int parse_start = has_subcmd ? 2 : 1;
+    if (has_subcmd && argc >= 3 && argv[2][0] != '-') {
+        spec = argv[2];
+        parse_start = 3;
+    } else if (!is_decide_cmd) {
+        for (int i = parse_start; i + 1 < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "-m" || a == "--model") { spec = argv[i + 1]; break; }
+        }
+    }
+    if (spec.empty()) {
+        printf("BLACKADDER v1.1 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% Python)\n");
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--gpu <idx>]\n", argv[0]);
-        printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--ctx 6144] [--gpu <idx>]\n", argv[0]);
+        printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144]\n", argv[0]);
+        printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
         return 0;
     }
 
-    bool is_decide_cmd = (std::string(argv[1]) == "decide");
-    std::string spec = argv[2];
-    std::string prompt, dec_req;
+    std::string prompt, dec_req, models_dir, host = "0.0.0.0", alias, api_key;
+    if (const char* ek = std::getenv("OROCHI_API_KEY")) api_key = ek;
     int port = 0, ctx = 0, max_tok = 32768, dec_repeat = 1;
     int threads = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
     float temp = 0.0f;
+    bool has_cli_temp = false;
     bool use_cache = true;
+    bool default_think = false;
+    bool has_cli_reasoning = false;
     bool ngram_spec = (std::getenv("OROCHI_NGRAM_SPEC") != nullptr && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0);
+    int compat_ignored = 0;
 
-    for (int i = 3; i < argc; ++i) {
+    for (int i = parse_start; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        auto need_val = [&](std::string& dst) -> bool { if (i + 1 < argc) { dst = argv[++i]; return true; } return false; };
+        std::string tmpv;
+        if ((a == "-m" || a == "--model") && i + 1 < argc) { spec = argv[++i]; }
+        else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--request" && i + 1 < argc) dec_req = argv[++i];
         else if (a == "--repeat" && i + 1 < argc) dec_repeat = std::max(1, std::atoi(argv[++i]));
         else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
-        else if (a == "--ctx" && i + 1 < argc) ctx = std::atoi(argv[++i]);
+        else if (a == "--host" && i + 1 < argc) host = argv[++i];
+        else if (a == "--alias" && i + 1 < argc) alias = argv[++i];
+        else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
+        else if ((a == "--ctx" || a == "--ctx-size" || a == "-c") && i + 1 < argc) ctx = std::atoi(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) max_tok = std::atoi(argv[++i]);
-        else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
-        else if (a == "--temp" && i + 1 < argc) temp = std::strtof(argv[++i], nullptr);
+        else if ((a == "--threads" || a == "-t") && i + 1 < argc) threads = std::atoi(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc) { temp = std::strtof(argv[++i], nullptr); has_cli_temp = true; }
         else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
+        else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
         else if (a == "--spec") ngram_spec = true;
         else if (a == "--no-cache") use_cache = false;
+        else if (a == "--reasoning" && need_val(tmpv)) {
+            has_cli_reasoning = true;
+            default_think = (tmpv != "off" && tmpv != "none" && tmpv != "0");
+        }
+        // Graceful llama-server / Phoenix Bouncer drop-in compatibility flags
+        else if (a == "--jinja" || a == "--kv-unified" || a == "--no-mmap" || a == "--mlock") { compat_ignored++; }
+        else if ((a == "--flash-attn" || a == "-fa")) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') ++i;
+            compat_ignored++;
+        }
+        else if ((a == "-ngl" || a == "--n-gpu-layers" || a == "--main-gpu" || a == "--cache-type-k" ||
+                  a == "--cache-type-v" || a == "--parallel" || a == "--cache-ram" || a == "--batch-size" ||
+                  a == "--ubatch-size" || a == "--cache-reuse" || a == "--ctx-checkpoints" || a == "--numa" ||
+                  a == "--prio" || a == "--n-cpu-moe" || a == "--moe-cache-mib" || a == "--moe-cache-cpu-share" ||
+                  a == "--moe-cache" || a == "--spec-type" || a == "--spec-draft-model" || a == "--mmproj" ||
+                  a == "--tools" || a == "--chat-template" || a == "--chat-template-file" ||
+                  a == "--chat-template-kwargs" || a == "-r" || a == "--tensor-split" || a == "--top-p" ||
+                  a == "--top-k" || a == "--min-p" || a == "--presence-penalty" || a == "--frequency-penalty" ||
+                  a == "--repeat-penalty" || a == "--repeat-last-n" || a == "--dry-multiplier" ||
+                  a == "--dry-base" || a == "--dry-allowed-length" || a == "--dry-penalty-last-n") && need_val(tmpv)) {
+            compat_ignored++;
+        }
+    }
+    if (compat_ignored > 0) {
+        printf("[BLACKADDER COMPAT] Accepted %d llama-server/Bouncer flag(s) cleanly.\n", compat_ignored);
+        fflush(stdout);
     }
 
     std::string hf_repo;
     std::string model_dir;
-    BpeTokenizer tok;
+    auto tok_uptr = std::make_unique<BpeTokenizer>();
     if (gguf::is_gguf_spec(spec)) {
         model_dir = spec;
-        if (!gguf::load_tokenizer_from_gguf(spec, tok)) return 1;
+        if (!gguf::load_tokenizer_from_gguf(spec, *tok_uptr)) return 1;
     } else {
         model_dir = ensure_hf_meta(spec, hf_repo);
-        if (!tok.load(model_dir)) return 1;
+        if (!tok_uptr->load(model_dir)) return 1;
     }
 
-    DenseVulkanEngine eng;
-    eng.requested_gpu_idx = cli_gpu_idx;
-    eng.ngram_spec_enabled = ngram_spec;
-    if (!eng.load_model(model_dir, hf_repo, ctx, threads, use_cache)) return 1;
-    for (const char* eos_tok : {"<turn|>", "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "<|eot|>", "<|end_of_text|>"}) {
-        if (int eid = tok.token_to_id(eos_tok); eid >= 0) {
-            if (!is_eos(eng.model.cfg, eid)) eng.model.cfg.eos_token_ids.push_back(eid);
-        }
-    }
+    auto eng_uptr = std::make_unique<DenseVulkanEngine>();
+    eng_uptr->requested_gpu_idx = cli_gpu_idx;
+    eng_uptr->ngram_spec_enabled = ngram_spec;
+    if (!eng_uptr->load_model(model_dir, hf_repo, ctx, threads, use_cache)) return 1;
+    register_eos_tokens(*tok_uptr, eng_uptr->model.cfg);
     // Model-agnostic core syntax/ASCII/whitespace/control token pinning for Stage-2 exact BF16 LM rerank
-    {
-        std::vector<uint8_t> seen((size_t)std::max(1, eng.model.cfg.vocab_size), 0);
-        auto add_pin = [&](int id) {
-            if (id >= 0 && id < eng.model.cfg.vocab_size && !seen[id]) { seen[id] = 1; eng.lm_pinned_ids.push_back(id); }
-        };
-        auto pin_str = [&](const std::string& s) {
-            auto ids = tok.encode(s);
-            for (int id : ids) add_pin(id);
-            add_pin(tok.token_to_id(s));
-        };
-        for (int c = 32; c < 127; ++c) {
-            std::string s(1, (char)c);
-            pin_str(s);
-            if (c != 32) pin_str(std::string(" ") + s);
-        }
-        for (const char* ws : {"\n", "\n\n", "\t", "\r\n", "  ", "    ", "        ", "()", "{}", "[]", "=>", "==", "===", "!==", "&&", "||", "->"}) {
-            pin_str(ws);
-        }
-        // Always pin chat/reasoning control tokens so Stage-1 sparse LM head NEVER misses turn/thought transitions!
-        for (const char* ctl : {"<|eom|>", "<|eot|>", "<|start|>", "<|message|>", "<|end_of_text|>", "</think>", "<think>", "<channel|>", "<|channel>"}) {
-            add_pin(tok.token_to_id(ctl));
-        }
-    }
+    pin_core_tokens(*tok_uptr, *eng_uptr);
+    DenseVulkanEngine& eng = *eng_uptr;
+    const BpeTokenizer& tok = *tok_uptr;
 
     if (is_decide_cmd) {
         if (dec_req.empty()) {
@@ -258,16 +290,24 @@ int main(int argc, char** argv) {
         }
     }
     if (port > 0) {
-        std::string disp_name = spec;
-        if (disp_name.find("/models/") != std::string::npos) {
-            disp_name = disp_name.substr(disp_name.rfind("/models/") + 8);
-            bool is_gguf_file = (disp_name.size() > 5 && disp_name.substr(disp_name.size() - 5) == ".gguf");
-            if (!is_gguf_file) {
-                size_t us = disp_name.find('_');
-                if (us != std::string::npos) disp_name[us] = '/';
-            }
-        }
-        run_http_server(eng, tok, port, disp_name);
+        HttpServerConfig scfg;
+        scfg.host = host;
+        scfg.port = port;
+        scfg.alias = alias;
+        scfg.api_key = api_key;
+        scfg.has_default_temp = has_cli_temp;
+        scfg.default_temp = temp;
+        scfg.has_default_think = has_cli_reasoning;
+        scfg.default_think = default_think;
+        scfg.initial_model_spec = spec;
+        scfg.models_dir = models_dir;
+        scfg.ctx = ctx;
+        scfg.threads = threads;
+        scfg.use_cache = use_cache;
+        scfg.gpu_idx = cli_gpu_idx;
+        scfg.ngram_spec = ngram_spec;
+        scfg.display_name = !alias.empty() ? alias : make_display_name(spec, derive_models_root(spec, models_dir));
+        run_http_server_managed(std::move(eng_uptr), std::move(tok_uptr), scfg);
         return 0;
     }
 
