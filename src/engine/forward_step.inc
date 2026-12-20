@@ -76,11 +76,11 @@
 
         auto emit_s4 = [&](const VkPipe* sl, const S4Matrix& m) {
             GemvS4PC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2), 0, 0, (uint32_t)m.M, (uint32_t)m.K, 0, 1.0f};
-            dispatch(sl[m.slab_id & 3], &pc, sizeof(pc), ((uint32_t)m.M + 7u) / 8u);
+            dispatch(sl[m.slab_id], &pc, sizeof(pc), ((uint32_t)m.M + 7u) / 8u); // [v1.2-platform]
         };
         auto emit_w = [&](const VkPipe* sl, const VkPipe& s8p, const S4Matrix& m) {
             GemvS4PC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2), 0, 0, (uint32_t)m.M, (uint32_t)m.K, 0, 1.0f};
-            const VkPipe& pp = (m.fmt == FMT_S8 && s8p.pipe) ? s8p : sl[m.slab_id & 3];
+            const VkPipe& pp = (m.fmt == FMT_S8 && s8p.pipe) ? s8p : sl[m.slab_id];
             dispatch(pp, &pc, sizeof(pc), ((uint32_t)m.M + 7u) / 8u);
         };
         struct HcPC  { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
@@ -93,13 +93,13 @@
             dispatch2d(p_hc_ops_attn, &h0, sizeof(h0), (uint32_t)C.n_hc, 1u);
             barrier();
             GemvS4PC gd{(uint32_t)(m_dn.off_q >> 4), (uint32_t)(m_dn.off_s >> 2), 0u, 0u, (uint32_t)m_dn.M, (uint32_t)m_dn.K, 0u, inv_nhc};
-            dispatch((m_dn.fmt == FMT_S8 && p_s8_hc_dn.pipe) ? p_s8_hc_dn : p_hc_dn[m_dn.slab_id & 3], &gd, sizeof(gd), ((uint32_t)m_dn.M + 7u) / 8u);
+            dispatch((m_dn.fmt == FMT_S8 && p_s8_hc_dn.pipe) ? p_s8_hc_dn : p_hc_dn[m_dn.slab_id], &gd, sizeof(gd), ((uint32_t)m_dn.M + 7u) / 8u);
             barrier();
             HcPC h1{1u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
             dispatch(p_hc_ops_attn, &h1, sizeof(h1), ((uint32_t)C.hc_low_rank + 255u) / 256u);
             barrier();
             GemvS4PC gu{(uint32_t)(m_up.off_q >> 4), (uint32_t)(m_up.off_s >> 2), 0u, 0u, (uint32_t)m_up.M, (uint32_t)m_up.K, 0u, 1.0f};
-            dispatch((m_up.fmt == FMT_S8 && p_s8_hc_up.pipe) ? p_s8_hc_up : p_hc_up[m_up.slab_id & 3], &gu, sizeof(gu), ((uint32_t)m_up.M + 7u) / 8u);
+            dispatch((m_up.fmt == FMT_S8 && p_s8_hc_up.pipe) ? p_s8_hc_up : p_hc_up[m_up.slab_id], &gu, sizeof(gu), ((uint32_t)m_up.M + 7u) / 8u);
             barrier();
             HcPC h2{2u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
             dispatch(p_hc_ops_attn, &h2, sizeof(h2), ((uint32_t)H + 255u) / 256u);
@@ -333,9 +333,9 @@
                     transfer_barrier();
                 }
                 if (!gpu_hits.empty()) {
-                    const VkPipe& peg = p_sl_eg[L.gpu_exp_slab & 3];
-                    const VkPipe& peu = p_sl_eu[L.gpu_exp_slab & 3];
-                    const VkPipe& ped = p_sl_ed[L.gpu_exp_slab & 3];
+                    const VkPipe& peg = p_sl_eg[L.gpu_exp_slab]; // [v1.2-platform]
+                    const VkPipe& peu = p_sl_eu[L.gpu_exp_slab];
+                    const VkPipe& ped = p_sl_ed[L.gpu_exp_slab];
                     for (size_t k = 0; k < gpu_hits.size(); ++k) {
                         uint64_t eb = L.gpu_exp_off + (uint64_t)gpu_hits[k].first * model.exp_one_bytes;
                         GemvS4PC pg{(uint32_t)((eb + model.exp_off_gq) >> 4), (uint32_t)((eb + model.exp_off_gs) >> 2), 0, (uint32_t)(k * MI), (uint32_t)MI, (uint32_t)H, 0, 1.0f};
@@ -399,7 +399,7 @@
                     if (const char* gs_env = std::getenv("OROCHI_GPU_DRAFT_SCALE")) gsc = (float)std::atof(gs_env);
                     if (gsc != 1.0f) {
                         GemvS4PC dpc{(uint32_t)(L.wdown.off_q >> 4), (uint32_t)(L.wdown.off_s >> 2), 0u, 0u, (uint32_t)L.wdown.M, (uint32_t)L.wdown.K, 0u, gsc};
-                        dispatch(p_sl_d[L.wdown.slab_id & 3], &dpc, sizeof(dpc), ((uint32_t)L.wdown.M + 7u) / 8u);
+                        dispatch(p_sl_d[L.wdown.slab_id], &dpc, sizeof(dpc), ((uint32_t)L.wdown.M + 7u) / 8u);
                     } else {
                         emit_s4(p_sl_d, L.wdown);
                     }
@@ -660,7 +660,7 @@
                     vkCmdCopyBuffer(cmd, b_h.buf, b_rb.buf, 1, &c_hh);
                 }
                 GemvS4TransPC dtpc{(uint32_t)(L.wdown.off_q >> 4), (uint32_t)(L.wdown.off_s >> 2), kh, (uint32_t)H, 0, 1.0f};
-                dispatch(p_sl_dt[L.wdown.slab_id & 3], &dtpc, sizeof(dtpc), ((uint32_t)H + 127u) / 128u);
+                dispatch(p_sl_dt[L.wdown.slab_id], &dtpc, sizeof(dtpc), ((uint32_t)H + 127u) / 128u);
                 barrier();
                 dispatch(p_add_sub, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
                 ORO_VK_CHECK(vkEndCommandBuffer(cmd));
@@ -743,11 +743,12 @@
             } else if (L.mlp_on_gpu) {
                 uint32_t act_i = (L.gpu_exp_slab == 1) ? (uint32_t)L.gpu_hot_experts : (uint32_t)I;
                 if (L.wgate.M == (int)act_i && L.wup.M == (int)act_i && L.wgate.K == L.wup.K && (L.wgate.K % 128 == 0) &&
-                    p_sl_gu_act[L.wgate.slab_id & 3][L.wup.slab_id & 3].pipe) {
+                    valid_s4_slab(L.wgate.slab_id) && valid_s4_slab(L.wup.slab_id) &&
+                    p_sl_gu_act[L.wgate.slab_id][L.wup.slab_id].pipe) {
                     GemvGUActPC gupc{(uint32_t)(L.wgate.off_q >> 4), (uint32_t)(L.wgate.off_s >> 2),
                                      (uint32_t)(L.wup.off_q >> 4),   (uint32_t)(L.wup.off_s >> 2),
                                      act_i, (uint32_t)L.wgate.K, act_mode};
-                    dispatch(p_sl_gu_act[L.wgate.slab_id & 3][L.wup.slab_id & 3], &gupc, sizeof(gupc), (act_i + 7u) / 8u);
+                    dispatch(p_sl_gu_act[L.wgate.slab_id][L.wup.slab_id], &gupc, sizeof(gupc), (act_i + 7u) / 8u);
                 } else {
                     emit_s4(p_sl_g, L.wgate);
                     emit_s4(p_sl_u, L.wup);
@@ -759,7 +760,7 @@
                 if (L.gpu_exp_slab == 1) {
                     float msc = (!layer_mlp_scale.empty()) ? layer_mlp_scale[li] : 1.0f;
                     GemvS4PC dpc{(uint32_t)(L.wdown.off_q >> 4), (uint32_t)(L.wdown.off_s >> 2), 0u, 0u, (uint32_t)L.wdown.M, (uint32_t)L.wdown.K, 0u, msc};
-                    dispatch(p_sl_d[L.wdown.slab_id & 3], &dpc, sizeof(dpc), ((uint32_t)L.wdown.M + 7u) / 8u);
+                    dispatch(p_sl_d[L.wdown.slab_id], &dpc, sizeof(dpc), ((uint32_t)L.wdown.M + 7u) / 8u);
                 } else {
                     emit_s4(p_sl_d, L.wdown);
                 }

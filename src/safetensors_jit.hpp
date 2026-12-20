@@ -3,6 +3,7 @@
 // ZERO Python, ZERO PyTorch, ZERO bespoke Hugging Face repos, ZERO 60 GB disk blowup!
 // Supports Standard GQA Dense, Hybrid DeltaNet Dense (Qwen3.5-27B 55.6 GB), AND Hybrid/Standard MoE (Qwen3.5-35B-A3B 71.9 GB, Qwen3-30B-A3B, Mixtral)!
 #include "model_config.hpp"
+#include "lora_jit.hpp" // [v1.2-platform]
 
 #include <immintrin.h>
 #ifdef _WIN32
@@ -41,6 +42,8 @@ namespace orochi {
 
 static constexpr uint8_t FMT_S4  = 0; // 4.500 bpw (4-bit symmetric + FP16 per-128 scale) — MoE experts & dense models
 static constexpr uint8_t FMT_S8  = 1; // 8.500 bpw (8-bit symmetric + FP16 per-32 scale, Q8_0-class) — qwen4exp backbone
+static constexpr int MAX_S4_SLABS = 32; // [v1.2-platform] Up to 32 x 3.81 GiB = ~122 GiB dynamic S4 VRAM pool
+static constexpr int S8_SLAB_ID   = -3; // [v1.2-platform] Dedicated S8 slab sentinel (legacy v10 caches used 4)
 // ZERO 2-bit, ZERO 3-bit anywhere in OROCHI!
 
 static inline float bf16_to_f32(uint16_t b) {
@@ -507,27 +510,25 @@ struct JitPackedModel {
     double jit_compress_sec = 0.0;
     bool loaded_from_cache = false;
 
-    ByteSlab gpu_slab0;
-    ByteSlab gpu_slab1;
-    ByteSlab gpu_slab2;
-    ByteSlab gpu_slab3;
-    ByteSlab s8_slab;   // slab_id == 4: planar FMT_S8 (per-32 int8 + FP16 scale) backbone slab
-    ByteSlab cpu_slab;
+    // [v1.2-platform] Dynamic multi-slab S4 storage (1..MAX_S4_SLABS allocated strictly as needed)
+    std::vector<ByteSlab> gpu_slabs;
+    ByteSlab s8_slab;   // slab_id == S8_SLAB_ID: planar FMT_S8 (per-32 int8 + FP16 scale) backbone slab
+    ByteSlab cpu_slab;  // slab_id == -1: host RAM slab
 
+    int num_s4_slabs() const noexcept { return (int)gpu_slabs.size(); }
+    uint64_t total_s4_bytes() const noexcept {
+        uint64_t tot = 0;
+        for (const auto& s : gpu_slabs) tot += s.size();
+        return tot;
+    }
     uint8_t* gpu_slab_ptr(int sid) {
-        if (sid == 0) return gpu_slab0.data();
-        if (sid == 1) return gpu_slab1.data();
-        if (sid == 2) return gpu_slab2.data();
-        if (sid == 3) return gpu_slab3.data();
-        if (sid == 4) return s8_slab.data();
+        if (sid >= 0 && sid < (int)gpu_slabs.size()) return gpu_slabs[sid].data();
+        if (sid == S8_SLAB_ID) return s8_slab.data();
         return cpu_slab.data();
     }
     const uint8_t* gpu_slab_ptr(int sid) const {
-        if (sid == 0) return gpu_slab0.data();
-        if (sid == 1) return gpu_slab1.data();
-        if (sid == 2) return gpu_slab2.data();
-        if (sid == 3) return gpu_slab3.data();
-        if (sid == 4) return s8_slab.data();
+        if (sid >= 0 && sid < (int)gpu_slabs.size()) return gpu_slabs[sid].data();
+        if (sid == S8_SLAB_ID) return s8_slab.data();
         return cpu_slab.data();
     }
     std::vector<float>   misc_f32;
@@ -755,31 +756,64 @@ struct DenseLayerWeightsV5 {
     uint64_t cpu_exp_off = 0;
 };
 
+// [v1.2-platform] Remap legacy v10 S8 slab_id (4 -> S8_SLAB_ID) and validate every slab reference.
+static inline bool validate_and_remap_mat_slab(S4Matrix& m, int n_slabs, bool remap_v10_s8) {
+    if (m.M <= 0 || m.K <= 0) return true;
+    if (remap_v10_s8 && m.fmt == FMT_S8 && m.slab_id == 4) m.slab_id = S8_SLAB_ID;
+    if (m.slab_id == -1 || m.slab_id == S8_SLAB_ID) return true;
+    return (m.slab_id >= 0 && m.slab_id < n_slabs);
+}
+
+static inline bool validate_and_remap_model_slabs(JitPackedModel& out, bool remap_v10_s8) {
+    const int ns = out.num_s4_slabs();
+    if (ns < 1 || ns > MAX_S4_SLABS) return false;
+    for (auto& L : out.layers) {
+        S4Matrix* mats[] = {
+            &L.wq, &L.wk, &L.wv, &L.wo, &L.wqkv, &L.wz, &L.wout,
+            &L.wgate, &L.wup, &L.wdown, &L.cpu_cold_up, &L.cpu_cold_downT,
+            &L.hc_attn_up, &L.hc_attn_down_inject, &L.hc_ffn_up, &L.hc_ffn_down_inject,
+            &L.idx_q, &L.idx_k, &L.ple_key, &L.ple_value
+        };
+        for (S4Matrix* mp : mats) {
+            if (!validate_and_remap_mat_slab(*mp, ns, remap_v10_s8)) return false;
+        }
+        if (out.cfg.is_moe && !L.is_dense_layer && L.gpu_hot_experts > 0) {
+            if (L.gpu_exp_slab < 0 || L.gpu_exp_slab >= ns) return false;
+        }
+    }
+    if (out.has_output_hc) {
+        if (!validate_and_remap_mat_slab(out.output_hc_up, ns, remap_v10_s8)) return false;
+        if (!validate_and_remap_mat_slab(out.output_hc_down, ns, remap_v10_s8)) return false;
+    }
+    return true;
+}
+
 static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budget_bytes, JitPackedModel& out) {
     FILE* f = std::fopen(cache_path.c_str(), "rb");
     if (!f) return false;
     OroCacheHeader h{};
     if (std::fread(&h, sizeof(h), 1, f) != 1) { std::fclose(f); return false; }
-    bool is_v5 = (std::memcmp(h.magic, "OROCHI5", 7) == 0);
-    bool is_v6 = (std::memcmp(h.magic, "OROCHI6", 7) == 0);
-    bool is_v7 = (std::memcmp(h.magic, "OROCHI7", 7) == 0);
-    bool is_v8 = (std::memcmp(h.magic, "OROCHI8", 7) == 0);
-    bool is_v9 = (std::memcmp(h.magic, "OROCHI9", 7) == 0);
+    bool is_v5  = (std::memcmp(h.magic, "OROCHI5", 7) == 0);
+    bool is_v6  = (std::memcmp(h.magic, "OROCHI6", 7) == 0);
+    bool is_v7  = (std::memcmp(h.magic, "OROCHI7", 7) == 0);
+    bool is_v8  = (std::memcmp(h.magic, "OROCHI8", 7) == 0);
+    bool is_v9  = (std::memcmp(h.magic, "OROCHI9", 7) == 0);
     bool is_v10 = (std::memcmp(h.magic, "OROCHIA", 7) == 0);
-    if (!is_v5 && !is_v6 && !is_v8 && !is_v9 && !is_v10) { std::fclose(f); return false; }
-    if (!is_v10 && (out.cfg.has_hc || out.cfg.has_ple || out.cfg.has_sparse_indexer)) {
+    bool is_v11 = (std::memcmp(h.magic, "OROCHIB", 7) == 0); // [v1.2-platform] Dynamic multi-slab (1..MAX_S4_SLABS)
+    if (!is_v5 && !is_v6 && !is_v8 && !is_v9 && !is_v10 && !is_v11) { std::fclose(f); return false; }
+    if (!is_v10 && !is_v11 && (out.cfg.has_hc || out.cfg.has_ple || out.cfg.has_sparse_indexer)) {
         std::fclose(f);
         return false;
     }
     (void)is_v7;
-    if (!is_v8 && !is_v9 && !is_v10) {
+    if (!is_v8 && !is_v9 && !is_v10 && !is_v11) {
         // Older v5/v6 header was 16 bytes shorter (no n_gpu2/n_gpu3); rewind 16 bytes!
         std::fseek(f, -16, SEEK_CUR);
         h.n_gpu2 = 256; h.n_gpu3 = 256;
     }
     uint64_t n_s8_cache = 0;
     OroCacheHeaderV9Ext ext9{};
-    if (is_v10) {
+    if (is_v10 || is_v11) {
         OroCacheHeaderV10Ext ext10{};
         if (std::fread(&ext10, sizeof(ext10), 1, f) != 1) { std::fclose(f); return false; }
         ext9 = ext10.v9;
@@ -787,7 +821,31 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     } else if (is_v9) {
         if (std::fread(&ext9, sizeof(ext9), 1, f) != 1) { std::fclose(f); return false; }
     }
-    uint64_t tot_gpu_cache = h.n_gpu0 + h.n_gpu1 + ((is_v8 || is_v9 || is_v10) ? (h.n_gpu2 + h.n_gpu3) : 0ULL) + n_s8_cache;
+    std::vector<uint64_t> slab_sizes;
+    uint64_t tot_gpu_cache = 0;
+    if (is_v11) {
+        uint32_t n_slabs = 0;
+        if (std::fread(&n_slabs, sizeof(n_slabs), 1, f) != 1 || n_slabs == 0 || n_slabs > (uint32_t)MAX_S4_SLABS) {
+            std::fclose(f);
+            return false;
+        }
+        slab_sizes.resize(n_slabs);
+        if (std::fread(slab_sizes.data(), sizeof(uint64_t), n_slabs, f) != n_slabs) {
+            std::fclose(f);
+            return false;
+        }
+        for (uint64_t ss : slab_sizes) {
+            if (ss > UINT64_MAX - tot_gpu_cache) { std::fclose(f); return false; }
+            tot_gpu_cache += ss;
+        }
+    } else {
+        slab_sizes = { h.n_gpu0, h.n_gpu1,
+                       (is_v8 || is_v9 || is_v10) ? std::max<uint64_t>(256, h.n_gpu2) : 256ULL,
+                       (is_v8 || is_v9 || is_v10) ? std::max<uint64_t>(256, h.n_gpu3) : 256ULL };
+        tot_gpu_cache = h.n_gpu0 + h.n_gpu1 + ((is_v8 || is_v9 || is_v10) ? (h.n_gpu2 + h.n_gpu3) : 0ULL);
+    }
+    if (n_s8_cache > UINT64_MAX - tot_gpu_cache) { std::fclose(f); return false; }
+    tot_gpu_cache += n_s8_cache;
     if (tot_gpu_cache > vram_budget_bytes + 256ULL * 1024 * 1024) { std::fclose(f); return false; }
     if ((int)h.n_layers != out.cfg.num_hidden_layers) { std::fclose(f); return false; }
 
@@ -804,16 +862,17 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     out.exp_off_gq = h.exp_off_gq; out.exp_off_gs = h.exp_off_gs;
     out.exp_off_uq = h.exp_off_uq; out.exp_off_us = h.exp_off_us;
     out.exp_off_dq = h.exp_off_dq; out.exp_off_ds = h.exp_off_ds;
-    out.has_output_hc = (is_v9 || is_v10) ? (ext9.has_output_hc != 0) : false;
-    out.output_hc_norm_off = (is_v9 || is_v10) ? ext9.output_hc_norm_off : 0u;
-    out.output_hc_up = (is_v9 || is_v10) ? ext9.output_hc_up : S4Matrix{};
-    out.output_hc_down = (is_v9 || is_v10) ? ext9.output_hc_down : S4Matrix{};
+    out.has_output_hc = (is_v9 || is_v10 || is_v11) ? (ext9.has_output_hc != 0) : false;
+    out.output_hc_norm_off = (is_v9 || is_v10 || is_v11) ? ext9.output_hc_norm_off : 0u;
+    out.output_hc_up = (is_v9 || is_v10 || is_v11) ? ext9.output_hc_up : S4Matrix{};
+    out.output_hc_down = (is_v9 || is_v10 || is_v11) ? ext9.output_hc_down : S4Matrix{};
 
     out.layers.resize(h.n_layers);
-    out.gpu_slab0.resize(h.n_gpu0);
-    out.gpu_slab1.resize(h.n_gpu1);
-    out.gpu_slab2.resize(std::max<uint64_t>(256, h.n_gpu2));
-    out.gpu_slab3.resize(std::max<uint64_t>(256, h.n_gpu3));
+    out.gpu_slabs.clear();
+    out.gpu_slabs.resize(slab_sizes.size());
+    for (size_t s = 0; s < slab_sizes.size(); ++s) {
+        out.gpu_slabs[s].resize(is_v11 ? std::max<uint64_t>(256, slab_sizes[s]) : slab_sizes[s]);
+    }
     out.s8_slab.resize(n_s8_cache);
     out.cpu_slab.resize(h.n_cpu);
     out.misc_f32.resize(h.n_misc);
@@ -879,13 +938,17 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     } else {
         rd(out.layers.data(), out.layers.size() * sizeof(DenseLayerWeights));
     }
-    rd(out.gpu_slab0.data(),  out.gpu_slab0.size());
-    rd(out.gpu_slab1.data(),  out.gpu_slab1.size());
-    if (is_v8 || is_v9 || is_v10) {
-        rd(out.gpu_slab2.data(), out.gpu_slab2.size());
-        rd(out.gpu_slab3.data(), out.gpu_slab3.size());
+    if (is_v11) {
+        for (size_t s = 0; s < slab_sizes.size(); ++s) rd(out.gpu_slabs[s].data(), slab_sizes[s]);
+    } else {
+        rd(out.gpu_slabs[0].data(), h.n_gpu0);
+        rd(out.gpu_slabs[1].data(), h.n_gpu1);
+        if (is_v8 || is_v9 || is_v10) {
+            rd(out.gpu_slabs[2].data(), h.n_gpu2);
+            rd(out.gpu_slabs[3].data(), h.n_gpu3);
+        }
     }
-    if (is_v10 && n_s8_cache > 0) {
+    if ((is_v10 || is_v11) && n_s8_cache > 0) {
         rd(out.s8_slab.data(), out.s8_slab.size());
     }
     rd(out.cpu_slab.data(),   out.cpu_slab.size());
@@ -896,20 +959,25 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     rd(out.lm_col_sc.data(),  out.lm_col_sc.size() * 4);
     std::fclose(f);
     if (!ok) return false;
+    if (!validate_and_remap_model_slabs(out, is_v10)) return false;
 
     out.jit_compress_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     out.loaded_from_cache = true;
-    printf("[OROCHI CACHE HIT] Loaded local JIT slabs (%.2f GiB GPU + %.2f GiB RAM) in %.2fs — 0s re-compression!\n",
+    printf("[OROCHI CACHE HIT] Loaded local JIT slabs v%s (%d slabs, %.2f GiB GPU + %.2f GiB RAM) in %.2fs — 0s re-compression!\n",
+           is_v11 ? "11" : (is_v10 ? "10" : "<=9"), out.num_s4_slabs(),
            (double)tot_gpu_cache / 1073741824.0, (double)h.n_cpu / 1073741824.0, out.jit_compress_sec);
     fflush(stdout);
     return true;
 }
 
-static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budget_bytes, const JitPackedModel& m) {
+static bool try_save_oro_cache(const std::string& cache_path, uint64_t vram_budget_bytes, const JitPackedModel& m) {
+    const uint32_t n_slabs = (uint32_t)std::max<size_t>(1, m.gpu_slabs.size());
+    if (n_slabs > (uint32_t)MAX_S4_SLABS) return false;
+    uint64_t tot_s4 = m.total_s4_bytes();
     uint64_t need = sizeof(OroCacheHeader) + sizeof(OroCacheHeaderV10Ext)
+                  + sizeof(uint32_t) + (uint64_t)n_slabs * sizeof(uint64_t)
                   + m.layers.size() * sizeof(DenseLayerWeights)
-                  + m.gpu_slab0.size() + m.gpu_slab1.size() + m.gpu_slab2.size() + m.gpu_slab3.size()
-                  + m.s8_slab.size() + m.cpu_slab.size()
+                  + tot_s4 + m.s8_slab.size() + m.cpu_slab.size()
                   + m.misc_f32.size() * 4 + m.embed_bf16.size() * 2 + m.lm_bf16.size() * 2
                   + m.lm_col_i8.size() + m.lm_col_sc.size() * 4;
 #ifdef _WIN32
@@ -923,28 +991,29 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
                 printf("[OROCHI CACHE] Skipping local disk cache (need %.2f GiB, %.2f GiB free).\n",
                        (double)need / 1073741824.0, (double)avail / 1073741824.0);
                 fflush(stdout);
-                return;
+                return false;
             }
         }
     }
 #else
     struct statvfs sv{};
-    std::string dir = cache_path.substr(0, cache_path.rfind('/'));
+    size_t sl_pos = cache_path.rfind('/');
+    std::string dir = (sl_pos != std::string::npos) ? cache_path.substr(0, sl_pos) : ".";
     if (statvfs(dir.c_str(), &sv) == 0) {
         uint64_t avail = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
         if (avail < need + 512ULL * 1024 * 1024) {
             printf("[OROCHI CACHE] Skipping local disk cache (need %.2f GiB, %.2f GiB free).\n",
                    (double)need / 1073741824.0, (double)avail / 1073741824.0);
             fflush(stdout);
-            return;
+            return false;
         }
     }
 #endif
     std::string tmp = cache_path + ".part";
     FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return;
+    if (!f) return false;
     OroCacheHeader h{};
-    std::memcpy(h.magic, "OROCHIA", 8);
+    std::memcpy(h.magic, "OROCHIB", 8); // [v1.2-platform] v11 dynamic multi-slab cache
     h.raw_model_bytes   = m.raw_model_bytes;
     h.vram_budget_mb    = vram_budget_bytes >> 20;
     h.final_norm_off    = m.final_norm_off;
@@ -959,8 +1028,8 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
     h.exp_off_gq = m.exp_off_gq; h.exp_off_gs = m.exp_off_gs;
     h.exp_off_uq = m.exp_off_uq; h.exp_off_us = m.exp_off_us;
     h.exp_off_dq = m.exp_off_dq; h.exp_off_ds = m.exp_off_ds;
-    h.n_gpu0 = m.gpu_slab0.size(); h.n_gpu1 = m.gpu_slab1.size(); h.n_cpu = m.cpu_slab.size();
-    h.n_gpu2 = m.gpu_slab2.size(); h.n_gpu3 = m.gpu_slab3.size();
+    h.n_gpu0 = 0; h.n_gpu1 = 0; h.n_gpu2 = 0; h.n_gpu3 = 0;
+    h.n_cpu  = m.cpu_slab.size();
     h.n_misc = m.misc_f32.size();  h.n_emb  = m.embed_bf16.size(); h.n_lm  = m.lm_bf16.size();
     h.n_lmi8 = m.lm_col_i8.size(); h.n_lmsc = m.lm_col_sc.size();
     OroCacheHeaderV10Ext ext{};
@@ -970,15 +1039,21 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
     ext.v9.output_hc_down = m.output_hc_down;
     ext.n_s8 = m.s8_slab.size();
 
+    std::vector<uint64_t> slab_sizes(n_slabs, 0);
+    for (uint32_t s = 0; s < n_slabs; ++s)
+        slab_sizes[s] = (s < m.gpu_slabs.size()) ? m.gpu_slabs[s].size() : 0ULL;
+
     bool ok = true;
     auto wr = [&](const void* p, size_t bytes) { if (bytes > 0 && std::fwrite(p, 1, bytes, f) != bytes) ok = false; };
     wr(&h, sizeof(h));
     wr(&ext, sizeof(ext));
-    wr(m.layers.data(),     m.layers.size() * sizeof(DenseLayerWeights));
-    wr(m.gpu_slab0.data(),  m.gpu_slab0.size());
-    wr(m.gpu_slab1.data(),  m.gpu_slab1.size());
-    wr(m.gpu_slab2.data(),  m.gpu_slab2.size());
-    wr(m.gpu_slab3.data(),  m.gpu_slab3.size());
+    wr(&n_slabs, sizeof(n_slabs));
+    wr(slab_sizes.data(), slab_sizes.size() * sizeof(uint64_t));
+    wr(m.layers.data(), m.layers.size() * sizeof(DenseLayerWeights));
+    for (uint32_t s = 0; s < n_slabs; ++s) {
+        if (s < m.gpu_slabs.size() && m.gpu_slabs[s].size() > 0)
+            wr(m.gpu_slabs[s].data(), m.gpu_slabs[s].size());
+    }
     wr(m.s8_slab.data(),    m.s8_slab.size());
     wr(m.cpu_slab.data(),   m.cpu_slab.size());
     wr(m.misc_f32.data(),   m.misc_f32.size() * 4);
@@ -993,12 +1068,13 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
 #else
         std::rename(tmp.c_str(), cache_path.c_str());
 #endif
-        printf("[OROCHI CACHE SAVED] %s (%.2f GiB) -> next boot takes ~5 seconds!\n",
-               cache_path.c_str(), (double)need / 1073741824.0);
+        printf("[OROCHI CACHE SAVED] %s (v11, %u slabs, %.2f GiB) -> next boot takes ~5 seconds!\n",
+               cache_path.c_str(), n_slabs, (double)need / 1073741824.0);
     } else {
         std::remove(tmp.c_str());
     }
     fflush(stdout);
+    return ok;
 }
 
 static bool jit_compress_streaming(const std::string& meta_dir,
@@ -1008,13 +1084,27 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                                    bool use_cache,
                                    JitPackedModel& out,
                                    double max_community_gb = 75.0,
-                                   uint64_t max_slab_bytes = 3850ULL * 1024 * 1024) {
+                                   uint64_t max_slab_bytes = 3850ULL * 1024 * 1024,
+                                   const std::vector<std::string>& lora_raw_specs = {}) { // [v1.2-platform]
     auto t0 = std::chrono::steady_clock::now();
     if (!out.cfg.load(meta_dir)) return false;
 
-    std::string cache_path = meta_dir + "/orochi_jit_v4.oro";
+    const auto lora_specs = lora::parse_lora_specs(lora_raw_specs);
+    const std::string lora_sfx = lora::compute_cache_suffix(lora_specs);
+    std::string cache_path = meta_dir + "/orochi_jit_v4.oro" + lora_sfx;
     if (use_cache && try_load_oro_cache(cache_path, vram_budget_bytes, out)) {
         return true;
+    }
+    lora::LoraSet loras;
+    if (!lora_raw_specs.empty()) {
+        std::string lerr;
+        if (!loras.load_all(lora_raw_specs, lerr)) {
+            fprintf(stderr, "[OROCHI LORA ERR] %s\n", lerr.c_str());
+            return false;
+        }
+        printf("[OROCHI LORA] Loaded %zu adapter(s) for FP32 JIT fusion: %s\n",
+               loras.loaded_infos.size(), loras.summary_string().c_str());
+        fflush(stdout);
     }
 
     std::vector<std::string> shard_names;
@@ -1092,7 +1182,7 @@ static bool jit_compress_streaming(const std::string& meta_dir,
     const uint64_t MAX_SLAB = max_slab_bytes;
     uint64_t frag_slack = (vram_budget_bytes > MAX_SLAB) ? (512ULL * 1024 * 1024) : 0ULL;
     uint64_t eff_budget = (vram_budget_bytes > frag_slack) ? (vram_budget_bytes - frag_slack) : vram_budget_bytes;
-    uint64_t gpu_avail = std::min<uint64_t>(4ULL * MAX_SLAB, eff_budget);
+    uint64_t gpu_avail = std::min<uint64_t>((uint64_t)MAX_S4_SLABS * MAX_SLAB, eff_budget); // [v1.2-platform]
 
     uint64_t full_attn_s4 = 0, lin_s4 = 0;
     for (int li = 0; li < C.num_hidden_layers; ++li) {
@@ -1169,27 +1259,40 @@ static bool jit_compress_streaming(const std::string& meta_dir,
     }
     out.gpu_mlp_layers = C.is_moe ? C.num_hidden_layers : n_gpu_dense_mlps;
 
-    uint64_t cur0 = 0, cur1 = 0, cur2 = 0, cur3 = 0, curc = 0;
+    // [v1.2-platform] Dynamic multi-slab allocator (1..MAX_S4_SLABS)
+    std::vector<uint64_t> cur_slabs;
+    uint64_t curc = 0;
     bool slab_overflow = false;
+    auto alloc_slab_slot = [&](uint64_t tot, int& out_sid, uint64_t& out_off) -> bool {
+        for (size_t s = 0; s < cur_slabs.size(); ++s) {
+            if (cur_slabs[s] + tot <= MAX_SLAB) {
+                out_sid = (int)s; out_off = cur_slabs[s]; cur_slabs[s] += tot;
+                return true;
+            }
+        }
+        if ((int)cur_slabs.size() < MAX_S4_SLABS && tot <= MAX_SLAB) {
+            out_sid = (int)cur_slabs.size();
+            out_off = 0;
+            cur_slabs.push_back(tot);
+            return true;
+        }
+        return false;
+    };
     auto alloc_gpu = [&](int M, int K) -> S4Matrix {
         S4Matrix m{}; m.M = M; m.K = K; m.fmt = FMT_S4;
         uint64_t qb = ((uint64_t)M * (K / 2) + 15ULL) & ~15ULL;
         uint64_t sb = s4_scale_bytes(M, K);
         uint64_t tot = qb + sb;
-        if (cur0 + tot <= MAX_SLAB) {
-            m.slab_id = 0; m.off_q = cur0; m.off_s = cur0 + qb; cur0 += tot;
-        } else if (cur1 + tot <= MAX_SLAB) {
-            m.slab_id = 1; m.off_q = cur1; m.off_s = cur1 + qb; cur1 += tot;
-        } else if (cur2 + tot <= MAX_SLAB) {
-            m.slab_id = 2; m.off_q = cur2; m.off_s = cur2 + qb; cur2 += tot;
-        } else if (cur3 + tot <= MAX_SLAB) {
-            m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot;
-        } else {
-            fprintf(stderr, "[OROCHI ERR] GPU slab 3 overflow: need %llu B (MAX_SLAB=%llu B, cur3=%llu B)\n",
-                    (unsigned long long)tot, (unsigned long long)MAX_SLAB, (unsigned long long)cur3);
+        int sid = 0; uint64_t off = 0;
+        if (!alloc_slab_slot(tot, sid, off)) {
+            fprintf(stderr, "[OROCHI ERR] GPU slab pool exhausted (%zu/%d slabs, need %llu B, MAX_SLAB=%llu B)\n",
+                    cur_slabs.size(), MAX_S4_SLABS, (unsigned long long)tot, (unsigned long long)MAX_SLAB);
             slab_overflow = true;
-            m.slab_id = 3; m.off_q = cur3; m.off_s = cur3 + qb; cur3 += tot;
+            sid = cur_slabs.empty() ? 0 : (int)cur_slabs.size() - 1;
+            if (cur_slabs.empty()) cur_slabs.push_back(tot);
+            else { off = cur_slabs[sid]; cur_slabs[sid] += tot; }
         }
+        m.slab_id = sid; m.off_q = off; m.off_s = off + qb;
         return m;
     };
     auto alloc_cpu = [&](int M, int K) -> S4Matrix {
@@ -1365,14 +1468,9 @@ static bool jit_compress_streaming(const std::string& meta_dir,
             int hot = out.gpu_hot_per_layer;
             uint64_t hot_bytes = (uint64_t)hot * out.exp_one_bytes;
             if (hot > 0) {
-                if (cur0 + hot_bytes <= MAX_SLAB) {
-                    L.gpu_exp_slab = 0; L.gpu_exp_off = cur0; cur0 += hot_bytes;
-                } else if (cur1 + hot_bytes <= MAX_SLAB) {
-                    L.gpu_exp_slab = 1; L.gpu_exp_off = cur1; cur1 += hot_bytes;
-                } else if (cur2 + hot_bytes <= MAX_SLAB) {
-                    L.gpu_exp_slab = 2; L.gpu_exp_off = cur2; cur2 += hot_bytes;
-                } else if (cur3 + hot_bytes <= MAX_SLAB) {
-                    L.gpu_exp_slab = 3; L.gpu_exp_off = cur3; cur3 += hot_bytes;
+                int esid = 0; uint64_t eoff = 0;
+                if (alloc_slab_slot(hot_bytes, esid, eoff)) {
+                    L.gpu_exp_slab = esid; L.gpu_exp_off = eoff;
                 } else {
                     hot = 0;
                 }
@@ -1388,14 +1486,16 @@ static bool jit_compress_streaming(const std::string& meta_dir,
     out.final_norm_off = alloc_misc(H);
     misc_targets[pfx + "norm.weight"] = out.final_norm_off;
 
-    out.gpu_slab0.resize(std::max<uint64_t>(256, cur0));
-    out.gpu_slab1.resize(std::max<uint64_t>(256, cur1));
-    out.gpu_slab2.resize(std::max<uint64_t>(256, cur2));
-    out.gpu_slab3.resize(std::max<uint64_t>(256, cur3));
+    if (cur_slabs.empty()) cur_slabs.push_back(0);
+    out.gpu_slabs.clear();
+    out.gpu_slabs.resize(cur_slabs.size());
+    uint64_t tot_gpu_cur = 0;
+    for (size_t s = 0; s < cur_slabs.size(); ++s) {
+        out.gpu_slabs[s].resize(std::max<uint64_t>(256, cur_slabs[s]));
+        tot_gpu_cur += cur_slabs[s];
+    }
     out.cpu_slab.resize(std::max<uint64_t>(256, curc));
     if (dense_hot_mode) tmp_dense_slab.resize(std::max<uint64_t>(256, cur_tmp));
-
-    uint64_t tot_gpu_cur = cur0 + cur1 + cur2 + cur3;
     if (C.is_moe) {
         printf("[OROCHI PLAN] Learned from config.json: %s (MoE %d experts, top-%d) | %.2f GB BF16 | L=%d (%d DeltaNet + %d FullAttn) | H=%d MI=%d\n",
                C.model_type.c_str(), C.num_experts, C.num_experts_per_tok, (double)est_raw_bytes / 1e9,
@@ -1514,12 +1614,15 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                     int M = m.M, K = m.K, ng128 = K >> 7;
                     size_t s_str = s4_row_s16_stride(K);
                     std::vector<std::thread> ths;
+                    const bool has_lora = loras.has_hf_target(name); // [v1.2-platform]
+                    if (has_lora) loras.fused_tensors.fetch_add(1, std::memory_order_relaxed);
                     for (int t = 0; t < nt; ++t) {
                         ths.emplace_back([&, t]() {
                             std::vector<float> row_f(K);
                             int r0 = (t * M) / nt, r1 = ((t + 1) * M) / nt;
                             for (int r = r0; r < r1; ++r) {
                                 read_row_f32(raw, ti.dtype, r, K, row_f.data());
+                                if (has_lora) loras.apply_row_hf(name, r, K, row_f.data());
                                 uint32_t* rq = q_dst + (size_t)r * (K / 8);
                                 uint16_t* rs = s_dst + (size_t)r * s_str;
                                 for (int g = 0; g < ng128; ++g)
@@ -1535,6 +1638,8 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                     uint16_t* s_dst = (uint16_t*)(tmp_dense_slab.data() + m.off_s);
                     int ng128 = H >> 7;
                     size_t s_str = s4_row_s16_stride(H);
+                    const bool has_lora_g = loras.has_hf_target(name); // [v1.2-platform]
+                    if (has_lora_g) loras.fused_tensors.fetch_add(1, std::memory_order_relaxed);
                     std::vector<std::thread> ths;
                     for (int t = 0; t < nt; ++t) {
                         ths.emplace_back([&, t, li]() {
@@ -1542,6 +1647,7 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                             int r0 = (t * I) / nt, r1 = ((t + 1) * I) / nt;
                             for (int r = r0; r < r1; ++r) {
                                 read_row_f32(raw, ti.dtype, r, H, row_f.data());
+                                if (has_lora_g) loras.apply_row_hf(name, r, H, row_f.data());
                                 double ss = 0.0;
                                 for (int c = 0; c < H; ++c) ss += (double)row_f[c] * row_f[c];
                                 gn_sal[li][r] = (float)std::sqrt(ss);
@@ -1560,6 +1666,8 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                     uint16_t* s_dst = (uint16_t*)(tmp_dense_slab.data() + m.off_s);
                     int ng128 = H >> 7;
                     size_t s_str = s4_row_s16_stride(H);
+                    const bool has_lora_u = loras.has_hf_target(name); // [v1.2-platform]
+                    if (has_lora_u) loras.fused_tensors.fetch_add(1, std::memory_order_relaxed);
                     std::vector<std::thread> ths;
                     for (int t = 0; t < nt; ++t) {
                         ths.emplace_back([&, t, li]() {
@@ -1567,6 +1675,7 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                             int r0 = (t * I) / nt, r1 = ((t + 1) * I) / nt;
                             for (int r = r0; r < r1; ++r) {
                                 read_row_f32(raw, ti.dtype, r, H, row_f.data());
+                                if (has_lora_u) loras.apply_row_hf(name, r, H, row_f.data());
                                 double ss = 0.0;
                                 for (int c = 0; c < H; ++c) ss += (double)row_f[c] * row_f[c];
                                 un_sal[li][r] = (float)std::sqrt(ss);
@@ -1587,6 +1696,16 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                     int ng128 = H >> 7;
                     size_t s_str = s4_row_s16_stride(H);
                     std::vector<std::thread> ths;
+                    const bool has_lora_d = loras.has_hf_target(name); // [v1.2-platform]
+                    if (has_lora_d) loras.fused_tensors.fetch_add(1, std::memory_order_relaxed);
+                    std::vector<float> lora_down_mat;
+                    if (has_lora_d) {
+                        lora_down_mat.resize((size_t)H * (size_t)I);
+                        for (int r = 0; r < H; ++r) {
+                            read_row_f32(raw, ti.dtype, r, I, lora_down_mat.data() + (size_t)r * (size_t)I);
+                            loras.apply_row_hf(name, r, I, lora_down_mat.data() + (size_t)r * (size_t)I);
+                        }
+                    }
                     for (int t = 0; t < nt; ++t) {
                         ths.emplace_back([&, t, li]() {
                             int j0 = (t * I) / nt, j1 = ((t + 1) * I) / nt;
@@ -1594,7 +1713,12 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                             std::vector<float> buf((size_t)TILE * H);
                             for (int jb = j0; jb < j1; jb += TILE) {
                                 int nb = std::min(TILE, j1 - jb);
-                                if (ti.dtype == "BF16") {
+                                if (has_lora_d) {
+                                    for (int r = 0; r < H; ++r) {
+                                        const float* rp = lora_down_mat.data() + (size_t)r * (size_t)I + jb;
+                                        for (int k = 0; k < nb; ++k) buf[(size_t)k * H + r] = rp[k];
+                                    }
+                                } else if (ti.dtype == "BF16") {
                                     const uint16_t* p16 = (const uint16_t*)raw;
                                     for (int r = 0; r < H; ++r) {
                                         const uint16_t* rp = p16 + (size_t)r * I + jb;
@@ -1685,22 +1809,28 @@ static bool jit_compress_streaming(const std::string& meta_dir,
                 } else if (name == emb_name) {
                     size_t n_el = (size_t)C.vocab_size * H;
                     out.embed_bf16.resize(n_el);
-                    if (ti.dtype == "BF16") std::memcpy(out.embed_bf16.data(), raw, n_el * 2);
+                    const bool has_lora_e = loras.has_hf_target(name); // [v1.2-platform]
+                    if (has_lora_e) loras.fused_tensors.fetch_add(1, std::memory_order_relaxed);
+                    if (ti.dtype == "BF16" && !has_lora_e) std::memcpy(out.embed_bf16.data(), raw, n_el * 2);
                     else {
                         std::vector<float> row_f(H);
                         for (int v = 0; v < C.vocab_size; ++v) {
                             read_row_f32(raw, ti.dtype, v, H, row_f.data());
+                            if (has_lora_e) loras.apply_row_hf(name, v, H, row_f.data());
                             for (int c = 0; c < H; ++c) out.embed_bf16[(size_t)v * H + c] = f32_to_bf16(row_f[c]);
                         }
                     }
                 } else if (name == lm_name) {
                     size_t n_el = (size_t)C.vocab_size * H;
                     out.lm_bf16.resize(n_el);
-                    if (ti.dtype == "BF16") std::memcpy(out.lm_bf16.data(), raw, n_el * 2);
+                    const bool has_lora_l = loras.has_hf_target(name); // [v1.2-platform]
+                    if (has_lora_l) loras.fused_tensors.fetch_add(1, std::memory_order_relaxed);
+                    if (ti.dtype == "BF16" && !has_lora_l) std::memcpy(out.lm_bf16.data(), raw, n_el * 2);
                     else {
                         std::vector<float> row_f(H);
                         for (int v = 0; v < C.vocab_size; ++v) {
                             read_row_f32(raw, ti.dtype, v, H, row_f.data());
+                            if (has_lora_l) loras.apply_row_hf(name, v, H, row_f.data());
                             for (int c = 0; c < H; ++c) out.lm_bf16[(size_t)v * H + c] = f32_to_bf16(row_f[c]);
                         }
                     }
@@ -1787,9 +1917,16 @@ static bool jit_compress_streaming(const std::string& meta_dir,
         for (auto& th : ths) th.join();
     }
 
+    if (!loras.empty()) {
+        printf("[OROCHI LORA] Fused %llu/%zu target tensor(s) in FP32 prior to quantization (0%% runtime overhead, 0 MiB extra VRAM)\n",
+               (unsigned long long)loras.fused_tensors.load(), loras.matrices.size());
+        if (loras.fused_tensors.load() == 0)
+            fprintf(stderr, "[OROCHI LORA WARN] 0 LoRA targets matched model tensor names!\n");
+        fflush(stdout);
+    }
     out.jit_compress_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("[OROCHI JIT DONE] %.2f GB BF16 -> %.2f GiB GPU + %.2f GiB RAM in %.1fs (0%% Python, 0 GB raw bloat!)\n",
-           (double)est_raw_bytes / 1e9, (double)(cur0 + cur1 + cur2 + cur3) / 1073741824.0, (double)curc / 1073741824.0, out.jit_compress_sec);
+    printf("[OROCHI JIT DONE] %.2f GB BF16 -> %.2f GiB GPU (%d slabs) + %.2f GiB RAM in %.1fs (0%% Python, 0 GB raw bloat!)\n",
+           (double)est_raw_bytes / 1e9, (double)tot_gpu_cur / 1073741824.0, out.num_s4_slabs(), (double)curc / 1073741824.0, out.jit_compress_sec);
     fflush(stdout);
 
     if (use_cache) try_save_oro_cache(cache_path, vram_budget_bytes, out);

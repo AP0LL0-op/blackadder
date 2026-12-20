@@ -87,6 +87,7 @@ struct HttpServerConfig {
     bool use_cache = true;
     int gpu_idx = -1;
     bool ngram_spec = false;
+    std::vector<std::string> lora_specs; // [v1.2-platform]
 };
 
 static const char* http_reason(int code) {
@@ -308,6 +309,7 @@ static WarmCacheInfo find_warm_cache(const fs::path& primary_path) {
     std::error_code ec;
     fs::path dir = primary_path.parent_path();
     std::string p_name = primary_path.filename().string();
+    std::string pfx_v11 = p_name + ".orochi_s4.v11."; // [v1.2-platform]
     std::string pfx_v10 = p_name + ".orochi_s4.v10.";
     std::string pfx_any = p_name + ".orochi_s4.";
     for (const auto& entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
@@ -317,8 +319,13 @@ static WarmCacheInfo find_warm_cache(const fs::path& primary_path) {
         std::string fn = entry.path().filename().string();
         uint64_t fsz = entry.file_size(e2);
         if (e2 || fsz == 0) continue;
-        if ((starts_with_ascii(fn, pfx_v10) && ends_with_ascii(fn, ".cache")) ||
-            (starts_with_ascii(fn, p_name) && ends_with_ascii(fn, ".v10.cache"))) {
+        if (starts_with_ascii(fn, pfx_v11) && ends_with_ascii(fn, ".cache")) {
+            info.warm = true;
+            info.count++;
+            info.label = "v11.cache";
+            info.latest_name = fn;
+        } else if ((starts_with_ascii(fn, pfx_v10) && ends_with_ascii(fn, ".cache")) ||
+                   (starts_with_ascii(fn, p_name) && ends_with_ascii(fn, ".v10.cache"))) {
             info.warm = true;
             info.count++;
             info.label = "v10.cache";
@@ -542,12 +549,12 @@ static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
         d.vram_gib = 0.0;
     }
 
-    // 2. Primary + MoE + batched + tiled + IDP + S2/S3 + LM + PCIe + bidir pipelines
-    for (int s = 0; s < 4; ++s) {
+    // 2. Primary + MoE + batched + tiled + IDP + S2/S3 + LM + PCIe + bidir pipelines [v1.2-platform: MAX_S4_SLABS]
+    for (int s = 0; s < orochi::MAX_S4_SLABS; ++s) {
         eng.free_pipe(eng.p_sl_q[s]); eng.free_pipe(eng.p_sl_k[s]); eng.free_pipe(eng.p_sl_v[s]); eng.free_pipe(eng.p_sl_o[s]);
         eng.free_pipe(eng.p_sl_g[s]); eng.free_pipe(eng.p_sl_u[s]); eng.free_pipe(eng.p_sl_d[s]); eng.free_pipe(eng.p_sl_dt[s]);
         eng.free_pipe(eng.p_sl_qkv[s]); eng.free_pipe(eng.p_sl_z[s]);
-        for (int us = 0; us < 4; ++us) eng.free_pipe(eng.p_sl_gu_act[s][us]);
+        for (int us = 0; us < orochi::MAX_S4_SLABS; ++us) eng.free_pipe(eng.p_sl_gu_act[s][us]);
         eng.free_pipe(eng.p_sl_eg[s]); eng.free_pipe(eng.p_sl_eu[s]); eng.free_pipe(eng.p_sl_ed[s]);
         eng.free_pipe(eng.p_bl_q[s]); eng.free_pipe(eng.p_bl_k[s]); eng.free_pipe(eng.p_bl_v[s]); eng.free_pipe(eng.p_bl_o[s]);
         eng.free_pipe(eng.p_bl_g[s]); eng.free_pipe(eng.p_bl_u[s]); eng.free_pipe(eng.p_bl_d[s]);
@@ -582,7 +589,7 @@ static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
     eng.free_pipe(eng.p_lm_s4); eng.free_pipe(eng.p_lm_topk); eng.free_pipe(eng.p_lm_s4_b); eng.free_pipe(eng.p_lm_topk_b);
     eng.free_pipe(eng.p_swiglu_pcie_b); eng.free_pipe(eng.p_add_pcie_sub_b);
     // Qwen4-exp / MoE grouped GPU / HC / PLE / Indexer / S8 pipelines
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < orochi::MAX_S4_SLABS; ++s) { // [v1.2-platform]
         eng.free_pipe(eng.p_sl_eg_m[s]); eng.free_pipe(eng.p_sl_eu_m[s]); eng.free_pipe(eng.p_sl_ed_m[s]);
         eng.free_pipe(eng.p_bl_eg_dyn[s]); eng.free_pipe(eng.p_bl_eu_dyn[s]); eng.free_pipe(eng.p_bl_ed_dyn[s]);
         eng.free_pipe(eng.p_hc_dn[s]); eng.free_pipe(eng.p_hc_up[s]); eng.free_pipe(eng.p_hc_dn_b[s]); eng.free_pipe(eng.p_hc_up_b[s]);
@@ -602,9 +609,11 @@ static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
     eng.free_pipe(eng.p_bs8_hc_dn); eng.free_pipe(eng.p_bs8_hc_up); eng.free_pipe(eng.p_bs8_ple_k); eng.free_pipe(eng.p_bs8_ple_v);
     eng.free_pipe(eng.p_bs8_idx_q); eng.free_pipe(eng.p_bs8_idx_k);
 
-    // 3. All VkBuf allocations (KV-Vault staging, slabs, caches, scratch, batch, MoE, S2, LM, ngram, PCIe, bidir)
+    // 3. All VkBuf allocations (KV-Vault staging, dynamic slabs, caches, scratch, batch, MoE, S2, LM, ngram, PCIe, bidir)
     eng.free_buf(eng.kv_vault.b_stg_k); eng.free_buf(eng.kv_vault.b_stg_v); eng.free_buf(eng.kv_vault.b_q_rb);
-    eng.free_buf(eng.b_slab0); eng.free_buf(eng.b_slab1); eng.free_buf(eng.b_slab2); eng.free_buf(eng.b_slab3);
+    for (auto& sb : eng.b_slabs) eng.free_buf(sb); // [v1.2-platform]
+    eng.b_slabs.clear();
+    eng.n_s4_slabs = 0;
     eng.free_buf(eng.b_slab_s2); eng.free_buf(eng.b_misc); eng.free_buf(eng.b_kcache); eng.free_buf(eng.b_vcache);
     eng.free_buf(eng.b_state); eng.free_buf(eng.b_conv); eng.free_buf(eng.b_state_snap); eng.free_buf(eng.b_conv_snap);
     eng.free_buf(eng.b_x); eng.free_buf(eng.b_xn); eng.free_buf(eng.b_q); eng.free_buf(eng.b_k); eng.free_buf(eng.b_v);
@@ -686,6 +695,7 @@ struct HealthSnapshot {
     double vram_total_gib = 0.0;
     int max_ctx = 0;
     std::string kv_mode = "gpu_vram_4bit";
+    std::vector<std::string> loras; // [v1.2-platform]
     float default_temp = 0.0f;
     float default_top_p = 0.95f;
     int default_top_k = 20;
@@ -929,6 +939,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             hs.vram_total_gib = (double)eng_ptr->total_vram_bytes / 1073741824.0;
             hs.max_ctx = eng_ptr->max_ctx;
             hs.kv_mode = read_kv_mode(*eng_ptr);
+            hs.loras = eng_ptr->lora_specs; // [v1.2-platform]
             hs.default_temp = eng_ptr->model.cfg.default_temp > 0.0f ? eng_ptr->model.cfg.default_temp : 0.6f;
             hs.default_top_p = eng_ptr->model.cfg.default_top_p > 0.0f ? eng_ptr->model.cfg.default_top_p : 0.95f;
             hs.default_top_k = eng_ptr->model.cfg.default_top_k > 0 ? eng_ptr->model.cfg.default_top_k : 20;
@@ -1004,6 +1015,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         auto ne = std::make_unique<DenseVulkanEngine>();
         ne->requested_gpu_idx = cfg.gpu_idx;
         ne->ngram_spec_enabled = cfg.ngram_spec;
+        ne->lora_specs = cfg.lora_specs; // [v1.2-platform]
         if (!ne->load_model(spec, "", cfg.ctx, cfg.threads, cfg.use_cache)) {
             teardown_vulkan_engine(*ne);
             out_err = "Engine load_model failed (check VRAM / GGUF compatibility)";
@@ -1288,7 +1300,12 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                << "}},\"total_slots\":1,\"model_path\":\"" << json_escape(hs.id)
                << "\",\"model_alias\":\"" << json_escape(cfg.alias.empty() ? hs.model : cfg.alias)
                << "\",\"chat_template_caps\":{\"supports_thinking\":" << (hs.supports_thinking ? "true" : "false")
-               << ",\"supports_tools\":true},\"build_info\":\"BLACKADDER v1.1 (Vulkan 1.2)\"}";
+               << ",\"supports_tools\":true},\"loras\":[";
+            for (size_t li = 0; li < hs.loras.size(); ++li) {
+                if (li > 0) os << ',';
+                os << '"' << json_escape(hs.loras[li]) << '"';
+            }
+            os << "],\"build_info\":\"BLACKADDER v1.2 (Vulkan 1.2)\"}";
             reply_http(200, os.str());
             continue;
         }

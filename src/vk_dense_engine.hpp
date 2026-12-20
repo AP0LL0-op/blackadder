@@ -48,6 +48,9 @@ public:
     bool has_ext_idp = false;
     bool has_int_dot_4x8_signed = false;
     bool has_rebar = false;
+    bool is_igpu = false;                // [v1.2-platform] Unified-memory integrated GPU fast path
+    uint64_t igpu_reserve_bytes = 0;     // [v1.2-platform] Desktop compositor/OS headroom on iGPU
+    uint64_t host_avail_bytes = 0;       // [v1.2-platform] Host MemAvailable for unified pool clamping
     uint32_t default_subgroup_size = 0;
     uint32_t min_subgroup_size = 0;
     uint32_t max_subgroup_size = 0;
@@ -69,8 +72,15 @@ public:
         return cap;
     }
 
-    // GPU buffers (4-bit S4 + 3-Tier GPU 2-bit OLS!)
-    VkBuf b_slab0, b_slab1, b_slab2, b_slab3, b_slab_s2, b_slab_s8{}, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;
+    // [v1.2-platform] Dynamic multi-slab S4 GPU buffers (1..MAX_S4_SLABS allocated strictly as needed!)
+    std::vector<VkBuf> b_slabs;
+    int n_s4_slabs = 0;
+    inline VkBuf& slab_buf(int sid) { return b_slabs[sid]; }
+    inline const VkBuf& slab_buf(int sid) const { return b_slabs[sid]; }
+    inline bool valid_s4_slab(int sid) const noexcept { return sid >= 0 && sid < n_s4_slabs; }
+    std::vector<std::string> lora_specs; // [v1.2-platform] Repeatable --lora path[:scale]
+    std::string lora_summary;            // [v1.2-platform] Display summary for banner & /props
+    VkBuf b_slab_s2, b_slab_s8{}, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;
     VkBuf b_x, b_xn, b_q, b_k, b_v, b_qrot, b_qkv, b_qkv_act, b_z;
     VkBuf b_aout, b_sub, b_gate, b_up, b_h, b_io, b_rb, b_simhash, b_attn_split;
     // True Parallel Batched Vulkan GEMM buffers (B = 1..16, ~4 MB total VRAM!)
@@ -95,20 +105,23 @@ public:
     std::vector<std::vector<uint32_t>> exp_hits; // [L][num_experts]: live router frequency
     uint64_t moe_gpu_hits_total = 0, moe_cpu_misses_total = 0;
 
-    // Full 4-bit S4 pipelines (4 GPU slabs 0..3 -> up to 15.04 GiB VRAM for 12GB/16GB GPUs!)
-    VkPipe p_sl_q[4], p_sl_k[4], p_sl_v[4], p_sl_o[4], p_sl_g[4], p_sl_u[4], p_sl_d[4], p_sl_dt[4], p_sl_qkv[4], p_sl_z[4];
-    VkPipe p_sl_gu_act[4][4]{};
+    // [v1.2-platform] Dynamic multi-slab S4 pipelines (up to MAX_S4_SLABS=32; ONLY 0..n_s4_slabs-1 created!)
+    VkPipe p_sl_q[MAX_S4_SLABS]{}, p_sl_k[MAX_S4_SLABS]{}, p_sl_v[MAX_S4_SLABS]{}, p_sl_o[MAX_S4_SLABS]{};
+    VkPipe p_sl_g[MAX_S4_SLABS]{}, p_sl_u[MAX_S4_SLABS]{}, p_sl_d[MAX_S4_SLABS]{}, p_sl_dt[MAX_S4_SLABS]{};
+    VkPipe p_sl_qkv[MAX_S4_SLABS]{}, p_sl_z[MAX_S4_SLABS]{};
+    VkPipe p_sl_gu_act[MAX_S4_SLABS][MAX_S4_SLABS]{};
     VkPipe p_s0_q, p_s0_k, p_s0_v, p_s0_o, p_s0_g, p_s0_u, p_s0_d, p_s0_dt, p_s0_qkv, p_s0_z;
     VkPipe p_s1_q, p_s1_k, p_s1_v, p_s1_o, p_s1_g, p_s1_u, p_s1_d, p_s1_dt, p_s1_qkv, p_s1_z;
-    // MoE pipelines (router + batched GPU hot experts across 4 slabs)
-    VkPipe p_router, p_sl_eg[4], p_sl_eu[4], p_sl_ed[4], p_s0_eg, p_s0_eu, p_s0_ed, p_s1_eg, p_s1_eu, p_s1_ed, p_eswiglu, p_ered;
-    VkPipe p_sl_eg_m[4]{}, p_sl_eu_m[4]{}, p_sl_ed_m[4]{}, p_eswiglu_m{};
-    VkPipe p_bl_eg_dyn[4]{}, p_bl_eu_dyn[4]{}, p_bl_ed_dyn[4]{}, p_add_sub_dyn{}, p_add_moe_dyn{};
+    // MoE pipelines (router + batched GPU hot experts across dynamic slabs)
+    VkPipe p_router, p_sl_eg[MAX_S4_SLABS]{}, p_sl_eu[MAX_S4_SLABS]{}, p_sl_ed[MAX_S4_SLABS]{};
+    VkPipe p_s0_eg, p_s0_eu, p_s0_ed, p_s1_eg, p_s1_eu, p_s1_ed, p_eswiglu, p_ered;
+    VkPipe p_sl_eg_m[MAX_S4_SLABS]{}, p_sl_eu_m[MAX_S4_SLABS]{}, p_sl_ed_m[MAX_S4_SLABS]{}, p_eswiglu_m{};
+    VkPipe p_bl_eg_dyn[MAX_S4_SLABS]{}, p_bl_eu_dyn[MAX_S4_SLABS]{}, p_bl_ed_dyn[MAX_S4_SLABS]{}, p_add_sub_dyn{}, p_add_moe_dyn{};
     // Qwen4-exp Hyper-Connections, PLE, and Sparse Indexer pipelines
     VkPipe p_hc_ops_attn{}, p_hc_ops_moe{}, p_hc_ops_attn_b{}, p_hc_ops_moe_b{};
-    VkPipe p_hc_dn[4]{}, p_hc_up[4]{}, p_hc_dn_b[4]{}, p_hc_up_b[4]{};
-    VkPipe p_ple_k[4]{}, p_ple_v[4]{}, p_ple_k_b[4]{}, p_ple_v_b[4]{}, p_ple_fuse{}, p_ple_fuse_b{};
-    VkPipe p_idx_q[4]{}, p_idx_k[4]{}, p_idx_q_b[4]{}, p_idx_k_b[4]{}, p_idx_ops{}, p_idx_ops_b{};
+    VkPipe p_hc_dn[MAX_S4_SLABS]{}, p_hc_up[MAX_S4_SLABS]{}, p_hc_dn_b[MAX_S4_SLABS]{}, p_hc_up_b[MAX_S4_SLABS]{};
+    VkPipe p_ple_k[MAX_S4_SLABS]{}, p_ple_v[MAX_S4_SLABS]{}, p_ple_k_b[MAX_S4_SLABS]{}, p_ple_v_b[MAX_S4_SLABS]{}, p_ple_fuse{}, p_ple_fuse_b{};
+    VkPipe p_idx_q[MAX_S4_SLABS]{}, p_idx_k[MAX_S4_SLABS]{}, p_idx_q_b[MAX_S4_SLABS]{}, p_idx_k_b[MAX_S4_SLABS]{}, p_idx_ops{}, p_idx_ops_b{};
     // Planar 8-bit S8 pipelines (single b_slab_s8 for Q8_0-class qwen4exp non-expert backbone)
     VkPipe p_s8_q{}, p_s8_k{}, p_s8_v{}, p_s8_o{}, p_s8_g{}, p_s8_u{}, p_s8_d{}, p_s8_qkv{}, p_s8_z{};
     VkPipe p_s8_hc_dn{}, p_s8_hc_up{}, p_s8_ple_k{}, p_s8_ple_v{}, p_s8_idx_q{}, p_s8_idx_k{};
@@ -126,11 +139,15 @@ public:
     VkBuf b_bd_mxn, b_bd_msub, b_bd_gate, b_bd_up, b_bd_h;
     VkBuf b_bd_freq, b_bd_pos, b_bd_io;
     VkPipe p_bd_rms, p_bd_attn, p_bd_swiglu, p_bd_add;
-    VkPipe p_bd_q[4], p_bd_k[4], p_bd_v[4], p_bd_o[4], p_bd_g[4], p_bd_u[4], p_bd_d[4];
-    // True Parallel Batched 4-bit S4 GEMM pipelines (4 GPU slabs 0..3!)
-    VkPipe p_bl_q[4], p_bl_k[4], p_bl_v[4], p_bl_o[4], p_bl_g[4], p_bl_u[4], p_bl_d[4], p_bl_qkv[4], p_bl_z[4];
-    VkPipe p_bl_t_q[4]{}, p_bl_t_k[4]{}, p_bl_t_v[4]{}, p_bl_t_o[4]{}, p_bl_t_g[4]{}, p_bl_t_u[4]{}, p_bl_t_d[4]{}, p_bl_t_qkv[4]{}, p_bl_t_z[4]{};
-    VkPipe p_bl_i_q[4]{}, p_bl_i_k[4]{}, p_bl_i_v[4]{}, p_bl_i_o[4]{}, p_bl_i_g[4]{}, p_bl_i_u[4]{}, p_bl_i_d[4]{}, p_bl_i_qkv[4]{}, p_bl_i_z[4]{};
+    VkPipe p_bd_q[MAX_S4_SLABS]{}, p_bd_k[MAX_S4_SLABS]{}, p_bd_v[MAX_S4_SLABS]{}, p_bd_o[MAX_S4_SLABS]{};
+    VkPipe p_bd_g[MAX_S4_SLABS]{}, p_bd_u[MAX_S4_SLABS]{}, p_bd_d[MAX_S4_SLABS]{};
+    // True Parallel Batched 4-bit S4 GEMM pipelines (dynamic slabs 0..n_s4_slabs-1)
+    VkPipe p_bl_q[MAX_S4_SLABS]{}, p_bl_k[MAX_S4_SLABS]{}, p_bl_v[MAX_S4_SLABS]{}, p_bl_o[MAX_S4_SLABS]{};
+    VkPipe p_bl_g[MAX_S4_SLABS]{}, p_bl_u[MAX_S4_SLABS]{}, p_bl_d[MAX_S4_SLABS]{}, p_bl_qkv[MAX_S4_SLABS]{}, p_bl_z[MAX_S4_SLABS]{};
+    VkPipe p_bl_t_q[MAX_S4_SLABS]{}, p_bl_t_k[MAX_S4_SLABS]{}, p_bl_t_v[MAX_S4_SLABS]{}, p_bl_t_o[MAX_S4_SLABS]{};
+    VkPipe p_bl_t_g[MAX_S4_SLABS]{}, p_bl_t_u[MAX_S4_SLABS]{}, p_bl_t_d[MAX_S4_SLABS]{}, p_bl_t_qkv[MAX_S4_SLABS]{}, p_bl_t_z[MAX_S4_SLABS]{};
+    VkPipe p_bl_i_q[MAX_S4_SLABS]{}, p_bl_i_k[MAX_S4_SLABS]{}, p_bl_i_v[MAX_S4_SLABS]{}, p_bl_i_o[MAX_S4_SLABS]{};
+    VkPipe p_bl_i_g[MAX_S4_SLABS]{}, p_bl_i_u[MAX_S4_SLABS]{}, p_bl_i_d[MAX_S4_SLABS]{}, p_bl_i_qkv[MAX_S4_SLABS]{}, p_bl_i_z[MAX_S4_SLABS]{};
     VkPipe p_qx_xn{}, p_qx_aout{}, p_qx_h{};
     VkBuf  b_xq_b{}, b_xs_b{};
     bool tiled_gemm_active = false;
