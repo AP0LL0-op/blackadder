@@ -5,7 +5,8 @@
         int H = C.hidden_size, MI = C.moe_intermediate_size;
         std::memset(out_acc, 0, (size_t)H * 4);
         if (misses.empty()) return;
-        const bool use_vnni512 = runtime_has_avx512vnni() && ((H & 127) == 0);
+        static const bool force_moe_avx2 = (std::getenv("OROCHI_MOE_AVX2") != nullptr && std::atoi(std::getenv("OROCHI_MOE_AVX2")) != 0);
+        const bool use_vnni512 = !force_moe_avx2 && runtime_has_avx512vnni() && ((H & 127) == 0);
         const bool use_vnni512_mi = use_vnni512 && ((MI & 127) == 0);
         quant_x_s4(xn_in, H, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data());
         if (use_vnni512) {
@@ -44,7 +45,7 @@
                        cpu_hq.data() + (size_t)m * MI,
                        cpu_hs.data() + (size_t)m * (MI / 32),
                        cpu_hbias.data() + (size_t)m * (MI / 32));
-            if (use_vnni512_mi && m < (int)cold_hq512_b.size()) {
+            if (use_vnni512_mi && m < (int)cold_hq512_b.size() && MI <= (int)cold_hq512_b[m].size()) {
                 pack_xq_512(cpu_hq.data() + (size_t)m * MI,
                             cpu_hs.data() + (size_t)m * (MI / 32),
                             cpu_hbias.data() + (size_t)m * (MI / 32), MI,
@@ -61,7 +62,7 @@
                     const uint8_t* bp = model.cpu_slab.data() + L.cpu_exp_off + (uint64_t)cslot * model.exp_one_bytes;
                     const uint32_t* dq = (const uint32_t*)(bp + model.exp_off_dq);
                     const uint16_t* ds = (const uint16_t*)(bp + model.exp_off_ds);
-                    float dv = (use_vnni512_mi && m < (int)cold_hq512_b.size())
+                    float dv = (use_vnni512_mi && m < (int)cold_hq512_b.size() && MI <= (int)cold_hq512_b[m].size())
                         ? s4_row_dot_avx512_fast(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi,
                                                  cold_hq512_b[m].data(), cold_hs512_b[m].data(), cold_hb128_b[m].data(), MI)
                         : s4_row_dot_avx2_i8(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi,
@@ -105,7 +106,8 @@
         if (active_exps.empty()) return;
 
         // Quantize all B input vectors ONCE for AVX-512 VNNI (Zen 4) & AVX2 fallback
-        const bool use_vnni512 = runtime_has_avx512vnni() && ((H & 127) == 0);
+        static const bool force_moe_avx2 = (std::getenv("OROCHI_MOE_AVX2") != nullptr && std::atoi(std::getenv("OROCHI_MOE_AVX2")) != 0);
+        const bool use_vnni512 = !force_moe_avx2 && runtime_has_avx512vnni() && ((H & 127) == 0);
         const bool mi_batch_ok = ((MI & 127) == 0);
         const bool use_vnni512_mi = use_vnni512 && mi_batch_ok;
         const int nb_h = H >> 7;
