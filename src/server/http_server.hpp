@@ -88,6 +88,7 @@ struct HttpServerConfig {
     int gpu_idx = -1;
     bool ngram_spec = false;
     std::vector<std::string> lora_specs; // [v1.2-platform]
+    std::string mmproj_path;             // [v2.0-vision]
     int  mtp_draft_max = 2;              // [v1.2-mtp]
     bool no_mtp = false;                 // [v1.2-mtp]
 };
@@ -650,7 +651,9 @@ static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
     eng.free_buf(eng.b_idx_q); eng.free_buf(eng.b_idx_k); eng.free_buf(eng.b_idx_q_b); eng.free_buf(eng.b_idx_k_b);
     eng.free_buf(eng.b_idx_qrot); eng.free_buf(eng.b_idx_pool_acc); eng.free_buf(eng.b_idx_pool_acc_snap);
     eng.free_buf(eng.b_idx_k_save); eng.free_buf(eng.b_idx_pool_k); eng.free_buf(eng.b_idx_scores); eng.free_buf(eng.b_idx_sel);
+    eng.free_buf(eng.b_mrope_pos); // [v2.0-vision]
     eng.free_mtp_vulkan(); // [v1.2-mtp]
+    eng.free_vision_vulkan(); // [v2.0-vision]
     eng.model.ple_mmap.close();
 
     // 4. Destroy sync/command/device/instance
@@ -694,6 +697,7 @@ struct HealthSnapshot {
     bool decision_model = false;
     bool supports_muse_rs = false;
     bool supports_thinking = false;
+    bool vision = false; // [v2.0-vision]
     bool warm_cache = false;
     double vram_gib = 0.0;
     double vram_total_gib = 0.0;
@@ -839,6 +843,7 @@ static std::string format_health_json(const HealthSnapshot& hs, bool switching, 
        << ",\"decision_model\":" << (hs.decision_model ? "true" : "false")
        << ",\"supports_muse_rs\":" << (hs.supports_muse_rs ? "true" : "false")
        << ",\"supports_thinking\":" << (hs.supports_thinking ? "true" : "false")
+       << ",\"vision\":" << (hs.vision ? "true" : "false") // [v2.0-vision]
        << ",\"warm_cache\":" << (hs.warm_cache ? "true" : "false")
        << ",\"quant\":\"" << json_escape(hs.quant) << "\""
        << ",\"backend\":\"Vulkan 1.2 (0% CUDA, 0% Python)\""
@@ -943,6 +948,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             hs.decision_model = eng_ptr->model.cfg.is_decision_model;
             hs.supports_muse_rs = is_muse_template(*tok_ptr);
             hs.supports_thinking = eng_ptr->model.cfg.supports_thinking || hs.supports_muse_rs || (tok_ptr->token_to_id("<|turn>") >= 0);
+            hs.vision = eng_ptr->vision_active; // [v2.0-vision]
             hs.warm_cache = !current_canon.empty() && find_warm_cache(current_canon).warm;
             hs.vram_gib = eng_ptr->vram_used_gib;
             hs.vram_total_gib = (double)eng_ptr->total_vram_bytes / 1073741824.0;
@@ -1025,6 +1031,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         ne->requested_gpu_idx = cfg.gpu_idx;
         ne->ngram_spec_enabled = cfg.ngram_spec;
         ne->lora_specs = cfg.lora_specs;       // [v1.2-platform]
+        ne->mmproj_path = cfg.mmproj_path;     // [v2.0-vision]
         ne->mtp_draft_max = cfg.mtp_draft_max; // [v1.2-mtp]
         ne->mtp_disabled = cfg.no_mtp;         // [v1.2-mtp]
         if (!ne->load_model(spec, "", cfg.ctx, cfg.threads, cfg.use_cache)) {
@@ -1311,7 +1318,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                << "}},\"total_slots\":1,\"model_path\":\"" << json_escape(hs.id)
                << "\",\"model_alias\":\"" << json_escape(cfg.alias.empty() ? hs.model : cfg.alias)
                << "\",\"chat_template_caps\":{\"supports_thinking\":" << (hs.supports_thinking ? "true" : "false")
-               << ",\"supports_tools\":true},\"loras\":[";
+               << ",\"supports_tools\":true},\"vision\":" << (hs.vision ? "true" : "false") << ",\"loras\":["; // [v2.0-vision]
             for (size_t li = 0; li < hs.loras.size(); ++li) {
                 if (li > 0) os << ',';
                 os << '"' << json_escape(hs.loras[li]) << '"';
@@ -1605,6 +1612,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             }
 
             auto msgs = parse_messages(body_str);
+            std::vector<std::string> req_images; // [v2.0-vision]
+            parse_json_string_array_field(body_str, "images", req_images, 8);
             if (msgs.empty()) {
                 reply_http(400, "{\"error\":\"Missing or empty messages\"}");
                 continue;
@@ -1633,7 +1642,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 bg.cancel_req.store(false);
             }
 
-            bg_worker = std::thread([&, msgs, max_tok_req, has_max_tok, temp_req, has_temp, top_p_req, has_top_p, think, rs, jid]() {
+            bg_worker = std::thread([&, msgs, req_images, max_tok_req, has_max_tok, temp_req, has_temp, top_p_req, has_top_p, think, rs, jid]() {
                 (void)jid;
                 std::lock_guard<std::mutex> glk(gpu_mu);
                 if (!eng_ptr || !tok_ptr) {
@@ -1651,16 +1660,41 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 eng.samp_temp = (float)temp;
                 eng.samp_top_p = (float)(has_top_p ? std::max(0.01, std::min(1.0, top_p_req)) : def_tp);
 
-                std::vector<int> ids = build_prompt_ids_locked(msgs, think, rs);
+                const bool saved_mtp_bg = eng.mtp_active; // [v2.0-vision]
+                struct BgMtpGuard { bool& f; bool v; ~BgMtpGuard() { f = v; } } bg_mtp_guard{eng.mtp_active, saved_mtp_bg};
+                const bool has_mm = !req_images.empty();
+                std::vector<int> ids;
+                vision::MultimodalPromptPlan mm_plan;
+                if (has_mm) {
+                    if (!eng.vision_active) {
+                        std::lock_guard<std::mutex> lk(bg.state_mu);
+                        bg.phase = "error"; bg.error = "Vision encoder not loaded (--mmproj required)"; return;
+                    }
+                    std::vector<vision::EncodedImage> enc_imgs;
+                    for (const auto& uri : req_images) {
+                        vision::EncodedImage ei;
+                        std::string verr;
+                        if (!eng.encode_image_uri(uri, ei, verr)) {
+                            std::lock_guard<std::mutex> lk(bg.state_mu);
+                            bg.phase = "error"; bg.error = verr; return;
+                        }
+                        enc_imgs.push_back(std::move(ei));
+                    }
+                    std::string chat_txt = format_chat_msgs(tok, eng.model.cfg, msgs, think, rs);
+                    mm_plan = vision::build_multimodal_prompt_plan(tok, eng.model.cfg, chat_txt, enc_imgs, eng.model.cfg.hidden_size);
+                    ids = mm_plan.tok_ids;
+                } else {
+                    ids = build_prompt_ids_locked(msgs, think, rs);
+                }
                 if (ids.empty()) {
                     std::lock_guard<std::mutex> lk(bg.state_mu);
                     bg.phase = "error"; bg.error = "Prompt tokenized to 0 tokens"; return;
                 }
-                if ((int)ids.size() >= eng.max_ctx - 128) {
+                if (!has_mm && (int)ids.size() >= eng.max_ctx - 128) {
                     int drop = (int)ids.size() - std::max(64, eng.max_ctx - 512);
                     if (drop > 0 && drop < (int)ids.size()) ids.erase(ids.begin(), ids.begin() + drop);
                 }
-                size_t pf_start = eng.match_prefix(ids);
+                size_t pf_start = has_mm ? 0 : eng.match_prefix(ids);
                 if (pf_start == 0) eng.reset();
                 else printf("[OROCHI PREFIX CACHE HIT] Reused %zu/%zu cached KV+DeltaNet tokens (0s re-prefill!)\n", pf_start, ids.size());
                 fflush(stdout);
@@ -1673,12 +1707,28 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 }
                 auto t_pf0 = std::chrono::steady_clock::now();
                 size_t pf_new = (ids.size() > pf_start + 1) ? (ids.size() - 1 - pf_start) : 0;
-                bool do_probe = (eng.dual_brain_active && !eng.gpu_s2_active && !eng.pcie_cold_active && pf_new >= 64 && (!eng.prompt_recycled_once || pf_start == 0));
+                bool do_probe = (!has_mm && eng.dual_brain_active && !eng.gpu_s2_active && !eng.pcie_cold_active && pf_new >= 64 && (!eng.prompt_recycled_once || pf_start == 0));
                 int p_target = (pf_new >= 256) ? 24 : 12;
                 if (const char* pt = std::getenv("OROCHI_PROBE_TOKS")) p_target = std::max(4, std::atoi(pt));
                 size_t p_stride = do_probe ? std::max<size_t>(1, pf_new / (size_t)p_target) : 1;
                 if (do_probe) eng.begin_prompt_probe();
-                if (eng.dual_brain_active || eng.all_gpu_batch_active || eng.model.cfg.is_moe) {
+                if (has_mm) { // [v2.0-vision]
+                    eng.mrope_pos_delta = mm_plan.mrope_pos_delta;
+                    eng.mtp_active = false;
+                    size_t pf_end = ids.size() - 1;
+                    size_t i = 0;
+                    int bs_cap = eng.model.cfg.is_moe ? std::max(1, eng.moe_prefill_b) : 1;
+                    while (i < pf_end && !bg.cancel_req.load()) {
+                        int bs = (int)std::min<size_t>((size_t)bs_cap, pf_end - i);
+                        eng.prefill_multimodal_embeddings(&ids[i], mm_plan.img_embd_flat.data(),
+                                                          &mm_plan.embd_slot[i], &mm_plan.mrope[i], bs, (int)i, true);
+                        i += (size_t)bs;
+                        double pf_sec = std::max(1e-4, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count());
+                        std::lock_guard<std::mutex> lk(bg.state_mu);
+                        bg.pf_done = (int)i; bg.pf_ms = pf_sec * 1000.0; bg.pf_tps = (double)i / pf_sec;
+                        bg.sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+                    }
+                } else if (eng.dual_brain_active || eng.all_gpu_batch_active || eng.model.cfg.is_moe) {
                     size_t pf_end = ids.size() - 1;
                     size_t batch_end = eng.kv_vault.active
                         ? ((pf_end > pf_start + 64) ? (pf_end - 64) : (eng.kv_vault.has_vault_pages() ? pf_start : pf_end))
@@ -1861,7 +1911,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         bg.phase = bg.cancel_req.load() ? "stopped" : "done";
                         bg.sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
                     }
-                    if (!bg.cancel_req.load() && !final_gen.empty()) {
+                    if (!bg.cancel_req.load() && !final_gen.empty() && !has_mm) {
                         cached_msgs = msgs;
                         cached_msgs.push_back({"assistant", final_gen});
                         cached_tok_ids = eng.kv_tok_ids;
@@ -1908,6 +1958,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
 
             // Parse prompt / messages + tools + options (supporting both OpenAI & Ollama schemas)
             std::vector<std::pair<std::string, std::string>> msgs;
+            std::vector<std::string> mm_image_uris; // [v2.0-vision]
             std::string raw_prompt;
             bool is_raw_mode = is_oai_comp;
             std::vector<std::string> stop_seqs;
@@ -1972,7 +2023,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     inject_tools_system_prompt(msgs, tools_raw, tool_choice_raw);
                 }
             } else {
-                msgs = parse_messages(body);
+                msgs = vision::parse_multimodal_messages(body, mm_image_uris); // [v2.0-vision]
                 if (msgs.empty()) {
                     std::string prompt;
                     if (!parse_json_string_field(body, "prompt", prompt)) {
@@ -2001,13 +2052,40 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             eng.samp_temp = (float)(has_temp ? std::max(0.0, std::min(2.5, temp_req)) : 0.2);
             eng.samp_top_p = (float)(has_top_p ? std::max(0.01, std::min(1.0, top_p_req)) : def_tp);
 
-            std::vector<int> ids = is_raw_mode ? tok.encode(raw_prompt) : build_prompt_ids_locked(msgs, think, rs);
+            const bool has_mm_oai = !mm_image_uris.empty(); // [v2.0-vision]
+            const bool saved_mtp_oai = eng.mtp_active;      // [v2.0-vision]
+            struct MtpGuard { bool& f; bool v; ~MtpGuard() { f = v; } } mtp_guard{eng.mtp_active, saved_mtp_oai};
+            vision::MultimodalPromptPlan mm_plan_oai;
+            std::vector<int> ids;
+            if (has_mm_oai) {
+                if (!eng.vision_active) {
+                    reply_http(400, "{\"error\":{\"message\":\"Vision encoder not loaded (--mmproj required)\",\"type\":\"invalid_request_error\"}}");
+                    continue;
+                }
+                std::vector<vision::EncodedImage> enc_imgs;
+                std::string verr;
+                bool mm_ok = true;
+                for (const auto& uri : mm_image_uris) {
+                    vision::EncodedImage ei;
+                    if (!eng.encode_image_uri(uri, ei, verr)) { mm_ok = false; break; }
+                    enc_imgs.push_back(std::move(ei));
+                }
+                if (!mm_ok) {
+                    reply_http(400, "{\"error\":{\"message\":\"" + json_escape(verr) + "\",\"type\":\"invalid_request_error\"}}");
+                    continue;
+                }
+                std::string chat_txt = format_chat_msgs(tok, eng.model.cfg, msgs, think, rs);
+                mm_plan_oai = vision::build_multimodal_prompt_plan(tok, eng.model.cfg, chat_txt, enc_imgs, eng.model.cfg.hidden_size);
+                ids = mm_plan_oai.tok_ids;
+            } else {
+                ids = is_raw_mode ? tok.encode(raw_prompt) : build_prompt_ids_locked(msgs, think, rs);
+            }
             if (ids.empty()) { reply_http(400, "{\"error\":\"Prompt tokenized to 0 tokens\"}"); continue; }
-            if ((int)ids.size() >= eng.max_ctx - 64) {
+            if (!has_mm_oai && (int)ids.size() >= eng.max_ctx - 64) {
                 int drop = (int)ids.size() - std::max(64, eng.max_ctx - 256);
                 if (drop > 0 && drop < (int)ids.size()) ids.erase(ids.begin(), ids.begin() + drop);
             }
-            size_t pf_start = eng.match_prefix(ids);
+            size_t pf_start = has_mm_oai ? 0 : eng.match_prefix(ids);
             if (pf_start == 0) eng.reset();
             else printf("[OROCHI PREFIX CACHE HIT] Reused %zu/%zu cached KV+DeltaNet tokens (0s re-prefill!)\n", pf_start, ids.size());
             fflush(stdout);
@@ -2015,6 +2093,22 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             auto prefill_prompt = [&](oro_sock_t sock, const std::vector<int>& tok_ids, size_t start_pos, bool& cancelled) {
                 cancelled = false;
                 eng.cancel_requested.store(false, std::memory_order_relaxed);
+                if (has_mm_oai) { // [v2.0-vision]
+                    eng.mrope_pos_delta = mm_plan_oai.mrope_pos_delta;
+                    eng.mtp_active = false;
+                    size_t pf_end = tok_ids.size() - 1;
+                    size_t i = 0;
+                    int bs_cap = eng.model.cfg.is_moe ? std::max(1, eng.moe_prefill_b) : 1;
+                    while (i < pf_end) {
+                        if (oro_client_disconnected(sock)) { cancelled = true; break; }
+                        int bs = (int)std::min<size_t>((size_t)bs_cap, pf_end - i);
+                        eng.prefill_multimodal_embeddings(&tok_ids[i], mm_plan_oai.img_embd_flat.data(),
+                                                          &mm_plan_oai.embd_slot[i], &mm_plan_oai.mrope[i], bs, (int)i, true);
+                        i += (size_t)bs;
+                    }
+                    if (cancelled) { eng.reset(); cached_msgs.clear(); cached_tok_ids.clear(); cached_rs = -1; }
+                    return;
+                }
                 size_t pf_new = (tok_ids.size() > start_pos + 1) ? (tok_ids.size() - 1 - start_pos) : 0;
                 bool do_probe = (eng.dual_brain_active && !eng.gpu_s2_active && !eng.pcie_cold_active && pf_new >= 64 && (!eng.prompt_recycled_once || start_pos == 0));
                 int p_target = (pf_new >= 256) ? 24 : 12;
@@ -2287,7 +2381,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     send_all(cli, fin_s.data(), fin_s.size());
                 }
                 oro_close_sock(cli);
-                if (alive && !is_raw_mode && !final_raw.empty()) {
+                if (alive && !is_raw_mode && !final_raw.empty() && !has_mm_oai) { // [v2.0-vision]
                     cached_msgs = msgs; cached_msgs.push_back({"assistant", final_raw});
                     cached_tok_ids = eng.kv_tok_ids; cached_think = think; cached_rs = rs;
                 } else {
@@ -2446,7 +2540,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                        ",\"finish_reason\":\"" + freason + "\"}]" + meta;
             }
             reply_http(200, resp);
-            if (!is_raw_mode && !raw_acc.empty()) {
+            if (!is_raw_mode && !raw_acc.empty() && !has_mm_oai) { // [v2.0-vision]
                 cached_msgs = msgs; cached_msgs.push_back({"assistant", raw_acc});
                 cached_tok_ids = eng.kv_tok_ids; cached_think = think; cached_rs = rs;
             } else {

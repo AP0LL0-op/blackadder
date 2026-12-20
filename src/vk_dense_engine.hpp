@@ -18,6 +18,7 @@
 #include "engine/cpu_pool.hpp"
 #include "engine/simd_kernels.hpp"
 #include "engine/kv_vault.hpp"
+#include "vision_encoder.hpp" // [v2.0-vision]
 
 namespace orochi {
 
@@ -80,6 +81,15 @@ public:
     inline bool valid_s4_slab(int sid) const noexcept { return sid >= 0 && sid < n_s4_slabs; }
     std::vector<std::string> lora_specs; // [v1.2-platform] Repeatable --lora path[:scale]
     std::string lora_summary;            // [v1.2-platform] Display summary for banner & /props
+    std::string mmproj_path;             // [v2.0-vision] Optional --mmproj GGUF path
+    bool vision_active = false;          // [v2.0-vision]
+    int32_t mrope_pos_delta = 0;         // [v2.0-vision] post-image RoPE position delta
+    uint32_t vision_pos_emb_misc_off = 0;// [v2.0-vision]
+    vision::MmprojPackedWeights vision_w;// [v2.0-vision]
+    VkBuf b_mrope_pos{};                 // [v2.0-vision] binding 9 of attn_gqa_prefill
+    VkBuf b_vit_s8{}, b_vit_misc{}, b_vit_x{}, b_vit_xn{}, b_vit_ffn{}, b_vit_xq{}, b_vit_xs{}, b_vit_pos{}, b_vit_rb{}; // [v2.0-vision]
+    VkPipe p_vit_patch{}, p_vit_ln_x{}, p_vit_ln_post{}, p_vit_bias_ffn{}, p_vit_bias_res_x{}, p_vit_bias_res_xn{}, p_vit_bias_out{}, p_vit_rope{}, p_vit_attn{}; // [v2.0-vision]
+    VkPipe p_vit_qx_xn{}, p_vit_qx_ffn{}, p_vit_s8i_ffn{}, p_vit_s8i_out_ffn{}, p_vit_s8i_out_xn{}, p_vit_s8b_ffn{}, p_vit_s8b_out_ffn{}, p_vit_s8b_out_xn{}; // [v2.0-vision]
     VkBuf b_slab_s2, b_slab_s8{}, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;
     VkBuf b_x, b_xn, b_q, b_k, b_v, b_qrot, b_qkv, b_qkv_act, b_z;
     VkBuf b_aout, b_sub, b_gate, b_up, b_h, b_io, b_rb, b_simhash, b_attn_split;
@@ -377,6 +387,7 @@ public:
     #include "engine/forward_step.inc"
     #include "engine/forward_batch.inc"
     #include "engine/qwen4_mtp.inc" // [v1.2-mtp]
+    #include "engine/vision_mmproj.inc" // [v2.0-vision]
     #include "engine/bidir_encoder.inc"
 };
 

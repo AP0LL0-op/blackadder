@@ -46,6 +46,7 @@ layout(push_constant) uniform PC {
     float eps;
     float rope_theta;
     float inv_sqrt_d;
+    int   mrope_delta; // [v2.0-vision]
 } pc;
 
 shared float s_buf[256];
@@ -92,7 +93,7 @@ void main() {
                 float inv_r = inversesqrt(ss / float(D) + pc.eps);
                 if (tid < D) s_buf[tid] = mv * inv_r * misc[pc.k_norm_off + tid];
                 barrier();
-                float block_pos = float(p * pc.kpool);
+                float block_pos = float(int(p * pc.kpool) + pc.mrope_delta); // [v2.0-vision]
                 float rv = 0.0;
                 if (tid < D) {
                     rv = s_buf[tid];
@@ -128,7 +129,7 @@ void main() {
         barrier();
         if (tid < D) {
             float rv = s_buf[tid];
-            float p_f = float(pc.pos0);
+            float p_f = float(int(pc.pos0) + pc.mrope_delta); // [v2.0-vision]
             if (tid < half_r) {
                 float ang = p_f * pow(pc.rope_theta, -float(2u * tid) / float(pc.rot_dim));
                 rv = s_buf[tid] * cos(ang) - s_buf[tid + half_r] * sin(ang);
