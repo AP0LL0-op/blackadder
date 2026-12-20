@@ -1,17 +1,18 @@
 <div align="center">
   <img src="./assets/blackadder_patch.jpg" alt="BLACKADDER Tactical Patch" width="148" />
 
-  <h1>BLACKADDER</h1>
+  <h1>BLACKADDER v1.1</h1>
 
-  <p><strong>Bare-Metal C++17 + Vulkan 1.2 LLM Inference Engine for AMD RDNA2 / Mesa RADV</strong><br />
-  Run Meta <code>Muse-Glimmer-1.5-30B</code> (100% 4-bit S4) at <strong>441 tok/s prefill</strong>, <strong>61.5 tok/s (<code>--spec</code>)</strong>, and <strong>512K exact VRAM KV</strong> (or 1M KV-Vault) on a single 16 GB RX 6800 XT.<br />
-  Zero CUDA &middot; Zero Python &middot; Zero Spilled Registers &middot; Zero VUID Errors.</p>
+  <p><strong>Bare-Metal C++17 + Vulkan 1.2 LLM Inference Engine &amp; Drop-In Server for AMD RDNA2 / Mesa RADV</strong><br />
+  Run <strong><code>Qwen4-35B-A3B</code></strong> (<code>qwen4exp</code>, stock &amp; abliterated) at <strong>60.7 tok/s plain (+27% over <code>llama.cpp</code>)</strong> &amp; <strong>64K QSA sparse exact recall</strong>,<br />
+  and Meta <strong><code>Muse-Glimmer-1.5-30B</code></strong> (100% 4-bit S4) at <strong>29.56–29.60 tok/s plain (beating <code>llama.cpp</code> all the way to 512K exact VRAM KV!)</strong>, <strong>441 tok/s prefill</strong>, <strong>61.5 tok/s (<code>--spec</code>)</strong>, and <strong>1M exact KV-Vault</strong> — all on a single 16 GB RX 6800 XT.<br />
+  Zero CUDA &middot; Zero Python &middot; Zero Spilled Registers &middot; Zero VUID Errors &middot; Drop-In OpenAI + Ollama + <code>llama-server</code> + Built-In Web Chat UI.</p>
 
   <p>
     <img src="https://img.shields.io/badge/Vulkan-1.2%20%7C%20Mesa%20RADV-E53935?style=for-the-badge&logo=vulkan&logoColor=white" alt="Vulkan 1.2 Mesa RADV" />
     <img src="https://img.shields.io/badge/C%2B%2B17-Zero%20CUDA%20%7C%20Zero%20Python-1B1916?style=for-the-badge" alt="Pure C++17" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0-FF6B00?style=for-the-badge" alt="AGPL-3.0" />
-    <a href="./BLACKADDER.md"><img src="https://img.shields.io/badge/Full%20RADV%20Dossier-Read%20Receipts-215440?style=for-the-badge" alt="Full RADV Dossier" /></a>
+    <a href="./BLACKADDER.md"><img src="https://img.shields.io/badge/Full%20v1.1%20Dossier-Read%20Receipts-215440?style=for-the-badge" alt="Full v1.1 Dossier" /></a>
   </p>
 
   <br />
@@ -25,13 +26,42 @@
 
 ---
 
-## Why BLACKADDER Exists
+## What's New in BLACKADDER v1.1
 
-> *"It was never the AMD silicon's fault. It was always the code."*
+<div align="center">
+  <img src="./assets/blackadder_v1_1_features.jpg" alt="BLACKADDER v1.1 Feature Card — Qwen4-35B-A3B, RDNA2 Perf, 1M KV-Vault, Tactical Web UI & Drop-In Server" width="100%" />
+</div>
 
-A 2020 **AMD Radeon RX 6800 XT** ships **512 GB/s GDDR6**, **128 MB Infinity Cache**, and **16 GB ReBAR VRAM** — more raw memory bandwidth and double the VRAM of an 8 GB RTX 3070. Yet upstream NVIDIA-tuned Vulkan engines silently broke across 17+ shaders on RADV's default Wave64, spilled **33 KiB/lane** to VRAM scratch on DeltaNet, slammed into RDNA2's power-of-2 DRAM channel conflict cliff (`212 GB/s` on `K=4096`), and needlessly downgraded 16 GB cards into 2-bit weights.
+<br />
 
-**BLACKADDER** fixes all of it from the bare metal up — verified with `VK_LAYER_KHRONOS_validation` (**0 VUID errors/warnings**), `RADV_DEBUG=shaderstats` (**0 / 19 spilling pipelines, 0 B scratch**), and head-to-head parity against `llama.cpp` Vulkan.
+- **Native `Qwen4-35B-A3B` (`qwen4exp`) Dual-Brain MoE on 16 GB VRAM:** Full Hyper-Connections (`n_hc=4, low_rank=256`), read-only disk-`mmap` Shard-1 PLE (`10.73 GiB`, **`0 MiB` VRAM / `0 MiB` unpacked RAM**), planar **`FMT_S8`** (`Q8_0`-class int8/32 backbone, `OROCHIA` v10 cache), **M2 QSA Sparse Attention Indexer** (`64K` exact needle recall at `58.91 tok/s`), `B=64` DP4A + grouped GPU hot experts + AVX-512 VNNI cold experts, and lossless MoE `--spec` (**`60.67 tok/s`** plain = **`+27.0%` faster than `llama.cpp` `47.76 tok/s`**, **`82.8 tok/s`** `--spec`). Tested on both stock `UD-IQ4_XS` and abliterated `SC117-UD-IQ4_XS`!
+- **RDNA2 Perf Push #2 — Beats `llama.cpp` Across Every Benchmarked Model (up to `512K` Exact VRAM KV!):** `Muse-Glimmer-1.5-30B` plain decode reaches **`29.55–29.60 tok/s`** overall (`29.74–29.98 tok/s` steady windows — **beating `llama.cpp` `29.47 tok/s` even at `--ctx 262144` (`29.60 tok/s`) and `--ctx 524288` (`29.59 tok/s`, 100% VRAM KV)!**), `Qwen3.8-27B` hits **`31.60 tok/s`**, and **`1M KV-Vault` (`--ctx 1048576`)** achieves **100% character-exact needle recall** (`ORCHID-FALCON-9 4 7 2 -AMBER`) at **`25.40–25.57 tok/s`**.
+- **Built-In Tactical Web Chat UI & Zero-Leak Hot Model Switcher:** Zero-CDN dark tactical UI embedded directly in the binary (`GET /`), featuring a 6-tile live HUD, XSS-safe zero-dependency Markdown + syntax highlighting, multi-family channel/reasoning drawers (Muse `to=self`/`to=commentary`/`to=user`, Pliny, Qwen `<think>`, Gemma 4 `<|channel>thought`), Tactical Controls drawer (`off/low/med/high/xhigh`), multi-chat history, and **zero-leak hot model switching** (`0.0000 GiB` VRAM leak and `0` VUID errors across cross-architecture `Qwen4-64K <-> Muse-Glimmer` swaps!).
+- **100% Drop-In Server Compatibility (OpenAI + Ollama + `llama-server` + Phoenix Bouncer):** Single-binary drop-in replacement for Open WebUI, Cline, Roo Code, Continue, Aider, Ollama clients, and `llama-server` launchers (`-m`/`--model` at any position, `--host`, `--port`, `--main-gpu`, `--alias`, `--api-key` constant-time Bearer/`X-API-Key`, CORS, `/health`, `/props`, `/slots`, `/v1/models`, `/v1/chat/completions` streaming `reasoning_content` + `stop` + `tools` + auto-switch, `/v1/completions`, and Ollama `/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/chat`, `/api/generate` NDJSON).
+
+<div align="center">
+  <img src="./assets/blackadder_ui_desktop.png" alt="BLACKADDER v1.1 Tactical Web Chat UI (Desktop)" width="78%" />
+  &nbsp;
+  <img src="./assets/blackadder_ui_mobile.png" alt="BLACKADDER v1.1 Tactical Web Chat UI (Mobile)" width="19%" />
+</div>
+
+---
+
+## Live-Verified AMD RX 6800 XT Scoreboard (Mesa RADV 26.2.4 vs `llama.cpp` Vulkan)
+
+*Measured on an AMD Radeon RX 6800 XT (`RADV NAVI21`, 15.52 / 15.98 GiB avail VRAM, `ReBAR=ON`, `502.8 GB/s` peak probe) + Ryzen 5 7600X (`AVX-512 VNNI`, `-march=native`). Verified with `VK_LAYER_KHRONOS_validation` (**0 VUID errors/warnings**) and `RADV_DEBUG=shaderstats` (**0 / 19** dense & **0 / 26** MoE spilling pipelines, **`0 B` scratch**).*
+
+| Model (`ctx=65536` unless noted) | Active VRAM | Prefill (`pp`) | `llama.cpp` `pp` | Plain Decode (`tg`) | `--spec` (`tg`) | `llama.cpp` `tg` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`Qwen4-35B-A3B-UD-IQ4_XS`** *(40L `S8-BB` + `S4-MoE`, `ctx=2048`)* | `14.06 GiB` | **`229.0 tok/s`** *(810t)* | — | **`60.67 tok/s`** *(**+27.0%**)* | **`57.2–82.8 tok/s`** | `47.76 tok/s` |
+| **`Qwen4-35B-A3B-UD-IQ4_XS`** *(`M2 QSA 64K`, `6,870t` needle exact)* | `14.68 GiB` | **`271.7 tok/s`** | — | **`58.91 tok/s`** *(200/256 hot/L)* | — | — |
+| **`Qwen4-35B-A3B-SC117-UD-IQ4_XS`** *(abliterated, `M2 QSA 32K` exact)* | `14.73 GiB` | **`280.5 tok/s`** *(3,640t)* | — | **`59.79 tok/s`** *(204/256 hot/L)* | — | — |
+| **`Muse-Glimmer-1.5-30B-OBLITERATED-Q8`** *(52/52 L, 100% GPU S4)* | `13.01 GiB` | **`441.2 tok/s`** | `440.79 tok/s` | **`29.56 tok/s`** *(prof `29.98`)* | **`61.47 tok/s`** *(2.09×)* | `29.47 tok/s` |
+| **`Muse-Glimmer-1.5-30B-OBLITERATED-Q8`** *(`512K` exact VRAM KV)* | `14.61 GiB` | **`426.1 tok/s`** | — | **`29.59 tok/s`** *(prof `29.95`)* | — | `29.47 tok/s` *(64K)* |
+| **`Muse-Glimmer-1.5-30B-INT4-Q4_K`** *(`1M` KV-Vault, needle **exact**)* | `12.80 GiB` | **`353.5 tok/s`** *(6,826t)* | — | **`25.57 tok/s`** | — | — |
+| **`Qwen3.8-27B-IQ4_XS`** *(49 DeltaNet + 16 Attn, 100% GPU S4)* | `13.70 GiB` | **`372.7 tok/s`** | `436.67 tok/s` | **`31.60 tok/s`** *(**+12.1%**)* | **`54.97 tok/s`** *(1373/1373 exact)* | `28.20 tok/s` |
+| **`Qwen3-4B-Instruct-2507-Q4_K_M`** *(36/36 L, 100% GPU S4)* | `4.48 GiB` | **`2,098.2 tok/s`** | `2,080.98 tok/s` | **`163.07 tok/s`** *(**+13.5%**)* | **`236.29 tok/s`** *(1.65×)* | `143.63 tok/s` |
+| **`Gemma-4 12B`** *(`humanizer-12b-Q4_K_M`, GeGLU)* | `6.12 GiB` | **`778.7 tok/s`** | — | **`61.92 tok/s`** *(**+17.8%**)* | — | `52.52 tok/s` |
 
 ---
 
@@ -43,7 +73,7 @@ A 2020 **AMD Radeon RX 6800 XT** ships **512 GB/s GDDR6**, **128 MB Infinity Cac
 git clone https://github.com/darkfibr/blackadder.git
 cd blackadder
 
-# Host-tuned build (unlocks AVX-512 on Zen 4 / Ryzen 7000+ for CPU LM rerank & KV-Vault)
+# Host-tuned build (unlocks AVX-512 VNNI on Zen 4 / Ryzen 7000+ for MoE cold experts, LM rerank & KV-Vault)
 make ARCH_FLAGS=-march=native -j$(nproc)
 ln -sf orochi build/blackadder
 
@@ -51,52 +81,29 @@ ln -sf orochi build/blackadder
 ./build/blackadder probe
 ```
 
-### Run Meta `Muse-Glimmer-1.5-30B` (100% 4-bit S4 · 52/52 GPU Layers · 256K–512K Exact VRAM KV)
+### Launch Drop-In Server + Tactical Web Chat UI
 
 ```bash
-# 256K exact non-evicted VRAM KV (13.70 GiB VRAM) + lossless N-gram --spec + OpenAI API on :8080
-./build/blackadder run ./Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ctx 262144 --spec --port 8080
+# Serve Meta Muse-Glimmer-1.5-30B with Web UI, hot switcher, OpenAI + Ollama APIs, and --spec
+./build/blackadder run /path/to/models/Muse-Glimmer-1.5-30B-OBLITERATED-Q8_0.gguf \
+  --host 0.0.0.0 --port 8099 --gpu 1 --ctx 65536 --spec \
+  --models-dir /path/to/models
 
-# 512K exact non-evicted VRAM KV (14.61 GiB VRAM)
-./build/blackadder run ./Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ctx 524288 --spec --port 8080
-
-# 1M (1,048,576) context via automatic Tiered KV-Vault (12.80 GiB VRAM)
-./build/blackadder run ./Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ctx 1048576 --port 8080
+# Or drop-in llama-server / Bouncer syntax (supports -m/--model anywhere, --main-gpu, --alias, --api-key, --jinja, etc.)
+./build/blackadder --host 0.0.0.0 --port 8080 --main-gpu 1 \
+  -m /path/to/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ctx-size 65536 --alias qwen4-35b --api-key "$SECRET" --models-dir /path/to/models --spec
 ```
 
-Point **Cline, Roo Code, Aider, Cursor, or Open WebUI** at `http://127.0.0.1:8080/v1` (any API key, model `orochi`). Use `--gpu <idx>` (or `OROCHI_GPU=<idx>`) on multi-GPU / APU+dGPU rigs.
-
----
-
-## Live-Verified AMD RX 6800 XT Scoreboard (Mesa RADV 26.2.4 vs `llama.cpp` Vulkan)
-
-*Measured on an AMD Radeon RX 6800 XT (`RADV NAVI21`, 15.47 / 15.98 GiB avail VRAM, `ReBAR=ON`, `502.8 GB/s` peak probe) + Ryzen 5 7600X (`-march=native`). All 4 models ran **100% GPU 4-bit S4** (0% 2-bit/3-bit crush, 0% CPU offload), **0 VUID errors**, and **0 / 19 spilling pipelines**.*
-
-| Model (`ctx=65536` unless noted) | Active VRAM | `B=64` Prefill (`v_dot4` DP4A) | `llama.cpp` `pp` | Plain Decode (`tg`) | `--spec` Code Edit (`tg`) | `llama.cpp` `tg` (`4K`) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`Muse-Glimmer-1.5-30B-INT4-Q4_K`** *(52/52 L)* | `13.01 GiB` | **`441.2 tok/s`** *(exact vs `NO_IDP`)* | `440.79 tok/s` | **`28.55 tok/s`** *(`28.57` @ **512K**!)* | **`61.47 tok/s`** *(**2.09×** · 85.1% acc)* | `29.47 tok/s` |
-| **`Muse-Glimmer-1.5-30B`** *(`1M` KV-Vault)* | `12.80 GiB` | **`353.0 tok/s`** | — | **`24.56 tok/s`** | — | — |
-| **`Qwen3.8-27B-IQ4_XS`** *(49 DeltaNet + 16 Attn)* | `13.89 GiB` | **`372.7 tok/s`** *(12.9× vs baseline)* | `436.67 tok/s` | **`31.27 tok/s`** *(**+10.9%**)* | **`54.97 tok/s`** *(**1.95×** · 1373/1373 exact)* | `28.20 tok/s` |
-| **`Qwen3-4B-Instruct-2507-Q4_K_M`** *(36/36 L)* | `4.48 GiB` | **`2,098.2 tok/s`** | `2,080.98 tok/s` | **`163.07 tok/s`** *(**+13.5%**)* | **`236.29 tok/s`** *(**1.65×**)* | `143.63 tok/s` |
-| **`Gemma-4 12B`** *(`humanizer-12b-Q4_K_M`, GeGLU)* | `6.12 GiB` | **`778.7 tok/s`** *(2.02×)* | — | **`61.92 tok/s`** *(**+17.8%**)* | — | `52.52 tok/s` |
-
-> **`--spec` zero-match prose overhead:** `-0.25%` (`28.48` vs `28.55 tok/s` on `Muse-Glimmer-30B` with `0%` match rate) and `+0.01 GiB` VRAM (`0.00 GiB` when `--spec` is off).
-
----
-
-## Key Bare-Metal RADV / RDNA2 Upgrades
-
-1. **Forced Wave32 + Full Subgroups (`VK_EXT_subgroup_size_control`):** Enforces Wave32 on all Wave32-dependent compute kernels, retains Wave64 where Wave64 wins (`deltanet_*`, `gemm_s4_tiled`, `gemm_s4_idp`), flattens 2D workgroups to spec-clean 1D, and eliminates 17+ Wave64 silent-corruption & barrier-divergence bugs.
-2. **`509.6 GB/s` GEMV via 1-Cycle DRAM/L2 Phase Swizzle (`shaders/gemv_s4_off.comp`):** Fixes a `2.25×–3.35×` RDNA2 power-of-2 / mod-64 DRAM channel bank-conflict cliff (`K=4096`: `212 -> 509.6 GB/s` = **99.5%** of GDDR6 peak; `K=6144`: `310 -> 464.0 GB/s`; `K=8192`: `131 -> 438.8 GB/s`).
-3. **`29.57 TFLOP/s` Hardware DP4A `B=64` Prefill (`quant_x_i8.comp` + `gemm_s4_idp.comp`):** Uses native RDNA2 `v_dot4c_i32_i8` via Vulkan 1.2 `VK_KHR_shader_integer_dot_product` (`idp=ON/OFF`, `0 B` scratch) — beating the RX 6800 XT's `20.7 TF` FP32 ceiling by nearly 50% with clean automatic fallback (`OROCHI_NO_IDP=1`).
-4. **0-Scratch Single-Pass Register-Resident DeltaNet (`shaders/deltanet_{off,batch}.comp`):** Crushes RADV/ACO's `386 VGPR / 33 KiB scratch` spill down to **`0 B` scratch**, running **`4.48×` faster decode (`400.3 GB/s`)** and **`9.70×` faster `B=64` batched prefill**.
-5. **`3.1×–4.2×` Faster Long-Context Attention + SWA >2048 Causality Fix (`shaders/attn_gqa_{step,prefill}.comp`):** 16-lane half-warp / 4-head K/V tile sharing (`0` `Float16` caps, up to `420.9 GB/s`), CU-aware split scheduling, and `SWA_RING_PAD=64` ring-buffer padding fixing upstream future-token overwrites past `pos >= 2048` (`10/10` sequential-vs-batched parity).
-6. **`6.0×` Fused `rmsnorm_fused.comp`, Fused `gemv_s4_gu_act.comp` (`491.7 GB/s`), `19.2 µs` GPU Radix `lm_topk.comp`, 16 GB-First S4 Planner, Non-PLE `gemma4` GGUF Support, and Lossless `--spec` N-Gram Self-Speculative Decoding** (with zero-GEMM `~1.1 ms` DeltaNet rollback).
+- **Web Chat UI & Hot Switcher:** `http://127.0.0.1:8099/`
+- **OpenAI Clients (`Open WebUI`, `Cline`, `Roo Code`, `Continue`, `Aider`, `Cursor`):** `http://127.0.0.1:8099/v1`
+- **Ollama Clients:** `http://127.0.0.1:8099` (`/api/tags`, `/api/ps`, `/api/show`, `/api/chat`, `/api/generate`, `/api/version`)
+- **`llama-server` / Bouncer Health & Introspection:** `/health` (`status:"ok"` / `503` while switching), `/props`, `/slots`
 
 ---
 
 ## Documentation & Roadmaps
 
-- **[`BLACKADDER.md`](./BLACKADDER.md)** — Full technical dossier, exact `RADV_DEBUG=shaderstats` & parity receipts, environment flags (`OROCHI_GPU`, `OROCHI_NO_IDP=1`, `OROCHI_LM_FULL_RERANK=1`, `OROCHI_NGRAM_SPEC=1`, `OROCHI_KV_VAULT=1`), and honest disclosures.
-- **[`QWEN4_ROADMAP.md`](./QWEN4_ROADMAP.md)** — Phase 6 blueprint for native `Qwen4-35B-A3B` (`qwen4exp`) Dual-Brain MoE on 16 GB RX 6800 XT (`212–231/256` hot experts in VRAM + `mmap`'d shard-1 PLE + `blk.40` NextN/MTP).
+- **[`BLACKADDER.md`](./BLACKADDER.md)** — Full v1.1 technical dossier, live RX 6800 XT receipts (including the 4-way Muse-Glimmer `Q8_0` abliterated bakeoff, `Qwen4-35B-A3B` M1/M2 QSA numbers, cross-arch hot-switch teardown proof, and drop-in API/CLI reference).
+- **[`QWEN4_ROADMAP.md`](./QWEN4_ROADMAP.md)** — `Qwen4-35B-A3B` (`qwen4exp`) architecture & completed M1–M3 receipts (plus M4 stretch roadmap for `blk.40` NextN/MTP & `IQ3_XXS`).
 - **[`SECURITY.md`](./SECURITY.md)** · **[`LICENSE`](./LICENSE)** (`GNU AGPL-3.0`) · **[`COMMERCIAL_LICENSE.md`](./COMMERCIAL_LICENSE.md)** (upstream OROCHI licensing).

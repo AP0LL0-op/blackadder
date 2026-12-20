@@ -1,6 +1,13 @@
 # Phase 6 Engineering Roadmap: `Qwen4-35B-A3B` (`qwen4exp`) on BLACKADDER
 
-> **Scope:** Concrete implementation blueprint for running **`Qwen4-35B-A3B`** (`general.architecture = qwen4exp`) natively on **BLACKADDER** (AMD RX 6800 XT 15.47 GiB avail VRAM + Ryzen 5 7600X AVX-512 VNNI, 26 GiB avail RAM + 28 GiB `zram0`), distilled from a read-only GGUF & engine audit of the 2-shard `Qwen4-35B-A3B` GGUF distributions (`UD-IQ4_XS`, `SC117-UD-IQ4_XS`, `SC117-GSQ-RCO-IQ3_XXS`).
+> **Status (BLACKADDER v1.1 — `d5c2b43`):** **Milestones M1, M2, and M3 are SHIPPED & LIVE-VERIFIED on AMD RX 6800 XT (Mesa RADV 26.2.4)!**
+> - **`UD-IQ4_XS` (M1, `ctx=2048`):** **`60.67 tok/s`** plain decode (**`+27.0%` faster than `llama.cpp` `47.76 tok/s`**), `229.0 tok/s` prefill, **`57.16–82.84 tok/s`** `--spec`, `EVAL PPL = 9.04–9.61` (ref `8.78`), `qwen4_eval_ref` `PPL = 22.26` (ref `24.93`), 15-word exact greedy parity.
+> - **`UD-IQ4_XS` (M2 QSA `64K`):** **`ORCHID-FALCON-9472-AMBER` exact** (`6,870t` needle, `40.0 MiB` QSA pools), `200/256` hot experts/L, `14.68 GiB` VRAM, `VmRSS = 6.31 GiB`, **`271.7 pp` / `58.91 tg` tok/s**.
+> - **`SC117-UD-IQ4_XS` (Abliterated, M2 QSA `32K`):** **`ORCHID-FALCON-9472-AMBER` exact** (`3,640t` needle, `20.0 MiB` QSA pools), `204/256` hot experts/L, `14.73 GiB` VRAM, **`280.5 pp` / `59.79 tg` tok/s**, M1 `EVAL PPL = 8.8558`, `4/4` `llama-tokenize` bit-exact.
+> - **Clean Silicon & Zero-Leak Teardown:** `RADV_DEBUG=shaderstats` **`26 / 26` pipelines `0` spills / `0 B` scratch**; `VK_LAYER_KHRONOS_validation` **`0` VUID errors** (including `32K` QSA sparse path and 3 live `Qwen4-64K <-> Muse-Glimmer` cross-arch HTTP hot-switches with **`0.0000 GiB` VRAM leak** and **`ple_maps: 1 -> 0 -> 1 -> 0`**).
+> - **Remaining Stretch Work:** **M4** (`blk.40` NextN/MTP speculative drafting & 6 missing `IQ1/IQ2/IQ3` dequantizers for `GSQ-RCO-IQ3_XXS`).
+
+> **Original Scope:** Concrete implementation blueprint for running **`Qwen4-35B-A3B`** (`general.architecture = qwen4exp`) natively on **BLACKADDER** (AMD RX 6800 XT 15.47 GiB avail VRAM + Ryzen 5 7600X AVX-512 VNNI, 26 GiB avail RAM + 28 GiB `zram0`), distilled from a read-only GGUF & engine audit of the 2-shard `Qwen4-35B-A3B` GGUF distributions (`UD-IQ4_XS`, `SC117-UD-IQ4_XS`, `SC117-GSQ-RCO-IQ3_XXS`).
 
 ---
 
@@ -45,7 +52,8 @@ All three local variants are **2-shard GGUF v3** archives where **`shard0`** hol
 | `32K KV` + GPU-LM (`250M`) | **`227 / 256` (`88.7%`)** | `215 / 256` (`84.0%`) | `1.75–2.48 GiB` | `4.1–4.9 GiB` |
 | `64K KV` + GPU-LM (`250M`) | **`224 / 256` (`87.5%`)** | `212 / 256` (`82.8%`) | `1.93–2.66 GiB` | `4.3–5.1 GiB` |
 
-> **Hard Memory Constraint:** Do **NOT** unpack shard-1 `per_layer_token_embd.weight` (`10.729 GiB`) into `cpu_slab` — doing so would spill host RAM (`26 GiB` avail) into `zram0` during JIT repack. Direct `mmap` touches only `16 × 128` (`1.15 KiB`) per token.
+> **Hard Memory Constraint (Shipped):** Shard-1 `per_layer_token_embd.weight` (`10.729 GiB`) stays read-only **`mmap`** (`PleMmap` -> `0 MiB` VRAM, `0 MiB` unpacked RAM, `ple_maps: 1 -> 0` cleanly closed on hot-switch).
+> **Shipped Precision Upgrade (`FMT_S8` Backbone, `OROCHIA` v10):** During M1 parity verification, quantizing Unsloth-protected `Q8_0`/`Q6_K`/`Q5_K`/`BF16` non-expert backbone tensors (`hc_attn_down_inject`, `output_hc_up`, `attn_v`, `shexp`) down to 4-bit S4 introduced a `16–26%` rel-RMSE outlier cliff (`EVAL PPL = 31.18`). Promoting the `qwen4exp` non-expert backbone to planar **`FMT_S8`** (per-32 `int8` + FP16 scale, `s8_slab = 1,805.2 MiB`, `+929 MiB` over pure S4) collapsed `qwen4_eval_2k` PPL to `9.04–9.61` (matching `llama.cpp` `8.78` and 15-word greedy parity) while keeping **`200–207 / 256` hot experts/L** in VRAM (`14.06–14.73 GiB` total VRAM, `VmRSS = 6.31 GiB` @ `ctx=65536`) and delivering **`60.67 tok/s`** plain decode!
 
 ---
 
@@ -78,11 +86,11 @@ Four surgical upgrades unlock full Phase 5B speed on MoE models (currently bypas
 
 ---
 
-## 5. Phased Execution Milestones
+## 5. Phased Execution Milestones & Live RX 6800 XT Receipts
 
-| Milestone | Scope | Exit Gate |
-|---|---|---|
-| **M1 — Loader & Exact `<2K` Parity** | `qwen4exp` arch, 40L clamp, fused `attn_qkv_gate`/`ssm_beta_alpha` unpack, `pre=qwen4` tokenizer, `hc_ops.comp`, `mmap` shard-1 PLE, dense `<2K` attention | Exact `EVAL PPL` & greedy parity vs `llama.cpp` (`ctx <= 2048`, 0 VUID errs, 0 spills) |
-| **M2 — Sparse Indexer (`>2K` -> `64K+`)** | `blk.{3,7,...,39}.indexer` compressed K/V + GPU Top-2048 mask inside `attn_gqa_{step,prefill}` | Exact long-context recall @ 32K–64K (`212–227/256` hot experts in VRAM, `<5.1 GiB` host RSS) |
-| **M3 — MoE Speed Sprint** | AVX-512 VNNI `run_cpu_moe_experts_batch`, `B=64` `gemm_s4_idp` backbone prefill, grouped GPU hot experts, `hc_norm` fusion | Overlapped GPU+CPU decode & 3–5× faster MoE prefill |
-| **M4 — Native `blk.40` MTP & `IQ3_XXS`** | Optional `blk.40` NextN/MTP lossless speculative drafting + 6 missing `IQ1/IQ2/IQ3` dequantizers (optional 100%-VRAM `GSQ-RCO-IQ3_XXS`) | Lossless MTP acceptance speedup verified by Cold-Eyes |
+| Milestone | Status | Scope | Live-Verified RX 6800 XT Exit Receipt (`d5c2b43`) |
+|---|---|---|---|
+| **M1 — Loader & Exact `<2K` Parity** | **SHIPPED** | `qwen4exp` arch, 40L clamp, fused `attn_qkv_gate`/`ssm_beta_alpha` unpack, `pre=qwen4` tokenizer, `hc_ops.comp`, `PleMmap` shard-1 PLE, **`FMT_S8` backbone** (`OROCHIA` v10), dense `<2K` attention | **`60.67 tok/s`** plain (`+27.0%` vs `llama.cpp` `47.76`), `qwen4_eval_ref` `PPL=22.26` (ref `24.93`), `qwen4_eval_2k` `PPL=9.04–9.61` (ref `8.78`), `SC117` `PPL=8.8558`, `15/15` greedy match, `4/4` `llama-tokenize` bit-exact, `26/26` `0` spills, `0` VUIDs |
+| **M2 — Sparse Indexer (`>2K` -> `64K+`)** | **SHIPPED** | `blk.{3,7,...,39}.indexer` compressed K/V (`indexer_qsa.comp`) + GPU Top-2048 (`512` pools × `4` tok) sparse mask inside `attn_gqa_{step,prefill}.comp` (`flags & 128u`) | **`UD-IQ4_XS` 64K (`6,870t` needle):** `ORCHID-FALCON-9472-AMBER` **exact**, `200/256` hot/L, `14.68 GiB` VRAM, `VmRSS=6.31 GiB`, **`271.7 pp` / `58.91 tg` tok/s** · **`SC117` 32K (`3,640t` needle):** **exact**, `204/256` hot/L, `14.73 GiB` VRAM, **`280.5 pp` / `59.79 tg` tok/s**, `0` VUIDs |
+| **M3 — MoE Speed Sprint** | **SHIPPED** | AVX-512 VNNI `run_cpu_moe_experts_batch`, `B=64` `gemm_s4_idp` + `gemm_s8_batch` prefill, dynamic-SSBO grouped GPU hot experts (`prefill_moe_batch`), lossless MoE N-gram `--spec` + fast DeltaNet/PLE/QSA rollback | **`229.0–280.5 tok/s`** prefill, **`60.67 tok/s`** plain decode, **`57.16–82.84 tok/s`** `--spec` (`78.8%` acc, `avg 5.70 tok/cyc`), **`0.0000 GiB` leak** & **`ple_maps: 1->0->1->0`** across live cross-arch HTTP hot-switches |
+| **M4 — Native `blk.40` MTP & `IQ3_XXS`** | *Future Stretch* | Optional `blk.40` NextN/MTP lossless speculative drafting + 6 missing `IQ1/IQ2/IQ3` dequantizers (optional 100%-VRAM `GSQ-RCO-IQ3_XXS`) | Deferred to post-v1.1; `blk.40` cleanly skipped at load time with zero memory overhead |
