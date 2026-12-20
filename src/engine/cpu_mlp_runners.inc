@@ -5,7 +5,14 @@
         int H = C.hidden_size, MI = C.moe_intermediate_size;
         std::memset(out_acc, 0, (size_t)H * 4);
         if (misses.empty()) return;
+        static const bool force_moe_avx2 = (std::getenv("OROCHI_MOE_AVX2") != nullptr && std::atoi(std::getenv("OROCHI_MOE_AVX2")) != 0);
+        const bool use_vnni512 = !force_moe_avx2 && runtime_has_avx512vnni() && ((H & 127) == 0);
+        const bool use_vnni512_mi = use_vnni512 && ((MI & 127) == 0);
         quant_x_s4(xn_in, H, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data());
+        if (use_vnni512) {
+            pack_xq_512(cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H,
+                        cpu_xq512.data(), cpu_xs512.data(), cpu_xb128.data());
+        }
         int nm = (int)misses.size();
         size_t s_str_h = s4_row_s16_stride(H);
         size_t s_str_mi = s4_row_s16_stride(MI);
@@ -21,8 +28,15 @@
                 const uint16_t* gs = (const uint16_t*)(bp + model.exp_off_gs);
                 const uint32_t* uq = (const uint32_t*)(bp + model.exp_off_uq);
                 const uint16_t* us = (const uint16_t*)(bp + model.exp_off_us);
-                float gv = s4_row_dot_avx2_i8(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
-                float uv = s4_row_dot_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
+                float gv = 0.0f, uv = 0.0f;
+                if (use_vnni512) {
+                    s4_dual_dot_avx512(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h,
+                                       uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h,
+                                       cpu_xq512.data(), cpu_xs512.data(), cpu_xb128.data(), H, gv, uv);
+                } else {
+                    gv = s4_row_dot_avx2_i8(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
+                    uv = s4_row_dot_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
+                }
                 cpu_h[idx] = mlp_act_f32(gv, C.use_gelu) * uv;
             }
         });
@@ -31,6 +45,12 @@
                        cpu_hq.data() + (size_t)m * MI,
                        cpu_hs.data() + (size_t)m * (MI / 32),
                        cpu_hbias.data() + (size_t)m * (MI / 32));
+            if (use_vnni512_mi && m < (int)cold_hq512_b.size() && MI <= (int)cold_hq512_b[m].size()) {
+                pack_xq_512(cpu_hq.data() + (size_t)m * MI,
+                            cpu_hs.data() + (size_t)m * (MI / 32),
+                            cpu_hbias.data() + (size_t)m * (MI / 32), MI,
+                            cold_hq512_b[m].data(), cold_hs512_b[m].data(), cold_hb128_b[m].data());
+            }
         }
         // Phase 2: Parallel weighted down_proj accumulation into out_acc[H]
         pool.run([&](int tid, int nt) {
@@ -42,10 +62,13 @@
                     const uint8_t* bp = model.cpu_slab.data() + L.cpu_exp_off + (uint64_t)cslot * model.exp_one_bytes;
                     const uint32_t* dq = (const uint32_t*)(bp + model.exp_off_dq);
                     const uint16_t* ds = (const uint16_t*)(bp + model.exp_off_ds);
-                    float dv = s4_row_dot_avx2_i8(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi,
-                                                  cpu_hq.data() + (size_t)m * MI,
-                                                  cpu_hs.data() + (size_t)m * (MI / 32),
-                                                  cpu_hbias.data() + (size_t)m * (MI / 32), MI);
+                    float dv = (use_vnni512_mi && m < (int)cold_hq512_b.size() && MI <= (int)cold_hq512_b[m].size())
+                        ? s4_row_dot_avx512_fast(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi,
+                                                 cold_hq512_b[m].data(), cold_hs512_b[m].data(), cold_hb128_b[m].data(), MI)
+                        : s4_row_dot_avx2_i8(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi,
+                                             cpu_hq.data() + (size_t)m * MI,
+                                             cpu_hs.data() + (size_t)m * (MI / 32),
+                                             cpu_hbias.data() + (size_t)m * (MI / 32), MI);
                     acc = fmaf(dv, misses[m].second, acc);
                 }
                 out_acc[r] = acc;
@@ -82,34 +105,45 @@
         }
         if (active_exps.empty()) return;
 
-        // Quantize all B input vectors ONCE for both 128-group batched AVX2 & 32-group fallback
+        // Quantize all B input vectors ONCE for AVX-512 VNNI (Zen 4) & AVX2 fallback
+        static const bool force_moe_avx2 = (std::getenv("OROCHI_MOE_AVX2") != nullptr && std::atoi(std::getenv("OROCHI_MOE_AVX2")) != 0);
+        const bool use_vnni512 = !force_moe_avx2 && runtime_has_avx512vnni() && ((H & 127) == 0);
+        const bool mi_batch_ok = ((MI & 127) == 0);
+        const bool use_vnni512_mi = use_vnni512 && mi_batch_ok;
         const int nb_h = H >> 7;
         for (int b = 0; b < B; ++b) {
             quant_x_s4_g128(Xn_b[b].data(), H, cpu_xq_b[b].data(), cpu_xs_b[b].data(),
                             cpu_xbias_b[b].data(), cpu_xs128_b[b].data());
-            for (int blk = 0; blk < nb_h; ++blk) {
-                cpu_xb128_b[b][blk] = cpu_xbias_b[b][blk * 4 + 0] + cpu_xbias_b[b][blk * 4 + 1]
-                                    + cpu_xbias_b[b][blk * 4 + 2] + cpu_xbias_b[b][blk * 4 + 3];
+            if (use_vnni512) {
+                pack_xq_512(cpu_xq_b[b].data(), cpu_xs_b[b].data(), cpu_xbias_b[b].data(), H,
+                            cpu_xq512_b[b].data(), cpu_xs512_b[b].data(), cpu_xb128_b[b].data());
+            } else {
+                for (int blk = 0; blk < nb_h; ++blk) {
+                    cpu_xb128_b[b][blk] = cpu_xbias_b[b][blk * 4 + 0] + cpu_xbias_b[b][blk * 4 + 1]
+                                        + cpu_xbias_b[b][blk * 4 + 2] + cpu_xbias_b[b][blk * 4 + 3];
+                }
             }
         }
 
         const size_t s_str_h  = s4_row_s16_stride(H);
         const size_t s_str_mi = s4_row_s16_stride(MI);
-        const bool mi_batch_ok = ((MI & 127) == 0);
         const int nb_mi = MI >> 7;
         const int n_act = (int)active_exps.size();
         const int n_th  = pool.n_threads;
+        const int b_stride = (int)(tl_out_b.size() / std::max(1, n_th));
 
         pool.run([&](int tid, int nt) {
             for (int b = 0; b < B; ++b)
-                std::memset(tl_out_b[(size_t)tid * MAX_SPEC_B + b].data(), 0, (size_t)H * 4);
+                std::memset(tl_out_b[(size_t)tid * b_stride + b].data(), 0, (size_t)H * 4);
 
-            std::vector<float> h_loc((size_t)MAX_SPEC_B * MI);
-            std::vector<int8_t> hq_loc((size_t)MAX_SPEC_B * MI);
-            std::vector<float>  hs_loc((size_t)MAX_SPEC_B * (MI >> 5));
-            std::vector<float>  hb_loc((size_t)MAX_SPEC_B * (MI >> 5));
-            std::vector<float>  hs128_loc((size_t)MAX_SPEC_B * std::max(1, nb_mi));
-            std::vector<float>  hb128_loc((size_t)MAX_SPEC_B * std::max(1, nb_mi));
+            std::vector<float> h_loc((size_t)8 * MI);
+            std::vector<int8_t> hq_loc((size_t)8 * MI);
+            std::vector<int8_t> hq512_loc((size_t)8 * MI);
+            std::vector<float>  hs_loc((size_t)8 * std::max(1, MI >> 5));
+            std::vector<float>  hb_loc((size_t)8 * std::max(1, MI >> 5));
+            std::vector<float>  hs512_loc((size_t)8 * std::max(1, MI >> 2));
+            std::vector<float>  hs128_loc((size_t)8 * std::max(1, nb_mi));
+            std::vector<float>  hb128_loc((size_t)8 * std::max(1, nb_mi));
 
             for (int ai = tid; ai < n_act; ai += nt) {
                 int cslot = active_exps[ai];
@@ -123,21 +157,26 @@
                 const uint32_t* dq = (const uint32_t*)(bp + model.exp_off_dq);
                 const uint16_t* ds = (const uint16_t*)(bp + model.exp_off_ds);
 
-                // Process up to 8 hitting tokens per chunk (matches s4_row_dot_batch_avx2_i8 register file!)
+                // Process up to 8 hitting tokens per chunk (matches s4_single_dot_batch_avx512 / avx2 register file!)
                 for (int off = 0; off < nh; off += 8) {
                     int cnt = std::min(8, nh - off);
                     const int8_t* xqp[8]; const float* xsp[8]; const float* xbp[8];
                     for (int k = 0; k < cnt; ++k) {
                         int tb = hits[off + k].tok;
-                        xqp[k] = cpu_xq_b[tb].data();
+                        xqp[k] = use_vnni512 ? cpu_xq512_b[tb].data() : cpu_xq_b[tb].data();
                         xsp[k] = cpu_xs128_b[tb].data();
                         xbp[k] = cpu_xb128_b[tb].data();
                     }
                     // Gate + Up + SwiGLU: read each row ONCE for all `cnt` tokens!
                     float gv[8], uv[8];
                     for (int r = 0; r < MI; ++r) {
-                        s4_row_dot_batch_avx2_i8(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, gv);
-                        s4_row_dot_batch_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
+                        if (use_vnni512) {
+                            s4_single_dot_batch_avx512(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, gv);
+                            s4_single_dot_batch_avx512(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
+                        } else {
+                            s4_row_dot_batch_avx2_i8(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, gv);
+                            s4_row_dot_batch_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
+                        }
                         for (int k = 0; k < cnt; ++k) {
                             h_loc[(size_t)k * MI + r] = mlp_act_f32(gv[k], C.use_gelu) * uv[k];
                         }
@@ -151,16 +190,28 @@
                             float*  dst_s1 = hs128_loc.data() + (size_t)k * nb_mi;
                             float*  dst_b1 = hb128_loc.data() + (size_t)k * nb_mi;
                             quant_x_s4_g128(h_loc.data() + (size_t)k * MI, MI, dst_hq, dst_hs, dst_hb, dst_s1);
-                            for (int blk = 0; blk < nb_mi; ++blk)
-                                dst_b1[blk] = dst_hb[blk * 4 + 0] + dst_hb[blk * 4 + 1] + dst_hb[blk * 4 + 2] + dst_hb[blk * 4 + 3];
-                            hqp[k] = dst_hq; hsp[k] = dst_s1; hbp[k] = dst_b1;
+                            if (use_vnni512_mi) {
+                                int8_t* dst_q5 = hq512_loc.data() + (size_t)k * MI;
+                                float*  dst_s5 = hs512_loc.data() + (size_t)k * (MI >> 2);
+                                pack_xq_512(dst_hq, dst_hs, dst_hb, MI, dst_q5, dst_s5, dst_b1);
+                                hqp[k] = dst_q5;
+                            } else {
+                                for (int blk = 0; blk < nb_mi; ++blk)
+                                    dst_b1[blk] = dst_hb[blk * 4 + 0] + dst_hb[blk * 4 + 1] + dst_hb[blk * 4 + 2] + dst_hb[blk * 4 + 3];
+                                hqp[k] = dst_hq;
+                            }
+                            hsp[k] = dst_s1; hbp[k] = dst_b1;
                         }
                         float dv[8];
                         for (int r = 0; r < H; ++r) {
-                            s4_row_dot_batch_avx2_i8(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi, hqp, hsp, hbp, cnt, MI, dv);
+                            if (use_vnni512_mi) {
+                                s4_single_dot_batch_avx512(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi, hqp, hsp, hbp, cnt, MI, dv);
+                            } else {
+                                s4_row_dot_batch_avx2_i8(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi, hqp, hsp, hbp, cnt, MI, dv);
+                            }
                             for (int k = 0; k < cnt; ++k) {
                                 int tb = hits[off + k].tok;
-                                tl_out_b[(size_t)tid * MAX_SPEC_B + tb][r] += dv[k] * hits[off + k].wt;
+                                tl_out_b[(size_t)tid * b_stride + tb][r] += dv[k] * hits[off + k].wt;
                             }
                         }
                     } else {
@@ -171,7 +222,7 @@
                             quant_x_s4(h_loc.data() + (size_t)k * MI, MI, dst_hq, dst_hs, dst_hb);
                             int tb = hits[off + k].tok;
                             float wt = hits[off + k].wt;
-                            float* acc_row = tl_out_b[(size_t)tid * MAX_SPEC_B + tb].data();
+                            float* acc_row = tl_out_b[(size_t)tid * b_stride + tb].data();
                             for (int r = 0; r < H; ++r) {
                                 float dv = s4_row_dot_avx2_i8(dq + (size_t)r * (MI / 8), ds + (size_t)r * s_str_mi, dst_hq, dst_hs, dst_hb, MI);
                                 acc_row[r] += dv * wt;
@@ -186,7 +237,7 @@
         for (int b = 0; b < B; ++b) {
             float* dst = Sub_b[b].data();
             for (int t = 0; t < n_th; ++t) {
-                const float* src = tl_out_b[(size_t)t * MAX_SPEC_B + b].data();
+                const float* src = tl_out_b[(size_t)t * b_stride + b].data();
                 for (int r = 0; r < H; ++r) dst[r] += src[r];
             }
         }

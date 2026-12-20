@@ -101,7 +101,13 @@
             ? ((uint64_t)tmp_cfg.n_lin_layers * tmp_cfg.lin_nv * 128ULL * 128ULL * 4ULL
                + (uint64_t)tmp_cfg.n_lin_layers * tmp_cfg.lin_nv * tmp_cfg.hidden_size * 8ULL + 32ULL * 1024 * 1024)
             : 0ULL;
-        uint64_t reserve  = 340ULL * 1024 * 1024 + kv_bytes_vram + st_bytes;
+        uint64_t q4_extra_vram = 0ULL;
+        if (tmp_cfg.has_hc) q4_extra_vram += (96ULL << 20);
+        if (tmp_cfg.has_sparse_indexer && tmp_cfg.indexer_compress_ratio > 0) {
+            uint64_t mp = (uint64_t)std::max(1, (max_ctx + tmp_cfg.indexer_compress_ratio - 1) / tmp_cfg.indexer_compress_ratio);
+            q4_extra_vram += (uint64_t)std::max(1, tmp_cfg.n_full_layers) * mp * (uint64_t)std::max(1, tmp_cfg.indexer_key_length) * 2ULL;
+        }
+        uint64_t reserve  = 340ULL * 1024 * 1024 + kv_bytes_vram + st_bytes + q4_extra_vram;
         uint64_t weight_budget = (total_vram_bytes > reserve) ? (total_vram_bytes - reserve) : (total_vram_bytes / 2);
         // Round down to 64 MiB boundary so .cache filenames remain stable across minor desktop VRAM jitter
         if (weight_budget >= (128ULL << 20)) weight_budget &= ~((64ULL << 20) - 1ULL);
@@ -1076,6 +1082,17 @@
             model.gpu_slab2.clear();
             model.gpu_slab3.clear();
         }
+        s8_active = (model.s8_slab.size() > 0);
+        if (s8_active) {
+            b_slab_s8 = make_buf(model.s8_slab.size(), S, DL);
+            upload_chunked(b_slab_s8, model.s8_slab.data(), model.s8_slab.size());
+            printf("[OROCHI S8] Planar 8-bit S8 backbone slab uploaded: %.2f MiB VRAM (lossless Q8_0 precision!)\n",
+                   (double)model.s8_slab.size() / 1048576.0);
+            fflush(stdout);
+            model.s8_slab.clear();
+        } else {
+            b_slab_s8 = make_buf(256, S, DL);
+        }
 
         b_misc = make_buf(std::max<size_t>(256, model.misc_f32.size() * 4), S, DL);
         b_simhash = make_buf(std::max<size_t>(256, simhash_host.size() * 4), S, DL);
@@ -1149,7 +1166,7 @@
                 if (!model.layers[li].mlp_on_gpu || model.layers[li].gpu_exp_slab != 0) { all_mlps_gpu = false; break; }
         }
         all_gpu_batch_active = all_mlps_gpu;
-        const bool need_dn_snap = (dual_brain_active || (ngram_spec_enabled && all_gpu_batch_active)) && C.has_deltanet;
+        const bool need_dn_snap = (dual_brain_active || (ngram_spec_enabled && (all_gpu_batch_active || C.is_moe))) && C.has_deltanet;
         b_state_snap = make_buf(need_dn_snap ? state_sz : 256ULL, S, DL);
         b_conv_snap  = make_buf(need_dn_snap ? conv_sz  : 256ULL, S, DL);
 
@@ -1170,12 +1187,12 @@
         b_gate     = make_buf(I * 4, S, DL);
         b_up       = make_buf(I * 4, S, DL);
         b_h        = make_buf(I * 4, S, DL);
-        if (ngram_spec_enabled && all_gpu_batch_active && C.has_deltanet && C.n_lin_layers > 0) {
+        if (ngram_spec_enabled && (all_gpu_batch_active || C.is_moe) && C.has_deltanet && C.n_lin_layers > 0) {
             b_xn_lin_save  = make_buf((size_t)C.n_lin_layers * (size_t)MAX_NGRAM_B * H * 4ULL, S, DL);
             b_qkv_lin_save = make_buf((size_t)C.n_lin_layers * (size_t)MAX_NGRAM_B * lin_c * 4ULL, S, DL);
             b_z_lin_save   = make_buf((size_t)C.n_lin_layers * (size_t)MAX_NGRAM_B * lin_vdim * 4ULL, S, DL);
         }
-        const size_t batch_cap = all_gpu_batch_active ? (size_t)MAX_PREFILL_B : (size_t)MAX_SPEC_B;
+        const size_t batch_cap = (all_gpu_batch_active || C.is_moe) ? (size_t)MAX_PREFILL_B : (size_t)MAX_SPEC_B;
         size_t io_floats = std::max<size_t>((size_t)H * (batch_cap * 2 + 4), (size_t)H + (size_t)std::max(I, C.num_experts) + 64);
         b_io       = make_host_pinned_buf(io_floats * 4, S);
         // Dedicated small HOST_CACHED readback buffer (~90 KB) for 300x faster GPU->CPU readback (no WC stalls!)
@@ -1489,6 +1506,109 @@
             p_eswiglu = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_egate, b_eup, b_eh}, 16, false);
             p_ered    = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_eout, b_eout, b_x}, 16, false);
             b_exp_stg = make_host_pinned_buf(std::max<uint64_t>(256ULL, model.exp_one_bytes * 2ULL), S);
+            VkPhysicalDeviceProperties moe_pr{};
+            vkGetPhysicalDeviceProperties(phys, &moe_pr);
+            VkDeviceSize ssbo_align = std::max<VkDeviceSize>(16ULL, moe_pr.limits.minStorageBufferOffsetAlignment);
+            const bool moe_align_ok = (moe_mi > 0) && ((H & 3) == 0) && ((moe_mi & 31) == 0) &&
+                                      (((VkDeviceSize)H * 4ULL) % ssbo_align == 0ULL) &&
+                                      (((VkDeviceSize)moe_mi * 4ULL) % ssbo_align == 0ULL);
+            if (moe_align_ok) {
+                auto make_pipe_dyn = [&](const unsigned char* spv, unsigned int spv_len,
+                                         const std::vector<VkBuf>& bufs,
+                                         const std::vector<uint8_t>& is_dyn,
+                                         const std::vector<VkDeviceSize>& ranges,
+                                         uint32_t pc_sz, bool require_wave32) -> VkPipe {
+                    VkPipe p{};
+                    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                    smci.codeSize = spv_len; smci.pCode = (const uint32_t*)spv;
+                    VkShaderModule sm; ORO_VK_CHECK(vkCreateShaderModule(dev, &smci, nullptr, &sm));
+                    std::vector<VkDescriptorSetLayoutBinding> binds(bufs.size());
+                    std::vector<VkDescriptorPoolSize> psizes;
+                    uint32_t n_st = 0, n_dy = 0;
+                    for (size_t i = 0; i < bufs.size(); ++i) {
+                        VkDescriptorType dt = is_dyn[i] ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        binds[i] = {(uint32_t)i, dt, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+                        if (is_dyn[i]) n_dy++; else n_st++;
+                    }
+                    if (n_st) psizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n_st});
+                    if (n_dy) psizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, n_dy});
+                    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                    dslci.bindingCount = (uint32_t)binds.size(); dslci.pBindings = binds.data();
+                    ORO_VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &p.dsl));
+                    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_sz};
+                    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                    plci.setLayoutCount = 1; plci.pSetLayouts = &p.dsl;
+                    plci.pushConstantRangeCount = pc_sz ? 1 : 0; plci.pPushConstantRanges = pc_sz ? &pcr : nullptr;
+                    ORO_VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &p.layout));
+                    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req_sg{
+                        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u
+                    };
+                    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpci.stage.module = sm; cpci.stage.pName = "main";
+                    if (require_wave32) {
+                        if (can_force_wave32) {
+                            cpci.stage.pNext = &req_sg;
+                            if (has_compute_full_subgroups)
+                                cpci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+                        } else if (default_subgroup_size != 32u) {
+                            fprintf(stderr, "[OROCHI-VK ERR] MoE grouped pipeline requires Wave32!\n");
+                            std::exit(1);
+                        }
+                    }
+                    cpci.layout = p.layout;
+                    ORO_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipe));
+                    vkDestroyShaderModule(dev, sm, nullptr);
+                    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                    dpci.maxSets = 1; dpci.poolSizeCount = (uint32_t)psizes.size(); dpci.pPoolSizes = psizes.data();
+                    ORO_VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &p.dpool));
+                    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                    dsai.descriptorPool = p.dpool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &p.dsl;
+                    ORO_VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &p.dset));
+                    std::vector<VkDescriptorBufferInfo> dbi(bufs.size());
+                    std::vector<VkWriteDescriptorSet> wr(bufs.size());
+                    for (size_t i = 0; i < bufs.size(); ++i) {
+                        VkDescriptorType dt = is_dyn[i] ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        dbi[i] = {bufs[i].buf, 0, ranges[i]};
+                        wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, p.dset, (uint32_t)i, 0, 1,
+                                 dt, nullptr, &dbi[i], nullptr};
+                    }
+                    vkUpdateDescriptorSets(dev, (uint32_t)wr.size(), wr.data(), 0, nullptr);
+                    return p;
+                };
+                const size_t max_hits = (size_t)MAX_MOE_PREFILL_B * (size_t)moe_tk;
+                const size_t cap_hits = max_hits + (size_t)MAX_MOE_PREFILL_B; // tail padding guarantees dyn_off + range <= buf.size
+                b_moe_xin = make_buf(cap_hits * (size_t)H * 4ULL, S, DL);
+                b_moe_g   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
+                b_moe_u   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
+                b_moe_h   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
+                b_moe_out = make_buf(cap_hits * (size_t)H * 4ULL, S, DL);
+                const VkDeviceSize r_xin = (VkDeviceSize)MAX_MOE_PREFILL_B * (VkDeviceSize)H * 4ULL;
+                const VkDeviceSize r_mi  = (VkDeviceSize)MAX_MOE_PREFILL_B * (VkDeviceSize)moe_mi * 4ULL;
+                const VkDeviceSize r_h1  = (VkDeviceSize)H * 4ULL;
+                for (int s = 0; s < 4; ++s) {
+                    p_sl_eg_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {slabs4[s], slabs4[s], b_moe_xin, b_moe_g}, 32, true);
+                    p_sl_eu_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {slabs4[s], slabs4[s], b_moe_xin, b_moe_u}, 32, true);
+                    p_sl_ed_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {slabs4[s], slabs4[s], b_moe_h, b_moe_out}, 32, true);
+                    p_bl_eg_dyn[s] = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
+                                                   {slabs4[s], slabs4[s], b_moe_xin, b_moe_g}, {0, 0, 1, 1},
+                                                   {slabs4[s].size, slabs4[s].size, r_xin, r_mi}, 32, true);
+                    p_bl_eu_dyn[s] = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
+                                                   {slabs4[s], slabs4[s], b_moe_xin, b_moe_u}, {0, 0, 1, 1},
+                                                   {slabs4[s].size, slabs4[s].size, r_xin, r_mi}, 32, true);
+                    p_bl_ed_dyn[s] = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
+                                                   {slabs4[s], slabs4[s], b_moe_h, b_moe_out}, {0, 0, 1, 1},
+                                                   {slabs4[s].size, slabs4[s].size, r_mi, r_xin}, 32, true);
+                }
+                p_eswiglu_m   = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_moe_g, b_moe_u, b_moe_h}, 16, false);
+                p_add_sub_dyn = make_pipe_dyn(vec_ops_spv, vec_ops_spv_len,
+                                              {b_sub_b, b_sub_b, b_x_b}, {1, 0, 1},
+                                              {r_h1, b_sub_b.size, r_h1}, 16, false);
+                p_add_moe_dyn = make_pipe_dyn(vec_ops_spv, vec_ops_spv_len,
+                                              {b_moe_out, b_sub_b, b_x_b}, {1, 0, 1},
+                                              {r_h1, b_sub_b.size, r_h1}, 16, false);
+                moe_grouped_gpu_active = true;
+            }
             exp_slot.assign(C.num_hidden_layers, std::vector<int>(C.num_experts, 0));
             exp_hits.assign(C.num_hidden_layers, std::vector<uint32_t>(C.num_experts, 0));
             for (int li = 0; li < C.num_hidden_layers; ++li) {
@@ -1496,6 +1616,160 @@
                 int hot = model.layers[li].gpu_hot_experts;
                 for (int e = 0; e < C.num_experts; ++e) {
                     exp_slot[li][e] = (e < hot) ? e : -(e - hot + 1);
+                }
+            }
+        }
+
+        if (C.has_hc) {
+            const uint32_t W = (uint32_t)C.hc_width();
+            const uint32_t R = (uint32_t)std::max(1, C.hc_low_rank);
+            const uint32_t lo_cap = R + (uint32_t)std::max(1, C.n_hc);
+            if ((W & 3u) != 0u || (lo_cap & 3u) != 0u || (R & 3u) != 0u) {
+                fprintf(stderr, "[OROCHI ERR] qwen4exp HC requires W=%u, R=%u, R+n_hc=%u multiples of 4!\n", W, R, lo_cap);
+                return false;
+            }
+            b_hc_x        = make_buf((size_t)W * 4ULL, S, DL);
+            b_hc_xn       = make_buf((size_t)W * 4ULL, S, DL);
+            b_hc_lo_inj   = make_buf((size_t)lo_cap * 4ULL, S, DL);
+            b_hc_gate     = make_buf((size_t)W * 4ULL, S, DL);
+            b_hc_x_b      = make_buf(batch_cap * (size_t)W * 4ULL, S, DL);
+            b_hc_xn_b     = make_buf(batch_cap * (size_t)W * 4ULL, S, DL);
+            b_hc_lo_inj_b = make_buf(batch_cap * (size_t)lo_cap * 4ULL, S, DL);
+            b_hc_gate_b   = make_buf(batch_cap * (size_t)W * 4ULL, S, DL);
+            p_hc_ops_attn   = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x,   b_hc_xn,   b_misc, b_hc_lo_inj,   b_hc_gate,   b_sub,   b_xn},   36, false);
+            p_hc_ops_moe    = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x,   b_hc_xn,   b_misc, b_hc_lo_inj,   b_hc_gate,   b_x,     b_xn},   36, false);
+            p_hc_ops_attn_b = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x_b, b_hc_xn_b, b_misc, b_hc_lo_inj_b, b_hc_gate_b, b_sub_b, b_xn_b}, 36, false);
+            p_hc_ops_moe_b  = make_pipe_mem(hc_ops_spv, hc_ops_spv_len, {b_hc_x_b, b_hc_xn_b, b_misc, b_hc_lo_inj_b, b_hc_gate_b, b_x_b,   b_xn_b}, 36, false);
+            for (int s = 0; s < 4; ++s) {
+                p_hc_dn[s]   = make_pipe_mem(gemv_s4_off_spv,   gemv_s4_off_spv_len,   {slabs4[s], slabs4[s], b_hc_xn,     b_hc_lo_inj},   32, true);
+                p_hc_up[s]   = make_pipe_mem(gemv_s4_off_spv,   gemv_s4_off_spv_len,   {slabs4[s], slabs4[s], b_hc_lo_inj, b_hc_gate},     32, true);
+                p_hc_dn_b[s] = make_pipe_mem(gemm_s4_batch_spv, gemm_s4_batch_spv_len, {slabs4[s], slabs4[s], b_hc_xn_b,   b_hc_lo_inj_b}, 32, true);
+                p_hc_up_b[s] = make_pipe_mem(gemm_s4_batch_spv, gemm_s4_batch_spv_len, {slabs4[s], slabs4[s], b_hc_lo_inj_b, b_hc_gate_b}, 32, true);
+            }
+            printf("[OROCHI HC] Hyper-Connections active: n_hc=%d, R=%u, W=%u, output_hc=%d\n",
+                   C.n_hc, R, W, (int)model.has_output_hc);
+            fflush(stdout);
+        }
+        if (C.has_ple) {
+            if (!model.ple_mmap.is_open()) {
+                fprintf(stderr, "[OROCHI ERR] qwen4exp has_ple=true but shard-1 PleMmap is not open!\n");
+                return false;
+            }
+            const size_t W = (size_t)C.hc_width();
+            const size_t ple_f = (size_t)std::max(1, C.ple_num_heads * C.ple_dim);
+            const size_t hist = (size_t)std::max(1, (C.ple_conv_kernel - 1) * C.ple_ngram_size);
+            b_ple_emb_stg   = make_host_pinned_buf(ple_f * 4ULL, S);
+            b_ple_emb       = make_buf(ple_f * 4ULL, S, DL);
+            b_ple_k         = make_buf(W * 4ULL, S, DL);
+            b_ple_v         = make_buf((size_t)H * 4ULL, S, DL);
+            b_ple_emb_b_stg = make_host_pinned_buf(batch_cap * ple_f * 4ULL, S);
+            b_ple_emb_b     = make_buf(batch_cap * ple_f * 4ULL, S, DL);
+            b_ple_k_b       = make_buf(batch_cap * W * 4ULL, S, DL);
+            b_ple_v_b       = make_buf(batch_cap * (size_t)H * 4ULL, S, DL);
+            b_ple_conv      = make_buf(W * hist * 4ULL, S, DL);
+            b_ple_conv_snap = make_buf(ngram_spec_enabled ? (W * hist * 4ULL) : 256ULL, S, DL);
+            b_ple_norm_save = make_buf(ngram_spec_enabled ? ((size_t)MAX_NGRAM_B * W * 4ULL) : 256ULL, S, DL);
+            for (int s = 0; s < 4; ++s) {
+                p_ple_k[s]   = make_pipe_mem(gemv_s4_off_spv,   gemv_s4_off_spv_len,   {slabs4[s], slabs4[s], b_ple_emb,   b_ple_k},   32, true);
+                p_ple_v[s]   = make_pipe_mem(gemv_s4_off_spv,   gemv_s4_off_spv_len,   {slabs4[s], slabs4[s], b_ple_emb,   b_ple_v},   32, true);
+                p_ple_k_b[s] = make_pipe_mem(gemm_s4_batch_spv, gemm_s4_batch_spv_len, {slabs4[s], slabs4[s], b_ple_emb_b, b_ple_k_b}, 32, true);
+                p_ple_v_b[s] = make_pipe_mem(gemm_s4_batch_spv, gemm_s4_batch_spv_len, {slabs4[s], slabs4[s], b_ple_emb_b, b_ple_v_b}, 32, true);
+            }
+            p_ple_fuse   = make_pipe_mem(ple_fuse_spv, ple_fuse_spv_len, {b_hc_x,   b_ple_k,   b_ple_v,   b_misc, b_ple_conv, b_ple_norm_save}, 52, false);
+            p_ple_fuse_b = make_pipe_mem(ple_fuse_spv, ple_fuse_spv_len, {b_hc_x_b, b_ple_k_b, b_ple_v_b, b_misc, b_ple_conv, b_ple_norm_save}, 52, false);
+            ple_host_buf.assign(batch_cap * ple_f, 0.0f);
+            begin_cmd();
+            vkCmdFillBuffer(cmd, b_ple_conv.buf, 0, b_ple_conv.size, 0);
+            submit_and_wait();
+            printf("[OROCHI PLE] mmap active: %llu rows x %d (%u heads, conv k=%d d=%d hist=%zu, 0 MiB weight VRAM)\n",
+                   (unsigned long long)model.ple_mmap.total_rows, C.ple_dim, (unsigned)C.ple_num_heads,
+                   C.ple_conv_kernel, C.ple_ngram_size, hist);
+            fflush(stdout);
+        }
+        if (C.has_sparse_indexer && C.indexer_compress_ratio > 0) {
+            layer_to_full_idx.assign(C.num_hidden_layers, -1);
+            int n_full = 0;
+            for (int li = 0; li < C.num_hidden_layers; ++li) {
+                if (!C.is_linear_layer(li)) layer_to_full_idx[li] = n_full++;
+            }
+            n_full = std::max(1, n_full);
+            const int idim = std::max(1, C.indexer_key_length);
+            const int inh  = std::max(1, C.indexer_head_count);
+            const int kpl  = std::max(1, C.indexer_compress_ratio);
+            idx_max_pools  = std::max(1, (max_ctx + kpl - 1) / kpl);
+            idx_top_pools  = std::max(1, C.indexer_top_k / kpl);
+            b_idx_q        = make_buf((size_t)inh * idim * 4ULL, S, DL);
+            b_idx_k        = make_buf((size_t)idim * 4ULL, S, DL);
+            b_idx_q_b      = make_buf(batch_cap * (size_t)inh * idim * 4ULL, S, DL);
+            b_idx_k_b      = make_buf(batch_cap * (size_t)idim * 4ULL, S, DL);
+            b_idx_qrot     = make_buf((size_t)inh * idim * 4ULL, S, DL);
+            b_idx_pool_acc = make_buf((size_t)n_full * idim * 4ULL, S, DL);
+            b_idx_pool_acc_snap = make_buf(ngram_spec_enabled ? ((size_t)n_full * idim * 4ULL) : 256ULL, S, DL);
+            b_idx_k_save   = make_buf(ngram_spec_enabled ? ((size_t)n_full * (size_t)MAX_NGRAM_B * idim * 4ULL) : 256ULL, S, DL);
+            b_idx_pool_k   = make_buf((size_t)n_full * (size_t)idx_max_pools * (size_t)(idim / 2) * 4ULL, S, DL);
+            b_idx_scores   = make_buf((size_t)idx_max_pools * 4ULL, S, DL);
+            b_idx_sel      = make_buf(batch_cap * (size_t)(1 + idx_top_pools) * 4ULL, S, DL);
+            for (int s = 0; s < 4; ++s) {
+                p_idx_q[s]   = make_pipe_mem(gemv_s4_off_spv,   gemv_s4_off_spv_len,   {slabs4[s], slabs4[s], b_xn,   b_idx_q},   32, true);
+                p_idx_k[s]   = make_pipe_mem(gemv_s4_off_spv,   gemv_s4_off_spv_len,   {slabs4[s], slabs4[s], b_xn,   b_idx_k},   32, true);
+                p_idx_q_b[s] = make_pipe_mem(gemm_s4_batch_spv, gemm_s4_batch_spv_len, {slabs4[s], slabs4[s], b_xn_b, b_idx_q_b}, 32, true);
+                p_idx_k_b[s] = make_pipe_mem(gemm_s4_batch_spv, gemm_s4_batch_spv_len, {slabs4[s], slabs4[s], b_xn_b, b_idx_k_b}, 32, true);
+            }
+            p_idx_ops   = make_pipe_mem(indexer_qsa_spv, indexer_qsa_spv_len,
+                                        {b_idx_k,   b_idx_q,   b_misc, b_idx_pool_acc, b_idx_pool_k, b_idx_qrot, b_idx_scores, b_idx_sel}, 64, false);
+            p_idx_ops_b = make_pipe_mem(indexer_qsa_spv, indexer_qsa_spv_len,
+                                        {b_idx_k_b, b_idx_q_b, b_misc, b_idx_pool_acc, b_idx_pool_k, b_idx_qrot, b_idx_scores, b_idx_sel}, 64, false);
+            begin_cmd();
+            vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
+            submit_and_wait();
+            printf("[OROCHI QSA] Sparse indexer pools allocated: %dL x %d pools x %d FP16 (%.1f MiB VRAM, top_k=%d)\n",
+                   n_full, idx_max_pools, idim, (double)b_idx_pool_k.size / 1048576.0, C.indexer_top_k);
+            fflush(stdout);
+        }
+
+        if (s8_active) {
+            p_s8_q   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_q},    32, true);
+            p_s8_k   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_k},    32, true);
+            p_s8_v   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_v},    32, true);
+            p_s8_o   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_aout, b_sub},  32, true);
+            p_s8_g   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_gate}, 32, true);
+            p_s8_u   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_up},   32, true);
+            p_s8_d   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_h,    b_sub},  32, true);
+            p_s8_qkv = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_qkv},  32, true);
+            p_s8_z   = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn,   b_z},    32, true);
+            if (C.has_hc) {
+                p_s8_hc_dn = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_hc_xn,     b_hc_lo_inj}, 32, true);
+                p_s8_hc_up = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_hc_lo_inj, b_hc_gate},   32, true);
+            }
+            if (C.has_ple) {
+                p_s8_ple_k = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_ple_emb, b_ple_k}, 32, true);
+                p_s8_ple_v = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_ple_emb, b_ple_v}, 32, true);
+            }
+            if (C.has_sparse_indexer && C.indexer_compress_ratio > 0) {
+                p_s8_idx_q = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn, b_idx_q}, 32, true);
+                p_s8_idx_k = make_pipe_mem(gemv_s8_off_spv, gemv_s8_off_spv_len, {b_slab_s8, b_slab_s8, b_xn, b_idx_k}, 32, true);
+            }
+            if (dual_brain_active || all_gpu_batch_active || C.is_moe) {
+                p_bs8_q   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_q_b},    32, true);
+                p_bs8_k   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_k_b},    32, true);
+                p_bs8_v   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_v_b},    32, true);
+                p_bs8_o   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_aout_b, b_sub_b},  32, true);
+                p_bs8_g   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_gate_b}, 32, true);
+                p_bs8_u   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_up_b},   32, true);
+                p_bs8_d   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_h_b,    b_sub_b},  32, true);
+                p_bs8_qkv = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_qkv_b},  32, true);
+                p_bs8_z   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_z_b},    32, true);
+                if (C.has_hc) {
+                    p_bs8_hc_dn = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_hc_xn_b,     b_hc_lo_inj_b}, 32, true);
+                    p_bs8_hc_up = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_hc_lo_inj_b, b_hc_gate_b},   32, true);
+                }
+                if (C.has_ple) {
+                    p_bs8_ple_k = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_ple_emb_b, b_ple_k_b}, 32, true);
+                    p_bs8_ple_v = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_ple_emb_b, b_ple_v_b}, 32, true);
+                }
+                if (C.has_sparse_indexer && C.indexer_compress_ratio > 0) {
+                    p_bs8_idx_q = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b, b_idx_q_b}, 32, true);
+                    p_bs8_idx_k = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b, b_idx_k_b}, 32, true);
                 }
             }
         }
@@ -1550,14 +1824,15 @@
                 for (int i = 0; i < keep; ++i) draft_cold_mask[ord[i].second] = 1u;
             }
         }
-        tl_out_b.assign((size_t)pool.n_threads * MAX_SPEC_B, std::vector<float>(H, 0.0f));
-        cpu_xq_b.assign(MAX_SPEC_B, std::vector<int8_t>(H, 0));
-        cpu_xs_b.assign(MAX_SPEC_B, std::vector<float>(H >> 5, 0.0f));
-        cpu_xbias_b.assign(MAX_SPEC_B, std::vector<float>(H >> 5, 0.0f));
-        cpu_xq512_b.assign(MAX_SPEC_B, std::vector<int8_t>(H, 0));
-        cpu_xs512_b.assign(MAX_SPEC_B, std::vector<float>(H >> 2, 0.0f));
-        cpu_xb128_b.assign(MAX_SPEC_B, std::vector<float>(H >> 7, 0.0f));
-        cpu_xs128_b.assign(MAX_SPEC_B, std::vector<float>(H >> 7, 0.0f));
+        const int cpu_batch_cap = C.is_moe ? MAX_MOE_PREFILL_B : MAX_SPEC_B;
+        tl_out_b.assign((size_t)pool.n_threads * cpu_batch_cap, std::vector<float>(H, 0.0f));
+        cpu_xq_b.assign(cpu_batch_cap, std::vector<int8_t>(H, 0));
+        cpu_xs_b.assign(cpu_batch_cap, std::vector<float>(H >> 5, 0.0f));
+        cpu_xbias_b.assign(cpu_batch_cap, std::vector<float>(H >> 5, 0.0f));
+        cpu_xq512_b.assign(cpu_batch_cap, std::vector<int8_t>(H, 0));
+        cpu_xs512_b.assign(cpu_batch_cap, std::vector<float>(H >> 2, 0.0f));
+        cpu_xb128_b.assign(cpu_batch_cap, std::vector<float>(H >> 7, 0.0f));
+        cpu_xs128_b.assign(cpu_batch_cap, std::vector<float>(H >> 7, 0.0f));
         cold_h_b.assign(MAX_SPEC_B, std::vector<float>(I, 0.0f));
         cold_hq_b.assign(MAX_SPEC_B, std::vector<int8_t>(I, 0));
         cold_hq512_b.assign(MAX_SPEC_B, std::vector<int8_t>(I, 0));
@@ -1634,11 +1909,11 @@
                 b_lm_out = make_buf((size_t)Vc * 4ULL, S, DL);
                 b_lm_rb  = make_host_cached_buf((size_t)Vc * 4ULL, S);
                 p_lm_s4  = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_lm_s4, b_lm_s4, b_xn, b_lm_out}, 32, true);
-                const size_t n_lm_b = (ngram_spec_enabled && all_gpu_batch_active) ? (size_t)MAX_NGRAM_B : 1ULL;
+                const size_t n_lm_b = (ngram_spec_enabled && (all_gpu_batch_active || C.is_moe)) ? (size_t)MAX_NGRAM_B : 1ULL;
                 b_lm_topk_tmp = make_buf(n_lm_b * 128ULL * 32ULL * 8ULL, S, DL);
                 b_lm_topk_rb  = make_host_cached_buf(n_lm_b * 256ULL * 8ULL, S);
                 p_lm_topk     = make_pipe_mem(lm_topk_spv, lm_topk_spv_len, {b_lm_out, b_lm_topk_tmp, b_lm_topk_rb}, 28, true);
-                if (ngram_spec_enabled && all_gpu_batch_active) {
+                if (ngram_spec_enabled && (all_gpu_batch_active || C.is_moe)) {
                     b_lm_out_b  = make_buf((size_t)MAX_NGRAM_B * (size_t)Vc * 4ULL, S, DL);
                     p_lm_s4_b   = make_pipe_mem(gemm_s4_batch_spv, gemm_s4_batch_spv_len, {b_lm_s4, b_lm_s4, b_xn_b, b_lm_out_b}, 32, true);
                     p_lm_topk_b = make_pipe_mem(lm_topk_spv, lm_topk_spv_len, {b_lm_out_b, b_lm_topk_tmp, b_lm_topk_rb}, 28, true);
@@ -1679,5 +1954,34 @@
         }
         fflush(stdout);
         return true;
+    }
+
+    // Qwen4-exp final head helper (records output_hc -> b_xn on active cmdbuf; used by step() & eval_step_nll()).
+    void emit_output_hc_to_xn() {
+        const auto& C = model.cfg;
+        if (!C.has_hc || !model.has_output_hc) return;
+        const uint32_t H = (uint32_t)C.hidden_size;
+        const uint32_t W = (uint32_t)C.hc_width();
+        const uint32_t R = (uint32_t)C.hc_low_rank;
+        const float inv_nhc = 1.0f / (float)C.n_hc;
+        struct HcPC { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
+        struct GemvS4PC { uint32_t q, s, xo, yo, M, K, add; float sc; };
+        HcPC h0{0u, 1u, H, (uint32_t)C.n_hc, R, R, model.output_hc_norm_off, C.rms_norm_eps, inv_nhc};
+        dispatch2d(p_hc_ops_attn, &h0, sizeof(h0), (uint32_t)C.n_hc, 1u);
+        barrier();
+        const auto& md = model.output_hc_down;
+        GemvS4PC gd{(uint32_t)(md.off_q >> 4), (uint32_t)(md.off_s >> 2), 0u, 0u, (uint32_t)md.M, (uint32_t)md.K, 0u, inv_nhc};
+        dispatch((md.fmt == FMT_S8 && p_s8_hc_dn.pipe) ? p_s8_hc_dn : p_hc_dn[md.slab_id & 3], &gd, sizeof(gd), ((uint32_t)md.M + 7u) / 8u);
+        barrier();
+        HcPC h1{1u, 1u, H, (uint32_t)C.n_hc, R, R, model.output_hc_norm_off, C.rms_norm_eps, inv_nhc};
+        dispatch(p_hc_ops_attn, &h1, sizeof(h1), (R + 255u) / 256u);
+        barrier();
+        const auto& mu = model.output_hc_up;
+        GemvS4PC gu{(uint32_t)(mu.off_q >> 4), (uint32_t)(mu.off_s >> 2), 0u, 0u, (uint32_t)mu.M, (uint32_t)mu.K, 0u, 1.0f};
+        dispatch((mu.fmt == FMT_S8 && p_s8_hc_up.pipe) ? p_s8_hc_up : p_hc_up[mu.slab_id & 3], &gu, sizeof(gu), ((uint32_t)mu.M + 7u) / 8u);
+        barrier();
+        HcPC h2{2u, 1u, H, (uint32_t)C.n_hc, R, R, model.output_hc_norm_off, C.rms_norm_eps, inv_nhc};
+        dispatch(p_hc_ops_attn, &h2, sizeof(h2), (H + 255u) / 256u);
+        (void)W;
     }
 

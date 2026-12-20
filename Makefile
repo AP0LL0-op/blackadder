@@ -7,7 +7,8 @@ BUILD := build
 SPVS := $(BUILD)/gemv_s4_off.spv $(BUILD)/gemv_s4_gu_act.spv $(BUILD)/gemv_s2_off.spv $(BUILD)/gemm_s2_batch.spv $(BUILD)/gemv_s3_off.spv $(BUILD)/fwht128_vec.spv $(BUILD)/gemm_s4_batch.spv $(BUILD)/gemm_s4_tiled.spv $(BUILD)/quant_x_i8.spv $(BUILD)/gemm_s4_idp.spv $(BUILD)/gemv_s4_trans_off.spv \
         $(BUILD)/bw_probe.spv $(BUILD)/router_fp32.spv $(BUILD)/lm_topk.spv \
         $(BUILD)/rmsnorm.spv $(BUILD)/rmsnorm_fused.spv $(BUILD)/attn_gqa_step.spv $(BUILD)/attn_gqa_prefill.spv $(BUILD)/attn_bidir.spv $(BUILD)/vec_ops.spv \
-        $(BUILD)/deltanet_off.spv $(BUILD)/deltanet_batch.spv $(BUILD)/conv1d_batch.spv $(BUILD)/conv1d_silu.spv $(BUILD)/simhash_1b_gate.spv
+        $(BUILD)/deltanet_off.spv $(BUILD)/deltanet_batch.spv $(BUILD)/conv1d_batch.spv $(BUILD)/conv1d_silu.spv $(BUILD)/simhash_1b_gate.spv \
+        $(BUILD)/hc_ops.spv $(BUILD)/ple_fuse.spv $(BUILD)/indexer_qsa.spv $(BUILD)/gemv_s8_off.spv $(BUILD)/gemm_s8_batch.spv
 
 all: $(BUILD)/orochi
 

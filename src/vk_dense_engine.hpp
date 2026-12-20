@@ -70,13 +70,27 @@ public:
     }
 
     // GPU buffers (4-bit S4 + 3-Tier GPU 2-bit OLS!)
-    VkBuf b_slab0, b_slab1, b_slab2, b_slab3, b_slab_s2, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;
+    VkBuf b_slab0, b_slab1, b_slab2, b_slab3, b_slab_s2, b_slab_s8{}, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;
     VkBuf b_x, b_xn, b_q, b_k, b_v, b_qrot, b_qkv, b_qkv_act, b_z;
     VkBuf b_aout, b_sub, b_gate, b_up, b_h, b_io, b_rb, b_simhash, b_attn_split;
     // True Parallel Batched Vulkan GEMM buffers (B = 1..16, ~4 MB total VRAM!)
     VkBuf b_x_b, b_xn_b, b_q_b, b_k_b, b_v_b, b_qrot_b, b_qkv_b, b_qkv_act_b, b_z_b, b_aout_b, b_sub_b, b_gate_b, b_up_b, b_h_b;
     // MoE batched hot-expert scratch buffers & zero-RAM-overhead online hot-expert swapper
     VkBuf b_egate, b_eup, b_eh, b_eout, b_exp_stg;
+    VkBuf b_moe_xin{}, b_moe_g{}, b_moe_u{}, b_moe_h{}, b_moe_out{};
+    bool moe_grouped_gpu_active = false;
+    // Qwen4-exp Hyper-Connections, Layer-1 PLE, and QSA Sparse Indexer state
+    VkBuf b_hc_x{}, b_hc_xn{}, b_hc_lo_inj{}, b_hc_gate{};
+    VkBuf b_hc_x_b{}, b_hc_xn_b{}, b_hc_lo_inj_b{}, b_hc_gate_b{};
+    VkBuf b_ple_emb_stg{}, b_ple_emb{}, b_ple_k{}, b_ple_v{};
+    VkBuf b_ple_emb_b_stg{}, b_ple_emb_b{}, b_ple_k_b{}, b_ple_v_b{};
+    VkBuf b_ple_conv{}, b_ple_conv_snap{}, b_ple_norm_save{};
+    VkBuf b_idx_q{}, b_idx_k{}, b_idx_qrot{}, b_idx_pool_acc{}, b_idx_pool_acc_snap{};
+    VkBuf b_idx_pool_k{}, b_idx_scores{}, b_idx_sel{}, b_idx_q_b{}, b_idx_k_b{}, b_idx_k_save{};
+    int idx_max_pools = 0, idx_top_pools = 0;
+    bool idx_dense_warned = false;
+    std::vector<int> layer_to_full_idx;
+    std::vector<float> ple_host_buf;
     std::vector<std::vector<int>> exp_slot;      // [L][num_experts]: >=0 GPU slot, <0 CPU slot -(cs+1)
     std::vector<std::vector<uint32_t>> exp_hits; // [L][num_experts]: live router frequency
     uint64_t moe_gpu_hits_total = 0, moe_cpu_misses_total = 0;
@@ -88,6 +102,19 @@ public:
     VkPipe p_s1_q, p_s1_k, p_s1_v, p_s1_o, p_s1_g, p_s1_u, p_s1_d, p_s1_dt, p_s1_qkv, p_s1_z;
     // MoE pipelines (router + batched GPU hot experts across 4 slabs)
     VkPipe p_router, p_sl_eg[4], p_sl_eu[4], p_sl_ed[4], p_s0_eg, p_s0_eu, p_s0_ed, p_s1_eg, p_s1_eu, p_s1_ed, p_eswiglu, p_ered;
+    VkPipe p_sl_eg_m[4]{}, p_sl_eu_m[4]{}, p_sl_ed_m[4]{}, p_eswiglu_m{};
+    VkPipe p_bl_eg_dyn[4]{}, p_bl_eu_dyn[4]{}, p_bl_ed_dyn[4]{}, p_add_sub_dyn{}, p_add_moe_dyn{};
+    // Qwen4-exp Hyper-Connections, PLE, and Sparse Indexer pipelines
+    VkPipe p_hc_ops_attn{}, p_hc_ops_moe{}, p_hc_ops_attn_b{}, p_hc_ops_moe_b{};
+    VkPipe p_hc_dn[4]{}, p_hc_up[4]{}, p_hc_dn_b[4]{}, p_hc_up_b[4]{};
+    VkPipe p_ple_k[4]{}, p_ple_v[4]{}, p_ple_k_b[4]{}, p_ple_v_b[4]{}, p_ple_fuse{}, p_ple_fuse_b{};
+    VkPipe p_idx_q[4]{}, p_idx_k[4]{}, p_idx_q_b[4]{}, p_idx_k_b[4]{}, p_idx_ops{}, p_idx_ops_b{};
+    // Planar 8-bit S8 pipelines (single b_slab_s8 for Q8_0-class qwen4exp non-expert backbone)
+    VkPipe p_s8_q{}, p_s8_k{}, p_s8_v{}, p_s8_o{}, p_s8_g{}, p_s8_u{}, p_s8_d{}, p_s8_qkv{}, p_s8_z{};
+    VkPipe p_s8_hc_dn{}, p_s8_hc_up{}, p_s8_ple_k{}, p_s8_ple_v{}, p_s8_idx_q{}, p_s8_idx_k{};
+    VkPipe p_bs8_q{}, p_bs8_k{}, p_bs8_v{}, p_bs8_o{}, p_bs8_g{}, p_bs8_u{}, p_bs8_d{}, p_bs8_qkv{}, p_bs8_z{};
+    VkPipe p_bs8_hc_dn{}, p_bs8_hc_up{}, p_bs8_ple_k{}, p_bs8_ple_v{}, p_bs8_idx_q{}, p_bs8_idx_k{};
+    bool s8_active = false;
     // Core ops
     VkPipe p_rmsnorm, p_rmsnorm_sub, p_rmsnorm_f, p_rmsnorm_fb, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;
@@ -173,6 +200,7 @@ public:
     std::vector<std::vector<float>> tl_out; // [nt][H] L1-resident thread-private W_down_T accumulators
     static constexpr int MAX_SPEC_B = 16;
     static constexpr int MAX_PREFILL_B = 64;
+    static constexpr int MAX_MOE_PREFILL_B = 64;
     int spec_k = 0;           // 0 = Single-Pass 4-bit GPU + 2-bit Exact-Gate Cold (~15 tok/s!); set OROCHI_SPEC_K=5 for batched verify
     float s2_1tok_gate_thr = -0.10f; // Exact 2-bit W_gate firing threshold for B=1 single-pass (OROCHI_S2_1TOK_THR)
     int spec_draft_k = 384;   // Fast Dual-Brain draft K_COLD (verified 100% exact 17,408/17,408 in 4-bit S4!)

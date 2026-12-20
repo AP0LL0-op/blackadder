@@ -1,0 +1,118 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// OROCHI Pure Vulkan 1.2 — Hyper-Connections Ops for Qwen4 / DeepSeek-V4 (Wave32/Wave64 agnostic)
+// Implements exact qwen4exp_upstream.cpp build_hc_mix + build_hc_combine (no output_norm; norms pre-folded 1+w).
+//   mode 0: grouped RMSNorm over res_hc[b, s, 0..H-1] -> hc_xn[b, s, 0..H-1]
+//           dispatch2d(n_hc, B) x 256
+//   mode 1: in-place SiLU on lo_inj[b, 0..R-1] (leaves inject[R..R+n_hc-1] untouched)
+//           dispatch((B * R + 255) / 256) x 256
+//   mode 2: gated stream collapse -> mixed[b, i] = (1/n_hc) * sum_s(hc_xn[b,s,i] * sigmoid(hc_gate[b,s,i]))
+//           dispatch((B * H + 255) / 256) x 256
+//   mode 3: residual combine -> res_hc[b,s,i] += blk_out[b,i] * (2 * sigmoid(lo_inj[b, R + s]))
+//           dispatch((B * H + 255) / 256) x 256
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer          ResHC  { float res_hc[];  }; // [B, n_hc * H]
+layout(std430, binding = 1) buffer          HcXn   { float hc_xn[];   }; // [B, n_hc * H]
+layout(std430, binding = 2) readonly buffer Misc   { float misc[];    }; // hc_*_norm weights (1+w folded)
+layout(std430, binding = 3) buffer          LoInj  { float lo_inj[];  }; // [B, lo_stride]
+layout(std430, binding = 4) readonly buffer HcGate { float hc_gate[]; }; // [B, n_hc * H]
+layout(std430, binding = 5) readonly buffer BlkOut { float blk_out[]; }; // [B, H]
+layout(std430, binding = 6) writeonly buffer Mixed { float mixed[];   }; // [B, H]
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  B;
+    uint  H;
+    uint  n_hc;
+    uint  R;
+    uint  lo_stride;
+    uint  norm_off;
+    float eps;
+    float inv_nhc;
+} pc;
+
+shared float s_sg[16];
+
+float wg_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg[i];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint W = pc.n_hc * pc.H;
+
+    if (pc.mode == 0u) {
+        uint s = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.y;
+        if (s >= pc.n_hc || b >= pc.B) return;
+        uint tid  = gl_LocalInvocationID.x;
+        uint base = b * W + s * pc.H;
+        uint woff = pc.norm_off + s * pc.H;
+
+        float ss = 0.0;
+        for (uint i = tid; i < pc.H; i += 256u) {
+            float v = res_hc[base + i];
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(wg_sum(ss) / float(pc.H) + pc.eps);
+        for (uint i = tid; i < pc.H; i += 256u) {
+            hc_xn[base + i] = res_hc[base + i] * inv * misc[woff + i];
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint idx = gl_GlobalInvocationID.x;
+        uint tot = pc.B * pc.R;
+        if (idx >= tot) return;
+        uint b = idx / pc.R;
+        uint r = idx - b * pc.R;
+        uint o = b * pc.lo_stride + r;
+        float v = lo_inj[o];
+        lo_inj[o] = v / (1.0 + exp(-v));
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint idx = gl_GlobalInvocationID.x;
+        uint tot = pc.B * pc.H;
+        if (idx >= tot) return;
+        uint b = idx / pc.H;
+        uint i = idx - b * pc.H;
+        uint bbase = b * W + i;
+        float acc = 0.0;
+        for (uint s = 0u; s < pc.n_hc; ++s) {
+            uint o = bbase + s * pc.H;
+            float g = hc_gate[o];
+            float sig = 1.0 / (1.0 + exp(-g));
+            acc = fma(hc_xn[o], sig, acc);
+        }
+        mixed[idx] = acc * pc.inv_nhc;
+        return;
+    }
+
+    // mode == 3u: residual combine res_hc[b, s, i] += blk_out[b, i] * (2 * sigmoid(inject[b, s]))
+    {
+        uint idx = gl_GlobalInvocationID.x;
+        uint tot = pc.B * pc.H;
+        if (idx >= tot) return;
+        uint b = idx / pc.H;
+        uint i = idx - b * pc.H;
+        float bv = blk_out[idx];
+        uint bbase = b * W + i;
+        uint ibase = b * pc.lo_stride + pc.R;
+        for (uint s = 0u; s < pc.n_hc; ++s) {
+            float inj = lo_inj[ibase + s];
+            float w = 2.0 / (1.0 + exp(-inj));
+            res_hc[bbase + s * pc.H] = fma(bv, w, res_hc[bbase + s * pc.H]);
+        }
+    }
+}
