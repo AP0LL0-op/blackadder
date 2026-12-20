@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
             else if (a == "--steps" && i + 1 < argc) cp.steps = std::max(1, std::atoi(argv[++i]));
             else if (a == "--seed" && i + 1 < argc) cp.seed = std::strtoll(argv[++i], nullptr, 10);
             else if (a == "--lora" && i + 1 < argc) cp.lora_specs.push_back(argv[++i]);
-            else if (a == "--vae-chunk" && i + 1 < argc) cp.vae_chunk = std::max(32, std::atoi(argv[++i]));
+            else if (a == "--vae-chunk" && i + 1 < argc) { cp.vae_chunk = std::max(32, std::atoi(argv[++i])); cp.vae_chunk_explicit = true; }
             else if (a == "--vae-overlap" && i + 1 < argc) cp.vae_overlap = std::max(0, std::atoi(argv[++i]));
             else if ((a == "-o" || a == "--out") && i + 1 < argc) cp.out_wav = argv[++i];
             else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
