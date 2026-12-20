@@ -9,6 +9,14 @@
             VkBufferCopy cc{0, 0, b_conv.size};
             vkCmdCopyBuffer(cmd, b_state.buf, b_state_snap.buf, 1, &cs);
             vkCmdCopyBuffer(cmd, b_conv.buf,  b_conv_snap.buf,  1, &cc);
+            if (model.cfg.has_ple && b_ple_conv_snap.size >= b_ple_conv.size) {
+                VkBufferCopy cp{0, 0, b_ple_conv.size};
+                vkCmdCopyBuffer(cmd, b_ple_conv.buf, b_ple_conv_snap.buf, 1, &cp);
+            }
+            if (model.cfg.has_sparse_indexer && b_idx_pool_acc_snap.size >= b_idx_pool_acc.size) {
+                VkBufferCopy ci{0, 0, b_idx_pool_acc.size};
+                vkCmdCopyBuffer(cmd, b_idx_pool_acc.buf, b_idx_pool_acc_snap.buf, 1, &ci);
+            }
             submit_and_wait();
         }
     }
@@ -23,6 +31,14 @@
             VkBufferCopy cc{0, 0, b_conv.size};
             vkCmdCopyBuffer(cmd, b_state_snap.buf, b_state.buf, 1, &cs);
             vkCmdCopyBuffer(cmd, b_conv_snap.buf,  b_conv.buf,  1, &cc);
+            if (model.cfg.has_ple && b_ple_conv_snap.size >= b_ple_conv.size) {
+                VkBufferCopy cp{0, 0, b_ple_conv.size};
+                vkCmdCopyBuffer(cmd, b_ple_conv_snap.buf, b_ple_conv.buf, 1, &cp);
+            }
+            if (model.cfg.has_sparse_indexer && b_idx_pool_acc_snap.size >= b_idx_pool_acc.size) {
+                VkBufferCopy ci{0, 0, b_idx_pool_acc.size};
+                vkCmdCopyBuffer(cmd, b_idx_pool_acc_snap.buf, b_idx_pool_acc.buf, 1, &ci);
+            }
             submit_and_wait();
         }
     }
@@ -858,18 +874,45 @@
         }
     }
 
-    // ~1.1 ms DeltaNet-only rollback replay (ZERO GEMMs, ZERO MLPs!) using saved pre-conv b_xn/b_qkv/b_z
-    void replay_deltanet_fast(int B_keep) {
+    // ~1.1 ms DeltaNet (+ PLE conv + QSA pool_acc) rollback replay using saved pre-conv buffers
+    void replay_deltanet_fast(int B_keep, int pos0 = -1) {
         const auto& C = model.cfg;
         if (!C.has_deltanet || B_keep <= 0 || !b_xn_lin_save.buf || !b_qkv_lin_save.buf || !b_z_lin_save.buf) return;
         const uint32_t H = (uint32_t)C.hidden_size;
         const uint32_t lin_vdim = (uint32_t)std::max(1, C.lin_nv * C.lin_vd);
         const uint32_t lin_c    = (uint32_t)(C.lin_nk * C.lin_kd * 2 + (int)lin_vdim);
         const uint32_t aout_dim = std::max((uint32_t)C.max_q_dim(), lin_vdim);
+        const uint32_t dn_nk    = (uint32_t)C.lin_nk | (C.deltanet_tiled_v ? 0x80000000u : 0u) | (C.has_hc ? 0x40000000u : 0u);
         begin_cmd();
+        if (C.has_ple && pos0 >= 0 && b_ple_norm_save.buf && p_ple_fuse_b.pipe) {
+            struct PlePC { uint32_t mode, B, H, n_hc, pos0, kern, dil, nk, nq, nc, cw; float eps; uint32_t save; };
+            PlePC ppc{1u, (uint32_t)B_keep, H, (uint32_t)C.n_hc, (uint32_t)pos0,
+                      (uint32_t)C.ple_conv_kernel, (uint32_t)C.ple_ngram_size, 0u, 0u, 0u, 0u, C.rms_norm_eps, 0u};
+            dispatch(p_ple_fuse_b, &ppc, sizeof(ppc), (uint32_t)C.n_hc);
+            transfer_barrier();
+        }
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
-            if (!L.is_lin) continue;
+            if (!L.is_lin) {
+                if (C.has_sparse_indexer && L.has_indexer && pos0 >= 0 && b_idx_k_save.buf && p_idx_ops_b.pipe &&
+                    li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
+                    uint32_t fi = (uint32_t)layer_to_full_idx[li];
+                    uint32_t idim = (uint32_t)C.indexer_key_length;
+                    VkBufferCopy ck{(VkDeviceSize)fi * (size_t)MAX_NGRAM_B * idim * 4ULL, 0, (VkDeviceSize)B_keep * idim * 4ULL};
+                    vkCmdCopyBuffer(cmd, b_idx_k_save.buf, b_idx_k_b.buf, 1, &ck);
+                    transfer_barrier();
+                    struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
+                    uint32_t n_comp = ((uint32_t)(pos0 + B_keep)) / (uint32_t)std::max(1, C.indexer_compress_ratio);
+                    IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos0, (uint32_t)B_keep,
+                              idim, (uint32_t)C.indexer_head_count, (uint32_t)C.layer_rot_dim(li),
+                              (uint32_t)C.indexer_compress_ratio, n_comp, (uint32_t)idx_top_pools,
+                              L.idx_k_norm_off, L.idx_q_norm_off, C.rms_norm_eps,
+                              C.layer_rope_theta(li), 1.0f / std::sqrt((float)idim)};
+                    dispatch(p_idx_ops_b, &ipc, sizeof(ipc), 1u);
+                    transfer_barrier();
+                }
+                continue;
+            }
             VkBufferCopy c_xn{(VkDeviceSize)L.lin_idx * (size_t)MAX_NGRAM_B * H * 4ULL, 0, (VkDeviceSize)B_keep * H * 4ULL};
             VkBufferCopy c_qk{(VkDeviceSize)L.lin_idx * (size_t)MAX_NGRAM_B * lin_c * 4ULL, 0, (VkDeviceSize)B_keep * lin_c * 4ULL};
             VkBufferCopy c_z {(VkDeviceSize)L.lin_idx * (size_t)MAX_NGRAM_B * lin_vdim * 4ULL, 0, (VkDeviceSize)B_keep * lin_vdim * 4ULL};
@@ -881,7 +924,7 @@
             dispatch(p_conv1d_b, &cpc, sizeof(cpc), (lin_c + 255u) / 256u);
             barrier();
             struct DnBPC { uint32_t li, nk, nv, H, al, dt, nw, ia, ib; float eps, qsc; uint32_t B, lc, aod; } dpc{
-                (uint32_t)L.lin_idx, (uint32_t)C.lin_nk | (C.deltanet_tiled_v ? 0x80000000u : 0u), (uint32_t)C.lin_nv, H,
+                (uint32_t)L.lin_idx, dn_nk, (uint32_t)C.lin_nv, H,
                 L.alog_off, L.dt_bias_off, L.lin_norm_off, L.in_a_off, L.in_b_off,
                 C.rms_norm_eps, 1.0f / std::sqrt((float)C.lin_kd), (uint32_t)B_keep, lin_c, aout_dim
             };
@@ -953,7 +996,7 @@
                 std::vector<int> keep_recent = recent_toks;
                 restore_state();
                 recent_toks = keep_recent;
-                replay_deltanet_fast(m_end + 1);
+                replay_deltanet_fast(m_end + 1, pos_cur);
                 for (int b = 0; b <= m_end; ++b) kv_tok_ids.push_back(draft[b]);
             } else if (kv_tok_ids.size() > (size_t)(pos_cur + m_end + 1)) {
                 kv_tok_ids.resize((size_t)(pos_cur + m_end + 1));
@@ -1083,17 +1126,102 @@
         uint32_t lin_c = (uint32_t)(C.lin_nk * C.lin_kd * 2 + C.lin_nv * C.lin_vd);
         uint32_t aout_dim = std::max(q_dim, lin_vdim);
         VecPC va_b{1, (uint32_t)(B * H), 1.0f, 0};
+        struct HcPC  { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
+        struct PlePC { uint32_t mode, B, H, n_hc, pos0, kern, dil, nk, nq, nc, cw; float eps; uint32_t save; };
+        struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
+        const float inv_nhc = C.has_hc ? (1.0f / (float)C.n_hc) : 1.0f;
+        const uint32_t hc_lo_str = C.has_hc ? (uint32_t)(C.hc_low_rank + C.n_hc) : 0u;
+        const uint32_t dn_nk = (uint32_t)C.lin_nk | (C.deltanet_tiled_v ? 0x80000000u : 0u) | (C.has_hc ? 0x40000000u : 0u);
+        auto emit_hc_mix_b = [&](uint32_t norm_off, const S4Matrix& m_dn, const S4Matrix& m_up, uint32_t lo_str) {
+            HcPC h0{0u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
+            dispatch2d(p_hc_ops_attn_b, &h0, sizeof(h0), (uint32_t)C.n_hc, (uint32_t)B);
+            barrier();
+            GemmBatchPC gd{(uint32_t)(m_dn.off_q >> 4), (uint32_t)(m_dn.off_s >> 2),
+                           (uint32_t)(C.hc_width() >> 2), lo_str, (uint32_t)m_dn.M, (uint32_t)m_dn.K, (uint32_t)B, inv_nhc};
+            dispatch2d(p_hc_dn_b[m_dn.slab_id & 3], &gd, sizeof(gd), ((uint32_t)m_dn.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+            barrier();
+            HcPC h1{1u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
+            dispatch(p_hc_ops_attn_b, &h1, sizeof(h1), ((uint32_t)(B * C.hc_low_rank) + 255u) / 256u);
+            barrier();
+            GemmBatchPC gu{(uint32_t)(m_up.off_q >> 4), (uint32_t)(m_up.off_s >> 2),
+                           lo_str >> 2u, (uint32_t)C.hc_width(), (uint32_t)m_up.M, (uint32_t)m_up.K, (uint32_t)B, 1.0f};
+            dispatch2d(p_hc_up_b[m_up.slab_id & 3], &gu, sizeof(gu), ((uint32_t)m_up.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+            barrier();
+            HcPC h2{2u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
+            dispatch(p_hc_ops_attn_b, &h2, sizeof(h2), ((uint32_t)(B * H) + 255u) / 256u);
+            barrier();
+        };
+        auto emit_hc_combine_b = [&](const VkPipe& hp, uint32_t lo_str) {
+            HcPC h3{3u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, 0u, C.rms_norm_eps, inv_nhc};
+            dispatch(hp, &h3, sizeof(h3), ((uint32_t)(B * H) + 255u) / 256u);
+            barrier();
+        };
+        if (C.has_ple) {
+            const size_t ple_f = (size_t)C.ple_num_heads * (size_t)C.ple_dim;
+            if (!model.ple_mmap.lookup_batch(kv_tok_ids.data(), (int)kv_tok_ids.size(), pos0, B, 0, C, ple_host_buf.data())) {
+                fprintf(stderr, "[OROCHI ERR] PLE lookup_batch failed at pos0=%d B=%d!\n", pos0, B);
+                std::exit(1);
+            }
+            std::memcpy(b_ple_emb_b_stg.mapped, ple_host_buf.data(), (size_t)B * ple_f * 4ULL);
+        }
+        bool pending_hc_moe_combine = false;
+        if (C.has_hc) {
+            for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);
+            begin_cmd();
+            if (pos0 == 0) {
+                if (C.has_ple) vkCmdFillBuffer(cmd, b_ple_conv.buf, 0, b_ple_conv.size, 0);
+                if (C.has_sparse_indexer && b_idx_pool_acc.buf) vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
+            }
+            std::vector<VkBufferCopy> hc_emb_copies;
+            hc_emb_copies.reserve((size_t)B * (size_t)C.n_hc);
+            for (int b = 0; b < B; ++b)
+                for (int s = 0; s < C.n_hc; ++s)
+                    hc_emb_copies.push_back({(VkDeviceSize)b * H * 4ULL, (VkDeviceSize)(b * C.n_hc + s) * H * 4ULL, (VkDeviceSize)H * 4ULL});
+            vkCmdCopyBuffer(cmd, b_io.buf, b_hc_x_b.buf, (uint32_t)hc_emb_copies.size(), hc_emb_copies.data());
+            if (C.has_ple) {
+                VkBufferCopy c_ple{0, 0, (VkDeviceSize)((size_t)B * (size_t)C.ple_num_heads * (size_t)C.ple_dim * 4ULL)};
+                vkCmdCopyBuffer(cmd, b_ple_emb_b_stg.buf, b_ple_emb_b.buf, 1, &c_ple);
+            }
+            submit_and_wait();
+        }
 
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
             for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);
             begin_cmd();
-            VkBufferCopy c_xb_in{0, 0, (VkDeviceSize)B * H * 4};
-            vkCmdCopyBuffer(cmd, b_io.buf, b_x_b.buf, 1, &c_xb_in);
-            transfer_barrier();
-            RmsPC r1{L.in_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
-            dispatch(p_rmsnorm_b, &r1, sizeof(r1), (uint32_t)B);
-            barrier();
+            if (C.has_hc) {
+                if (pending_hc_moe_combine) {
+                    VkBufferCopy c_xb_in{0, 0, (VkDeviceSize)B * H * 4};
+                    vkCmdCopyBuffer(cmd, b_io.buf, b_x_b.buf, 1, &c_xb_in);
+                    transfer_barrier();
+                    emit_hc_combine_b(p_hc_ops_moe_b, hc_lo_str);
+                    pending_hc_moe_combine = false;
+                }
+                if (C.has_ple && L.has_ple) {
+                    const uint32_t ple_f = (uint32_t)(C.ple_num_heads * C.ple_dim);
+                    GemmBatchPC pk{(uint32_t)(L.ple_key.off_q >> 4), (uint32_t)(L.ple_key.off_s >> 2),
+                                   ple_f >> 2u, (uint32_t)C.hc_width(), (uint32_t)L.ple_key.M, (uint32_t)L.ple_key.K, (uint32_t)B, 1.0f};
+                    GemmBatchPC pv{(uint32_t)(L.ple_value.off_q >> 4), (uint32_t)(L.ple_value.off_s >> 2),
+                                   ple_f >> 2u, (uint32_t)H, (uint32_t)L.ple_value.M, (uint32_t)L.ple_value.K, (uint32_t)B, 1.0f};
+                    dispatch2d(p_ple_k_b[L.ple_key.slab_id & 3],   &pk, sizeof(pk), ((uint32_t)L.ple_key.M + 15u) / 16u,   ((uint32_t)B + 15u) / 16u);
+                    dispatch2d(p_ple_v_b[L.ple_value.slab_id & 3], &pv, sizeof(pv), ((uint32_t)L.ple_value.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                    barrier();
+                    PlePC ppc{0u, (uint32_t)B, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)pos0,
+                              (uint32_t)C.ple_conv_kernel, (uint32_t)C.ple_ngram_size,
+                              L.ple_norm_key_off, L.ple_norm_query_off, L.ple_norm_conv_off, L.ple_conv1d_off,
+                              C.rms_norm_eps, (ngram_spec_saving && B <= MAX_NGRAM_B && b_ple_norm_save.buf) ? 1u : 0u};
+                    dispatch(p_ple_fuse_b, &ppc, sizeof(ppc), (uint32_t)C.n_hc);
+                    barrier();
+                }
+                emit_hc_mix_b(L.hc_attn_norm_off, L.hc_attn_down_inject, L.hc_attn_up, hc_lo_str);
+            } else {
+                VkBufferCopy c_xb_in{0, 0, (VkDeviceSize)B * H * 4};
+                vkCmdCopyBuffer(cmd, b_io.buf, b_x_b.buf, 1, &c_xb_in);
+                transfer_barrier();
+                RmsPC r1{L.in_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
+                dispatch(p_rmsnorm_b, &r1, sizeof(r1), (uint32_t)B);
+                barrier();
+            }
 
             if (L.is_lin) {
                 quant_in(p_qx_xn, (uint32_t)H, (uint32_t)H);
@@ -1115,7 +1243,7 @@
                 dispatch(p_conv1d_b, &cpc, sizeof(cpc), (lin_c + 255u) / 256u);
                 barrier();
                 struct DnBPC { uint32_t li, nk, nv, H, al, dt, nw, ia, ib; float eps, qsc; uint32_t B, lc, aod; } dpc{
-                    (uint32_t)L.lin_idx, (uint32_t)C.lin_nk | (C.deltanet_tiled_v ? 0x80000000u : 0u), (uint32_t)C.lin_nv, (uint32_t)H,
+                    (uint32_t)L.lin_idx, dn_nk, (uint32_t)C.lin_nv, (uint32_t)H,
                     L.alog_off, L.dt_bias_off, L.lin_norm_off, L.in_a_off, L.in_b_off,
                     C.rms_norm_eps, 1.0f / std::sqrt((float)C.lin_kd), (uint32_t)B, lin_c, aout_dim
                 };
@@ -1130,6 +1258,31 @@
                 float l_theta = C.layer_rope_theta(li);
                 float l_asc   = (C.attn_scale_override > 0.0f) ? C.attn_scale_override : (1.0f / std::sqrt((float)lhd));
                 uint32_t win_len = (L.is_sliding && C.sliding_window > 0) ? (uint32_t)C.sliding_window : 0u;
+                if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
+                    uint32_t fi = (uint32_t)layer_to_full_idx[li];
+                    uint32_t idim = (uint32_t)C.indexer_key_length;
+                    GemmBatchPC pk{(uint32_t)(L.idx_k.off_q >> 4), (uint32_t)(L.idx_k.off_s >> 2),
+                                   (uint32_t)(H >> 2), idim, (uint32_t)L.idx_k.M, (uint32_t)L.idx_k.K, (uint32_t)B, 1.0f};
+                    dispatch2d(p_idx_k_b[L.idx_k.slab_id & 3], &pk, sizeof(pk), ((uint32_t)L.idx_k.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                    if (ngram_spec_saving && b_idx_k_save.buf && B <= MAX_NGRAM_B) {
+                        transfer_barrier();
+                        VkBufferCopy ck{0, (VkDeviceSize)fi * (size_t)MAX_NGRAM_B * idim * 4ULL, (VkDeviceSize)B * idim * 4ULL};
+                        vkCmdCopyBuffer(cmd, b_idx_k_b.buf, b_idx_k_save.buf, 1, &ck);
+                        transfer_barrier();
+                    } else {
+                        barrier();
+                    }
+                    uint32_t n_comp = ((uint32_t)(pos0 + B)) / (uint32_t)std::max(1, C.indexer_compress_ratio);
+                    IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos0, (uint32_t)B,
+                              idim, (uint32_t)C.indexer_head_count, lrd, (uint32_t)C.indexer_compress_ratio,
+                              n_comp, (uint32_t)idx_top_pools, L.idx_k_norm_off, L.idx_q_norm_off,
+                              C.rms_norm_eps, l_theta, 1.0f / std::sqrt((float)idim)};
+                    dispatch(p_idx_ops_b, &ipc, sizeof(ipc), 1u);
+                    if (pos0 + B > C.indexer_top_k && !idx_dense_warned) {
+                        idx_dense_warned = true;
+                        fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: dense attn active until M2 attn_gqa sparse hook is merged.\n", pos0 + B - 1, C.indexer_top_k);
+                    }
+                }
                 quant_in(p_qx_xn, (uint32_t)H, (uint32_t)H);
                 emit_i(p_bl_q, p_bl_i_q, L.wq, (uint32_t)H, q_proj_out);
                 emit_i(p_bl_k, p_bl_i_k, L.wk, (uint32_t)H, kv_dim);
@@ -1161,11 +1314,16 @@
                 emit_i(p_bl_o, p_bl_i_o, L.wo, aout_dim, (uint32_t)H);
             }
             barrier();
-            dispatch(p_add_sub_b, &va_b, sizeof(va_b), ((uint32_t)(B * H) + 255u) / 256u);
-            barrier();
-            RmsPC r2{L.post_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
-            dispatch(p_rmsnorm_b, &r2, sizeof(r2), (uint32_t)B);
-            barrier();
+            if (C.has_hc) {
+                emit_hc_combine_b(p_hc_ops_attn_b, hc_lo_str);
+                emit_hc_mix_b(L.hc_ffn_norm_off, L.hc_ffn_down_inject, L.hc_ffn_up, hc_lo_str);
+            } else {
+                dispatch(p_add_sub_b, &va_b, sizeof(va_b), ((uint32_t)(B * H) + 255u) / 256u);
+                barrier();
+                RmsPC r2{L.post_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
+                dispatch(p_rmsnorm_b, &r2, sizeof(r2), (uint32_t)B);
+                barrier();
+            }
 
             if (L.is_dense_layer) {
                 // Full-GPU B=1..64 Batched GEMM (DP4A B>=32) for dense replace layers!
@@ -1276,6 +1434,10 @@
 
             // Submit ALL GPU Hot Experts + Shared Expert in ONE async Vulkan cmdbuf while CPU runs Batched Cold Experts!
             begin_cmd();
+            if (C.has_hc) {
+                vkCmdFillBuffer(cmd, b_x_b.buf, 0, (VkDeviceSize)B * H * 4ULL, 0);
+                transfer_barrier();
+            }
             if (L.has_shared_expert && !L.has_shared_gate) {
                 dispatch(p_add_sub_b, &va_b, sizeof(va_b), ((uint32_t)(B * H) + 255u) / 256u);
                 barrier();
@@ -1446,17 +1608,30 @@
                 float* dst = X_b[b].data();
                 for (int i = 0; i < H; ++i) dst[i] = gx[i] + cs[i];
             }
+            if (C.has_hc) pending_hc_moe_combine = true;
         }
         int match_end = B - 1;
         if (!skip_lm && out_next_toks) {
             for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);
             begin_cmd();
-            VkBufferCopy c_fin_in{0, 0, (VkDeviceSize)B * H * 4};
-            vkCmdCopyBuffer(cmd, b_io.buf, b_x_b.buf, 1, &c_fin_in);
-            transfer_barrier();
-            RmsPC rf{model.final_norm_off, (uint32_t)H, C.rms_norm_eps, opw};
-            dispatch(p_rmsnorm_b, &rf, sizeof(rf), (uint32_t)B);
-            transfer_barrier();
+            if (C.has_hc) {
+                if (pending_hc_moe_combine) {
+                    VkBufferCopy c_fin_in{0, 0, (VkDeviceSize)B * H * 4};
+                    vkCmdCopyBuffer(cmd, b_io.buf, b_x_b.buf, 1, &c_fin_in);
+                    transfer_barrier();
+                    emit_hc_combine_b(p_hc_ops_moe_b, hc_lo_str);
+                    pending_hc_moe_combine = false;
+                }
+                emit_hc_mix_b(model.output_hc_norm_off, model.output_hc_down, model.output_hc_up, (uint32_t)C.hc_low_rank);
+                transfer_barrier();
+            } else {
+                VkBufferCopy c_fin_in{0, 0, (VkDeviceSize)B * H * 4};
+                vkCmdCopyBuffer(cmd, b_io.buf, b_x_b.buf, 1, &c_fin_in);
+                transfer_barrier();
+                RmsPC rf{model.final_norm_off, (uint32_t)H, C.rms_norm_eps, opw};
+                dispatch(p_rmsnorm_b, &rf, sizeof(rf), (uint32_t)B);
+                transfer_barrier();
+            }
             VkBufferCopy c_rb_fn{0, 0, (VkDeviceSize)B * H * 4};
             vkCmdCopyBuffer(cmd, b_xn_b.buf, b_rb.buf, 1, &c_rb_fn);
             const bool use_gpu_blm = gpu_lm_active && p_lm_s4_b.pipe && p_lm_topk_b.pipe && B <= MAX_NGRAM_B && !lm_full_rerank;

@@ -79,6 +79,18 @@ public:
     VkBuf b_egate, b_eup, b_eh, b_eout, b_exp_stg;
     VkBuf b_moe_xin{}, b_moe_g{}, b_moe_u{}, b_moe_h{}, b_moe_out{};
     bool moe_grouped_gpu_active = false;
+    // Qwen4-exp Hyper-Connections, Layer-1 PLE, and QSA Sparse Indexer state
+    VkBuf b_hc_x{}, b_hc_xn{}, b_hc_lo_inj{}, b_hc_gate{};
+    VkBuf b_hc_x_b{}, b_hc_xn_b{}, b_hc_lo_inj_b{}, b_hc_gate_b{};
+    VkBuf b_ple_emb_stg{}, b_ple_emb{}, b_ple_k{}, b_ple_v{};
+    VkBuf b_ple_emb_b_stg{}, b_ple_emb_b{}, b_ple_k_b{}, b_ple_v_b{};
+    VkBuf b_ple_conv{}, b_ple_conv_snap{}, b_ple_norm_save{};
+    VkBuf b_idx_q{}, b_idx_k{}, b_idx_qrot{}, b_idx_pool_acc{}, b_idx_pool_acc_snap{};
+    VkBuf b_idx_pool_k{}, b_idx_scores{}, b_idx_sel{}, b_idx_q_b{}, b_idx_k_b{}, b_idx_k_save{};
+    int idx_max_pools = 0, idx_top_pools = 0;
+    bool idx_dense_warned = false;
+    std::vector<int> layer_to_full_idx;
+    std::vector<float> ple_host_buf;
     std::vector<std::vector<int>> exp_slot;      // [L][num_experts]: >=0 GPU slot, <0 CPU slot -(cs+1)
     std::vector<std::vector<uint32_t>> exp_hits; // [L][num_experts]: live router frequency
     uint64_t moe_gpu_hits_total = 0, moe_cpu_misses_total = 0;
@@ -92,6 +104,11 @@ public:
     VkPipe p_router, p_sl_eg[4], p_sl_eu[4], p_sl_ed[4], p_s0_eg, p_s0_eu, p_s0_ed, p_s1_eg, p_s1_eu, p_s1_ed, p_eswiglu, p_ered;
     VkPipe p_sl_eg_m[4]{}, p_sl_eu_m[4]{}, p_sl_ed_m[4]{}, p_eswiglu_m{};
     VkPipe p_bl_eg_dyn[4]{}, p_bl_eu_dyn[4]{}, p_bl_ed_dyn[4]{}, p_add_sub_dyn{}, p_add_moe_dyn{};
+    // Qwen4-exp Hyper-Connections, PLE, and Sparse Indexer pipelines
+    VkPipe p_hc_ops_attn{}, p_hc_ops_moe{}, p_hc_ops_attn_b{}, p_hc_ops_moe_b{};
+    VkPipe p_hc_dn[4]{}, p_hc_up[4]{}, p_hc_dn_b[4]{}, p_hc_up_b[4]{};
+    VkPipe p_ple_k[4]{}, p_ple_v[4]{}, p_ple_k_b[4]{}, p_ple_v_b[4]{}, p_ple_fuse{}, p_ple_fuse_b{};
+    VkPipe p_idx_q[4]{}, p_idx_k[4]{}, p_idx_q_b[4]{}, p_idx_k_b[4]{}, p_idx_ops{}, p_idx_ops_b{};
     // Core ops
     VkPipe p_rmsnorm, p_rmsnorm_sub, p_rmsnorm_f, p_rmsnorm_fb, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;

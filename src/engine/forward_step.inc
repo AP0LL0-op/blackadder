@@ -33,9 +33,33 @@
             for (int i = 0; i < H; ++i) io[i] *= inv;
         }
 
+        if (C.has_ple) {
+            const size_t ple_f = (size_t)C.ple_num_heads * (size_t)C.ple_dim;
+            if (!model.ple_mmap.lookup_token(kv_tok_ids.data(), (int)kv_tok_ids.size(), pos, 0, C, ple_host_buf.data())) {
+                fprintf(stderr, "[OROCHI ERR] PLE lookup_token failed at pos=%d!\n", pos);
+                std::exit(1);
+            }
+            std::memcpy(b_ple_emb_stg.mapped, ple_host_buf.data(), ple_f * 4ULL);
+        }
+
         begin_cmd();
-        VkBufferCopy c_emb{0, 0, (VkDeviceSize)H * 4};
-        vkCmdCopyBuffer(cmd, b_io.buf, b_x.buf, 1, &c_emb);
+        if (pos == 0) {
+            if (C.has_ple) vkCmdFillBuffer(cmd, b_ple_conv.buf, 0, b_ple_conv.size, 0);
+            if (C.has_sparse_indexer && b_idx_pool_acc.buf) vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
+        }
+        if (C.has_hc) {
+            for (int s = 0; s < C.n_hc; ++s) {
+                VkBufferCopy c_emb{0, (VkDeviceSize)s * H * 4ULL, (VkDeviceSize)H * 4ULL};
+                vkCmdCopyBuffer(cmd, b_io.buf, b_hc_x.buf, 1, &c_emb);
+            }
+        } else {
+            VkBufferCopy c_emb{0, 0, (VkDeviceSize)H * 4};
+            vkCmdCopyBuffer(cmd, b_io.buf, b_x.buf, 1, &c_emb);
+        }
+        if (C.has_ple) {
+            VkBufferCopy c_ple{0, 0, (VkDeviceSize)((size_t)C.ple_num_heads * (size_t)C.ple_dim * 4ULL)};
+            vkCmdCopyBuffer(cmd, b_ple_emb_stg.buf, b_ple_emb.buf, 1, &c_ple);
+        }
         transfer_barrier();
 
         struct GemvS4PC      { uint32_t q, s, xo, yo, M, K, add; float sc; };
@@ -54,6 +78,33 @@
             GemvS4PC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2), 0, 0, (uint32_t)m.M, (uint32_t)m.K, 0, 1.0f};
             dispatch(sl[m.slab_id & 3], &pc, sizeof(pc), ((uint32_t)m.M + 7u) / 8u);
         };
+        struct HcPC  { uint32_t mode, B, H, n_hc, R, lo_stride, norm_off; float eps, inv_nhc; };
+        struct PlePC { uint32_t mode, B, H, n_hc, pos0, kern, dil, nk, nq, nc, cw; float eps; uint32_t save; };
+        struct IdxPC { uint32_t mode, full_idx, max_pools, pos0, B, idx_dim, n_h, rot_dim, kpool, n_complete, top_pools, k_norm_off, q_norm_off; float eps, rope_theta, inv_sqrt_d; };
+        const float inv_nhc = C.has_hc ? (1.0f / (float)C.n_hc) : 1.0f;
+        const uint32_t hc_lo_str = C.has_hc ? (uint32_t)(C.hc_low_rank + C.n_hc) : 0u;
+        auto emit_hc_mix_1 = [&](uint32_t norm_off, const S4Matrix& m_dn, const S4Matrix& m_up, uint32_t lo_str) {
+            HcPC h0{0u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
+            dispatch2d(p_hc_ops_attn, &h0, sizeof(h0), (uint32_t)C.n_hc, 1u);
+            barrier();
+            GemvS4PC gd{(uint32_t)(m_dn.off_q >> 4), (uint32_t)(m_dn.off_s >> 2), 0u, 0u, (uint32_t)m_dn.M, (uint32_t)m_dn.K, 0u, inv_nhc};
+            dispatch(p_hc_dn[m_dn.slab_id & 3], &gd, sizeof(gd), ((uint32_t)m_dn.M + 7u) / 8u);
+            barrier();
+            HcPC h1{1u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
+            dispatch(p_hc_ops_attn, &h1, sizeof(h1), ((uint32_t)C.hc_low_rank + 255u) / 256u);
+            barrier();
+            GemvS4PC gu{(uint32_t)(m_up.off_q >> 4), (uint32_t)(m_up.off_s >> 2), 0u, 0u, (uint32_t)m_up.M, (uint32_t)m_up.K, 0u, 1.0f};
+            dispatch(p_hc_up[m_up.slab_id & 3], &gu, sizeof(gu), ((uint32_t)m_up.M + 7u) / 8u);
+            barrier();
+            HcPC h2{2u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, norm_off, C.rms_norm_eps, inv_nhc};
+            dispatch(p_hc_ops_attn, &h2, sizeof(h2), ((uint32_t)H + 255u) / 256u);
+            barrier();
+        };
+        auto emit_hc_combine_1 = [&](const VkPipe& hp, uint32_t lo_str) {
+            HcPC h3{3u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, lo_str, 0u, C.rms_norm_eps, inv_nhc};
+            dispatch(hp, &h3, sizeof(h3), ((uint32_t)H + 255u) / 256u);
+            barrier();
+        };
 
         uint32_t opw = C.one_plus_w_norm ? 1u : 0u;
         const float post_eps = (C.post_norm_eps > 0.0f) ? C.post_norm_eps : C.rms_norm_eps;
@@ -64,7 +115,21 @@
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
 
-            if (!xn_ready) {
+            if (C.has_ple && L.has_ple) {
+                emit_s4(p_ple_k, L.ple_key);
+                emit_s4(p_ple_v, L.ple_value);
+                barrier();
+                PlePC ppc{0u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)pos,
+                          (uint32_t)C.ple_conv_kernel, (uint32_t)C.ple_ngram_size,
+                          L.ple_norm_key_off, L.ple_norm_query_off, L.ple_norm_conv_off, L.ple_conv1d_off,
+                          C.rms_norm_eps, 0u};
+                dispatch(p_ple_fuse, &ppc, sizeof(ppc), (uint32_t)C.n_hc);
+                barrier();
+            }
+
+            if (C.has_hc) {
+                emit_hc_mix_1(L.hc_attn_norm_off, L.hc_attn_down_inject, L.hc_attn_up, hc_lo_str);
+            } else if (!xn_ready) {
                 RmsFusedPC r1{0u, (uint32_t)H, 0u, L.in_ln_off, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
                 dispatch(p_rmsnorm_f, &r1, sizeof(r1), 1);
                 barrier();
@@ -80,8 +145,9 @@
                 };
                 dispatch(p_conv1d, &cpc, sizeof(cpc), (lin_c + 255u) / 256u);
                 barrier();
+                uint32_t dn_nk = (uint32_t)C.lin_nk | (C.deltanet_tiled_v ? 0x80000000u : 0u) | (C.has_hc ? 0x40000000u : 0u);
                 struct DnPC { uint32_t li, nk, nv, H, al, dt, nw, ia, ib; float eps, qsc; } dpc{
-                    (uint32_t)L.lin_idx, (uint32_t)C.lin_nk | (C.deltanet_tiled_v ? 0x80000000u : 0u), (uint32_t)C.lin_nv, (uint32_t)H,
+                    (uint32_t)L.lin_idx, dn_nk, (uint32_t)C.lin_nv, (uint32_t)H,
                     L.alog_off, L.dt_bias_off, L.lin_norm_off, L.in_a_off, L.in_b_off,
                     C.rms_norm_eps, 1.0f / std::sqrt((float)C.lin_kd)
                 };
@@ -89,6 +155,22 @@
                 barrier();
                 emit_s4(p_sl_o, L.wout);
             } else {
+                if (C.has_sparse_indexer && L.has_indexer && li < (int)layer_to_full_idx.size() && layer_to_full_idx[li] >= 0) {
+                    emit_s4(p_idx_k, L.idx_k);
+                    barrier();
+                    uint32_t fi = (uint32_t)layer_to_full_idx[li];
+                    uint32_t n_comp = ((uint32_t)pos + 1u) / (uint32_t)std::max(1, C.indexer_compress_ratio);
+                    IdxPC ipc{0u, fi, (uint32_t)idx_max_pools, (uint32_t)pos, 1u,
+                              (uint32_t)C.indexer_key_length, (uint32_t)C.indexer_head_count,
+                              (uint32_t)C.layer_rot_dim(li), (uint32_t)C.indexer_compress_ratio,
+                              n_comp, (uint32_t)idx_top_pools, L.idx_k_norm_off, L.idx_q_norm_off,
+                              C.rms_norm_eps, C.layer_rope_theta(li), 1.0f / std::sqrt((float)C.indexer_key_length)};
+                    dispatch(p_idx_ops, &ipc, sizeof(ipc), 1u);
+                    if (pos >= C.indexer_top_k && !idx_dense_warned) {
+                        idx_dense_warned = true;
+                        fprintf(stderr, "[OROCHI QSA WARN] pos=%d >= top_k=%d: dense attn active until M2 attn_gqa sparse hook is merged.\n", pos, C.indexer_top_k);
+                    }
+                }
                 emit_s4(p_sl_q, L.wq);
                 emit_s4(p_sl_k, L.wk);
                 if (!L.k_eq_v) emit_s4(p_sl_v, L.wv);
@@ -149,7 +231,10 @@
             }
             barrier();
             VecPC va{1, (uint32_t)H, 1.0f, 0};
-            if (L.has_post_norms) {
+            if (C.has_hc) {
+                emit_hc_combine_1(p_hc_ops_attn, hc_lo_str);
+                emit_hc_mix_1(L.hc_ffn_norm_off, L.hc_ffn_down_inject, L.hc_ffn_up, hc_lo_str);
+            } else if (L.has_post_norms) {
                 RmsFusedPC rpa{2u, (uint32_t)H, L.post_ln_off, L.pre_ff_ln_off, post_eps, C.rms_norm_eps, 1.0f, opw};
                 dispatch(p_rmsnorm_f, &rpa, sizeof(rpa), 1);
                 barrier();
@@ -217,6 +302,10 @@
 
                 // Submit GPU hot experts + shared expert WITHOUT blocking so CPU cold experts overlap 100%!
                 begin_cmd();
+                if (C.has_hc) {
+                    vkCmdFillBuffer(cmd, b_x.buf, 0, (VkDeviceSize)H * 4ULL, 0);
+                    transfer_barrier();
+                }
                 if (!gpu_hits.empty()) {
                     const VkPipe& peg = p_sl_eg[L.gpu_exp_slab & 3];
                     const VkPipe& peu = p_sl_eu[L.gpu_exp_slab & 3];
@@ -251,7 +340,7 @@
                 ORO_VK_CHECK(vkResetFences(dev, 1, &sync_fence));
                 ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, sync_fence));
 
-                // Run cold experts in parallel on AVX2 while GPU executes!
+                // Run cold experts in parallel on AVX-512 VNNI / AVX2 while GPU executes!
                 if (!cpu_misses.empty()) run_cpu_moe_experts(L, cpu_x.data(), cpu_misses, cpu_sub.data());
                 ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
 
@@ -260,6 +349,9 @@
                     std::memcpy(io, cpu_sub.data(), (size_t)H * 4);
                     dispatch(p_add_io, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
                     barrier();
+                }
+                if (C.has_hc) {
+                    emit_hc_combine_1(p_hc_ops_moe, hc_lo_str);
                 }
             } else if (L.mlp_on_gpu && L.gpu_exp_slab == 3) {
                 if (in_spec_draft && !probe_prompt_hm && !draft_skip_mlp_mask.empty() && draft_skip_mlp_mask[li]) {
@@ -727,7 +819,10 @@
             submit_and_wait();
             return 0;
         }
-        if (!xn_ready) {
+        if (C.has_hc) {
+            emit_output_hc_to_xn();
+            transfer_barrier();
+        } else if (!xn_ready) {
             RmsFusedPC rf{0u, (uint32_t)H, 0u, model.final_norm_off, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
             dispatch(p_rmsnorm_f, &rf, sizeof(rf), 1);
             transfer_barrier();

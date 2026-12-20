@@ -8,8 +8,12 @@
         uint32_t opw = C.one_plus_w_norm ? 1u : 0u;
         struct RmsPC { uint32_t w, N; float eps; uint32_t opw; };
         begin_cmd();
-        RmsPC rf{model.final_norm_off, (uint32_t)H, C.rms_norm_eps, opw};
-        dispatch(p_rmsnorm, &rf, sizeof(rf), 1);
+        if (C.has_hc) {
+            emit_output_hc_to_xn();
+        } else {
+            RmsPC rf{model.final_norm_off, (uint32_t)H, C.rms_norm_eps, opw};
+            dispatch(p_rmsnorm, &rf, sizeof(rf), 1);
+        }
         transfer_barrier();
         VkBufferCopy c_fn{0, 0, (VkDeviceSize)H * 4};
         vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_fn);
@@ -310,10 +314,14 @@
         ngram_cooldown = 0;
         ngram_zero_streak = 0;
         for (auto& v : stp_trace) std::fill(v.begin(), v.end(), 0.0f);
-        if (model.cfg.has_deltanet) {
+        if (model.cfg.has_deltanet || model.cfg.has_ple || model.cfg.has_sparse_indexer) {
             begin_cmd();
-            vkCmdFillBuffer(cmd, b_state.buf, 0, b_state.size, 0);
-            vkCmdFillBuffer(cmd, b_conv.buf,  0, b_conv.size,  0);
+            if (model.cfg.has_deltanet) {
+                vkCmdFillBuffer(cmd, b_state.buf, 0, b_state.size, 0);
+                vkCmdFillBuffer(cmd, b_conv.buf,  0, b_conv.size,  0);
+            }
+            if (model.cfg.has_ple && b_ple_conv.buf) vkCmdFillBuffer(cmd, b_ple_conv.buf, 0, b_ple_conv.size, 0);
+            if (model.cfg.has_sparse_indexer && b_idx_pool_acc.buf) vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
             submit_and_wait();
         }
     }
