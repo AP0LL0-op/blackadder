@@ -324,6 +324,7 @@
             if (model.cfg.has_sparse_indexer && b_idx_pool_acc.buf) vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
             submit_and_wait();
         }
+        reset_mtp_state(); // [v1.2-mtp]
     }
 
     void promote_hot_experts(int max_swaps_per_layer = 8) {

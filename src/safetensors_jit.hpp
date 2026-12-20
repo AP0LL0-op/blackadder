@@ -556,6 +556,15 @@ struct JitPackedModel {
     S4Matrix output_hc_up, output_hc_down;
     PleMmap ple_mmap;
 
+    // [v1.2-mtp] Native Qwen4 blk.40 NextN/MTP weights (present only when blk.<L>.nextn.* loaded)
+    struct MtpWeights {
+        bool present = false;
+        DenseLayerWeights layer;
+        uint32_t enorm_off = 0, hnorm_off = 0, hc_head_norm_off = 0;
+        S4Matrix eh_proj, hc_head_down, hc_head_up;
+    };
+    MtpWeights mtp;
+
     const uint16_t* lm_bf16_ptr() const {
         return lm_bf16.empty() ? embed_bf16.data() : lm_bf16.data();
     }
@@ -755,6 +764,22 @@ struct DenseLayerWeightsV5 {
     uint64_t cpu_exp_off = 0;
 };
 
+// [v1.2-mtp] Optional EOF trailer appended to *.mtp.cache (zero layout change to OroCacheHeader / v11!)
+struct OroMtpTrailer {
+    char     magic[8];        // "OROMTP01"
+    uint32_t version;         // 1
+    uint32_t layer_struct_sz; // sizeof(DenseLayerWeights)
+    uint64_t raw_model_bytes;
+    uint32_t present;
+    uint32_t enorm_off;
+    uint32_t hnorm_off;
+    uint32_t hc_head_norm_off;
+    S4Matrix eh_proj;
+    S4Matrix hc_head_down;
+    S4Matrix hc_head_up;
+    DenseLayerWeights layer;
+};
+
 static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budget_bytes, JitPackedModel& out) {
     FILE* f = std::fopen(cache_path.c_str(), "rb");
     if (!f) return false;
@@ -894,6 +919,25 @@ static bool try_load_oro_cache(const std::string& cache_path, uint64_t vram_budg
     rd(out.lm_bf16.data(),    out.lm_bf16.size() * 2);
     rd(out.lm_col_i8.data(),  out.lm_col_i8.size());
     rd(out.lm_col_sc.data(),  out.lm_col_sc.size() * 4);
+    // [v1.2-mtp] Load optional EOF MTP trailer when present
+    out.mtp = JitPackedModel::MtpWeights{};
+    if (ok) {
+        OroMtpTrailer tr{};
+        if (std::fread(&tr, sizeof(tr), 1, f) == 1 &&
+            std::memcmp(tr.magic, "OROMTP01", 8) == 0 &&
+            tr.version == 1u &&
+            tr.layer_struct_sz == (uint32_t)sizeof(DenseLayerWeights) &&
+            tr.raw_model_bytes == out.raw_model_bytes) {
+            out.mtp.present          = (tr.present != 0u);
+            out.mtp.layer            = tr.layer;
+            out.mtp.enorm_off        = tr.enorm_off;
+            out.mtp.hnorm_off        = tr.hnorm_off;
+            out.mtp.hc_head_norm_off = tr.hc_head_norm_off;
+            out.mtp.eh_proj          = tr.eh_proj;
+            out.mtp.hc_head_down     = tr.hc_head_down;
+            out.mtp.hc_head_up       = tr.hc_head_up;
+        }
+    }
     std::fclose(f);
     if (!ok) return false;
 
@@ -911,7 +955,8 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
                   + m.gpu_slab0.size() + m.gpu_slab1.size() + m.gpu_slab2.size() + m.gpu_slab3.size()
                   + m.s8_slab.size() + m.cpu_slab.size()
                   + m.misc_f32.size() * 4 + m.embed_bf16.size() * 2 + m.lm_bf16.size() * 2
-                  + m.lm_col_i8.size() + m.lm_col_sc.size() * 4;
+                  + m.lm_col_i8.size() + m.lm_col_sc.size() * 4
+                  + (m.mtp.present ? sizeof(OroMtpTrailer) : 0ULL); // [v1.2-mtp]
 #ifdef _WIN32
     {
         size_t sl = cache_path.find_last_of("/\\");
@@ -986,6 +1031,23 @@ static void try_save_oro_cache(const std::string& cache_path, uint64_t vram_budg
     wr(m.lm_bf16.data(),    m.lm_bf16.size() * 2);
     wr(m.lm_col_i8.data(),  m.lm_col_i8.size());
     wr(m.lm_col_sc.data(),  m.lm_col_sc.size() * 4);
+    // [v1.2-mtp] Append optional MTP trailer right after lm_col_sc
+    if (m.mtp.present) {
+        OroMtpTrailer tr{};
+        std::memcpy(tr.magic, "OROMTP01", 8);
+        tr.version          = 1u;
+        tr.layer_struct_sz  = (uint32_t)sizeof(DenseLayerWeights);
+        tr.raw_model_bytes  = m.raw_model_bytes;
+        tr.present          = 1u;
+        tr.enorm_off        = m.mtp.enorm_off;
+        tr.hnorm_off        = m.mtp.hnorm_off;
+        tr.hc_head_norm_off = m.mtp.hc_head_norm_off;
+        tr.eh_proj          = m.mtp.eh_proj;
+        tr.hc_head_down     = m.mtp.hc_head_down;
+        tr.hc_head_up       = m.mtp.hc_head_up;
+        tr.layer            = m.mtp.layer;
+        wr(&tr, sizeof(tr));
+    }
     std::fclose(f);
     if (ok) {
 #ifdef _WIN32

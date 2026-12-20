@@ -1,0 +1,70 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BLACKADDER v1.2 — Native Qwen4 NextN/MTP Prep Kernel (Wave32/Wave64 agnostic)
+// Matches llama-upstream/src/models/qwen4exp.cpp graph_mtp lines 631-638:
+//   h_norm = RMSNorm_per_stream(reshape(h, [H, n_hc, B])) * hnorm[s * H + i]
+//   e_norm = RMSNorm(tok_embd[b, 0..H-1]) * enorm[i]  (broadcast across n_hc streams)
+//   eh_out[(b * n_hc + s) * (2 * H) + 0..H-1]  = e_norm
+//   eh_out[(b * n_hc + s) * (2 * H) + H..2H-1] = h_norm[s]
+//
+// Dispatch: (n_hc, B, 1) x 256
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer InE   { float e_in[];   }; // [B, H]
+layout(std430, binding = 1) readonly  buffer InH   { float h_in[];   }; // [B, n_hc * H]
+layout(std430, binding = 2) readonly  buffer Misc  { float misc[];   }; // enorm[H], hnorm[n_hc * H]
+layout(std430, binding = 3) writeonly buffer OutEH { float eh_out[]; }; // [B * n_hc, 2 * H]
+
+layout(push_constant) uniform PC {
+    uint  B;
+    uint  H;
+    uint  n_hc;
+    uint  enorm_off;
+    uint  hnorm_off;
+    uint  h_in_off_f32;
+    float eps;
+} pc;
+
+shared float s_sg[16];
+
+float wg_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg[i];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    if (s >= pc.n_hc || b >= pc.B) return;
+
+    uint tid    = gl_LocalInvocationID.x;
+    uint H      = pc.H;
+    uint W      = pc.n_hc * H;
+    uint e_base = b * H;
+    uint h_base = pc.h_in_off_f32 + b * W + s * H;
+    uint o_base = (b * pc.n_hc + s) * (2u * H);
+    uint hn_off = pc.hnorm_off + s * H;
+
+    float ess = 0.0;
+    float hss = 0.0;
+    for (uint i = tid; i < H; i += 256u) {
+        float ev = e_in[e_base + i];
+        float hv = h_in[h_base + i];
+        ess = fma(ev, ev, ess);
+        hss = fma(hv, hv, hss);
+    }
+    float inv_e = inversesqrt(wg_sum(ess) / float(H) + pc.eps);
+    float inv_h = inversesqrt(wg_sum(hss) / float(H) + pc.eps);
+
+    for (uint i = tid; i < H; i += 256u) {
+        eh_out[o_base + i]     = e_in[e_base + i] * inv_e * misc[pc.enorm_off + i];
+        eh_out[o_base + H + i] = h_in[h_base + i] * inv_h * misc[hn_off + i];
+    }
+}

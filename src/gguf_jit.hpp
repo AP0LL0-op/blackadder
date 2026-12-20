@@ -1044,7 +1044,8 @@ static bool open_ple_mmap_from_gguf(const GgufIndex& idx, JitPackedModel& out) {
 
 static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                           int n_threads, bool use_cache, JitPackedModel& out,
-                          uint64_t max_slab_bytes = 3850ULL * 1024 * 1024) {
+                          uint64_t max_slab_bytes = 3850ULL * 1024 * 1024,
+                          bool enable_mtp = false) { // [v1.2-mtp]
     auto t0 = std::chrono::steady_clock::now();
     GgufIndex idx;
     if (!open_gguf_index(spec, false, idx)) return false;
@@ -1069,10 +1070,37 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         }
     }
 
+    // [v1.2-mtp] Detect valid NextN/MTP blk.<L> tensors when enabled
+    const int mtp_li = out.cfg.num_hidden_layers;
+    const std::string mbp = "blk." + std::to_string(mtp_li) + ".";
+    const bool has_mtp_tensors = enable_mtp && out.cfg.has_hc && out.cfg.is_moe &&
+        out.cfg.nextn_predict_layers > 0 &&
+        idx.has_tensor(mbp + "nextn.eh_proj.weight") &&
+        idx.has_tensor(mbp + "nextn.enorm.weight") &&
+        idx.has_tensor(mbp + "nextn.hnorm.weight") &&
+        idx.has_tensor(mbp + "nextn.hc_head_norm.weight") &&
+        idx.has_tensor(mbp + "nextn.hc_head_down.weight") &&
+        idx.has_tensor(mbp + "nextn.hc_head_up.weight") &&
+        idx.has_tensor(mbp + "hc_attn_norm.weight") &&
+        idx.has_tensor(mbp + "hc_attn_down_inject.weight") &&
+        idx.has_tensor(mbp + "hc_attn_up.weight") &&
+        idx.has_tensor(mbp + "hc_ffn_norm.weight") &&
+        idx.has_tensor(mbp + "hc_ffn_down_inject.weight") &&
+        idx.has_tensor(mbp + "hc_ffn_up.weight") &&
+        idx.has_tensor(mbp + "attn_q.weight") &&
+        idx.has_tensor(mbp + "attn_k.weight") &&
+        idx.has_tensor(mbp + "attn_v.weight") &&
+        idx.has_tensor(mbp + "attn_output.weight") &&
+        idx.has_tensor(mbp + "ffn_gate_inp.weight") &&
+        idx.has_tensor(mbp + "ffn_gate_exps.weight") &&
+        idx.has_tensor(mbp + "ffn_up_exps.weight") &&
+        idx.has_tensor(mbp + "ffn_down_exps.weight");
+    const std::string mtp_cache_sfx = has_mtp_tensors ? ".mtp" : "";
+
     // Cache file right next to the primary GGUF file -> instant <3s reloads!
     std::string cache_path = idx.files[0] + ".orochi_s4.v10." +
-                             std::to_string(vram_budget_bytes / (1024ULL * 1024ULL)) + "M" + s8_cache_sfx + ".cache";
-    if (use_cache && try_load_oro_cache(cache_path, vram_budget_bytes, out)) {
+                             std::to_string(vram_budget_bytes / (1024ULL * 1024ULL)) + "M" + s8_cache_sfx + mtp_cache_sfx + ".cache";
+    if (use_cache && try_load_oro_cache(cache_path, vram_budget_bytes, out) && (!has_mtp_tensors || out.mtp.present)) {
         if (!open_ple_mmap_from_gguf(idx, out)) return false;
         out.loaded_from_cache = true;
         out.raw_model_bytes = idx.total_file_bytes;
@@ -1136,6 +1164,35 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     bool dense_hot_mode = false, dense_gate_in_cpu = false;
     int dense_k_hot = I;
     bool moe_has_shared = false, moe_has_shgate = false, moe_has_rbias = false;
+    // [v1.2-mtp] MTP blk.40 sizing (backbone always FMT_S8, 256 experts in 4-bit S4)
+    const bool s8_mtp = true;
+    const bool mtp_has_idx = has_mtp_tensors && C.has_sparse_indexer &&
+                             idx.has_tensor(mbp + "indexer.q_proj.weight") &&
+                             idx.has_tensor(mbp + "indexer.k_proj.weight");
+    const bool mtp_has_shared = has_mtp_tensors && (SI > 0) &&
+                                idx.has_tensor(mbp + "ffn_gate_shexp.weight") &&
+                                idx.has_tensor(mbp + "ffn_up_shexp.weight") &&
+                                idx.has_tensor(mbp + "ffn_down_shexp.weight");
+    const bool mtp_has_shgate = mtp_has_shared && idx.has_tensor(mbp + "ffn_gate_inp_shexp.weight");
+    const bool mtp_has_rbias  = has_mtp_tensors && idx.has_tensor(mbp + "exp_probs_b.bias");
+    int mtp_hot_target = 0;
+    uint64_t mtp_bb_bytes = 0;
+    if (has_mtp_tensors) {
+        int mhd = C.layer_head_dim(mtp_li), mnkv = C.layer_n_kv(mtp_li);
+        int mqd = C.num_attention_heads * mhd;
+        int mqo = C.has_q_gate ? (mqd * 2) : mqd;
+        int mkvd = mnkv * mhd;
+        mtp_bb_bytes = mat_bytes(s8_mtp, H, 2 * H)                              // eh_proj
+                     + mat_bytes(s8_mtp, C.hc_low_rank, hc_w)                   // hc_head_down
+                     + mat_bytes(s8_mtp, hc_w, C.hc_low_rank)                   // hc_head_up
+                     + 2ULL * (mat_bytes(s8_mtp, hc_w, C.hc_low_rank) + mat_bytes(s8_mtp, C.hc_low_rank + C.n_hc, hc_w))
+                     + mat_bytes(s8_mtp, mqo, H) + mat_bytes(s8_mtp, mkvd, H) * 2ULL + mat_bytes(s8_mtp, H, mqd);
+        if (mtp_has_idx)
+            mtp_bb_bytes += mat_bytes(s8_mtp, C.indexer_head_count * C.indexer_key_length, H)
+                          + mat_bytes(s8_mtp, C.indexer_key_length, H);
+        if (mtp_has_shared)
+            mtp_bb_bytes += mat_bytes(s8_mtp, SI, H) * 2ULL + mat_bytes(s8_mtp, H, SI);
+    }
 
     if (C.is_moe) {
         int fm = std::min(C.num_hidden_layers - 1, std::max(0, C.first_k_dense_replace));
@@ -1159,8 +1216,20 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         int n_dense_l = std::min(C.num_hidden_layers, std::max(0, C.first_k_dense_replace));
         int n_moe_l   = std::max(1, C.num_hidden_layers - n_dense_l);
         uint64_t sh_bytes = moe_has_shared ? (mat_bytes(s8_bb, SI, H) * 2 + mat_bytes(s8_bb, H, SI)) : 0ULL;
-        uint64_t bb_bytes = full_attn_s4 + lin_s4 + extra_bb_s4 + (uint64_t)n_dense_l * one_mlp_s4 + (uint64_t)n_moe_l * sh_bytes;
+        uint64_t bb_bytes = full_attn_s4 + lin_s4 + extra_bb_s4 + mtp_bb_bytes + (uint64_t)n_dense_l * one_mlp_s4 + (uint64_t)n_moe_l * sh_bytes;
         uint64_t rem = (gpu_avail > bb_bytes + 160ULL * 1024 * 1024) ? (gpu_avail - bb_bytes - 160ULL * 1024 * 1024) : 0ULL;
+        if (has_mtp_tensors) {
+            uint64_t mtp_all_exp = (uint64_t)C.num_experts * out.exp_one_bytes;
+            uint64_t trunk_floor = (uint64_t)n_moe_l * 32ULL * out.exp_one_bytes;
+            if (rem >= mtp_all_exp + trunk_floor) {
+                mtp_hot_target = C.num_experts;
+                rem -= mtp_all_exp;
+            } else {
+                uint64_t mtp_share = rem / 4ULL;
+                mtp_hot_target = std::min(C.num_experts, (int)(mtp_share / std::max<uint64_t>(1ULL, out.exp_one_bytes)));
+                rem -= (uint64_t)mtp_hot_target * out.exp_one_bytes;
+            }
+        }
         uint64_t per_l = rem / (uint64_t)n_moe_l;
         out.gpu_hot_per_layer = std::min(C.num_experts, (int)(per_l / std::max<uint64_t>(1ULL, out.exp_one_bytes)));
     }
@@ -1492,6 +1561,94 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         mat_targets["output_hc_up.weight"]    = &out.output_hc_up;
     }
 
+    // [v1.2-mtp] Wire blk.<L> NextN/MTP backbone (FMT_S8) + experts (4-bit S4, reserved first to avoid slab fragmentation!)
+    out.mtp = JitPackedModel::MtpWeights{};
+    if (has_mtp_tensors) {
+        out.mtp.present = true;
+        auto& ML = out.mtp.layer;
+        ML.is_lin = false;
+        ML.full_idx = f_cnt;
+        ML.head_dim = C.layer_head_dim(mtp_li);
+        ML.n_kv     = C.layer_n_kv(mtp_li);
+        ML.k_eq_v   = false;
+        ML.is_sliding = false;
+        ML.layer_scalar = 1.0f;
+
+        out.mtp.enorm_off        = alloc_misc(H);    misc_targets[mbp + "nextn.enorm.weight"]        = out.mtp.enorm_off;
+        out.mtp.hnorm_off        = alloc_misc(hc_w); misc_targets[mbp + "nextn.hnorm.weight"]        = out.mtp.hnorm_off;
+        out.mtp.hc_head_norm_off = alloc_misc(hc_w); misc_targets[mbp + "nextn.hc_head_norm.weight"] = out.mtp.hc_head_norm_off;
+        out.mtp.eh_proj          = alloc_mat(s8_mtp, H, 2 * H);            mat_targets[mbp + "nextn.eh_proj.weight"]      = &out.mtp.eh_proj;
+        out.mtp.hc_head_down     = alloc_mat(s8_mtp, C.hc_low_rank, hc_w); mat_targets[mbp + "nextn.hc_head_down.weight"] = &out.mtp.hc_head_down;
+        out.mtp.hc_head_up       = alloc_mat(s8_mtp, hc_w, C.hc_low_rank); mat_targets[mbp + "nextn.hc_head_up.weight"]   = &out.mtp.hc_head_up;
+
+        ML.hc_attn_norm_off    = alloc_misc(hc_w); misc_targets[mbp + "hc_attn_norm.weight"] = ML.hc_attn_norm_off;
+        ML.hc_ffn_norm_off     = alloc_misc(hc_w); misc_targets[mbp + "hc_ffn_norm.weight"]  = ML.hc_ffn_norm_off;
+        ML.hc_attn_up          = alloc_mat(s8_mtp, hc_w, C.hc_low_rank);           mat_targets[mbp + "hc_attn_up.weight"]          = &ML.hc_attn_up;
+        ML.hc_attn_down_inject = alloc_mat(s8_mtp, C.hc_low_rank + C.n_hc, hc_w);  mat_targets[mbp + "hc_attn_down_inject.weight"] = &ML.hc_attn_down_inject;
+        ML.hc_ffn_up           = alloc_mat(s8_mtp, hc_w, C.hc_low_rank);           mat_targets[mbp + "hc_ffn_up.weight"]           = &ML.hc_ffn_up;
+        ML.hc_ffn_down_inject  = alloc_mat(s8_mtp, C.hc_low_rank + C.n_hc, hc_w);  mat_targets[mbp + "hc_ffn_down_inject.weight"]  = &ML.hc_ffn_down_inject;
+
+        int lhd = ML.head_dim, lnkv = ML.n_kv;
+        int lqdim = C.num_attention_heads * lhd;
+        int lqout = C.has_q_gate ? (lqdim * 2) : lqdim;
+        int lkvdim = lnkv * lhd;
+        ML.wq = alloc_mat(s8_mtp, lqout, H);  mat_targets[mbp + "attn_q.weight"]      = &ML.wq;
+        ML.wk = alloc_mat(s8_mtp, lkvdim, H); mat_targets[mbp + "attn_k.weight"]      = &ML.wk;
+        ML.wv = alloc_mat(s8_mtp, lkvdim, H); mat_targets[mbp + "attn_v.weight"]      = &ML.wv;
+        ML.wo = alloc_mat(s8_mtp, H, lqdim);  mat_targets[mbp + "attn_output.weight"] = &ML.wo;
+        if (C.has_qk_norm && idx.has_tensor(mbp + "attn_q_norm.weight") && idx.has_tensor(mbp + "attn_k_norm.weight")) {
+            ML.has_qk_norm = true;
+            ML.q_norm_off = alloc_misc(lhd); misc_targets[mbp + "attn_q_norm.weight"] = ML.q_norm_off;
+            ML.k_norm_off = alloc_misc(lhd); misc_targets[mbp + "attn_k_norm.weight"] = ML.k_norm_off;
+        }
+        if (mtp_has_idx) {
+            ML.has_indexer    = true;
+            ML.idx_q          = alloc_mat(s8_mtp, C.indexer_head_count * C.indexer_key_length, H);
+            ML.idx_k          = alloc_mat(s8_mtp, C.indexer_key_length, H);
+            ML.idx_q_norm_off = alloc_misc(C.indexer_key_length);
+            ML.idx_k_norm_off = alloc_misc(C.indexer_key_length);
+            mat_targets[mbp + "indexer.q_proj.weight"]  = &ML.idx_q;
+            mat_targets[mbp + "indexer.k_proj.weight"]  = &ML.idx_k;
+            misc_targets[mbp + "indexer.q_norm.weight"] = ML.idx_q_norm_off;
+            misc_targets[mbp + "indexer.k_norm.weight"] = ML.idx_k_norm_off;
+        }
+        ML.router_off = alloc_misc(C.num_experts * H);
+        misc_targets[mbp + "ffn_gate_inp.weight"] = ML.router_off;
+        if (mtp_has_rbias) {
+            ML.has_router_bias = true;
+            ML.router_bias_off = alloc_misc(C.num_experts);
+            misc_targets[mbp + "exp_probs_b.bias"] = ML.router_bias_off;
+        }
+        if (mtp_has_shared) {
+            ML.has_shared_expert = true;
+            ML.wgate = alloc_mat(s8_mtp, SI, H); mat_targets[mbp + "ffn_gate_shexp.weight"] = &ML.wgate;
+            ML.wup   = alloc_mat(s8_mtp, SI, H); mat_targets[mbp + "ffn_up_shexp.weight"]   = &ML.wup;
+            ML.wdown = alloc_mat(s8_mtp, H, SI); mat_targets[mbp + "ffn_down_shexp.weight"] = &ML.wdown;
+        }
+        if (mtp_has_shgate) {
+            ML.has_shared_gate = true;
+            ML.sh_gate_off = alloc_misc(H);
+            misc_targets[mbp + "ffn_gate_inp_shexp.weight"] = ML.sh_gate_off;
+        }
+        exp_gate_l[mbp + "ffn_gate_exps.weight"] = mtp_li;
+        exp_up_l[mbp + "ffn_up_exps.weight"]     = mtp_li;
+        exp_down_l[mbp + "ffn_down_exps.weight"] = mtp_li;
+
+        int hot = mtp_hot_target;
+        uint64_t hot_bytes = (uint64_t)hot * out.exp_one_bytes;
+        if (hot > 0) {
+            if (cur0 + hot_bytes <= MAX_SLAB)      { ML.gpu_exp_slab = 0; ML.gpu_exp_off = cur0; cur0 += hot_bytes; }
+            else if (cur1 + hot_bytes <= MAX_SLAB) { ML.gpu_exp_slab = 1; ML.gpu_exp_off = cur1; cur1 += hot_bytes; }
+            else if (cur2 + hot_bytes <= MAX_SLAB) { ML.gpu_exp_slab = 2; ML.gpu_exp_off = cur2; cur2 += hot_bytes; }
+            else if (cur3 + hot_bytes <= MAX_SLAB) { ML.gpu_exp_slab = 3; ML.gpu_exp_off = cur3; cur3 += hot_bytes; }
+            else hot = 0;
+        }
+        ML.gpu_hot_experts = hot;
+        int cold = C.num_experts - hot;
+        ML.cpu_exp_off = curc;
+        curc += (uint64_t)cold * out.exp_one_bytes;
+    }
+
     if (C.is_moe) {
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             auto& L = out.layers[li];
@@ -1540,6 +1697,11 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                    (double)(cur0 + cur1 + cur2 + cur3) / 1073741824.0, out.gpu_hot_per_layer, C.num_experts,
                    (double)curc / 1073741824.0);
         }
+        if (has_mtp_tensors) { // [v1.2-mtp]
+            printf("[OROCHI GGUF PLAN] NextN/MTP blk.%d loaded: %.1f MiB S8 backbone + %d/%d hot S4 experts (%.1f MiB)\n",
+                   mtp_li, (double)mtp_bb_bytes / 1048576.0, out.mtp.layer.gpu_hot_experts, C.num_experts,
+                   (double)((uint64_t)out.mtp.layer.gpu_hot_experts * out.exp_one_bytes) / 1048576.0);
+        }
     } else {
         printf("[OROCHI GGUF PLAN] Mode=%s | GPU VRAM=%.2f GiB | Host RAM=%.2f GiB\n",
                dense_hot_mode ? "SPLIT-NEURON DUAL-BRAIN" : "100% GPU 4-BIT S4",
@@ -1548,7 +1710,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     fflush(stdout);
 
     auto expert_base_ptr = [&](int li, int e) -> uint8_t* {
-        const auto& L = out.layers[li];
+        const auto& L = (has_mtp_tensors && li == mtp_li) ? out.mtp.layer : out.layers[li]; // [v1.2-mtp]
         if (e < L.gpu_hot_experts)
             return out.gpu_slab_ptr(L.gpu_exp_slab) + L.gpu_exp_off + (uint64_t)e * out.exp_one_bytes;
         return out.cpu_slab.data() + L.cpu_exp_off + (uint64_t)(e - L.gpu_hot_experts) * out.exp_one_bytes;
