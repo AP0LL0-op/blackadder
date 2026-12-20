@@ -632,10 +632,10 @@ public:
             eng.dispatch2d(p_dit_rope, &pc, sizeof(pc), T, (NH + 3u) / 4u);
             eng.barrier();
         }
-        // 4. O(1)-memory Flash bidirectional self-attention -> b_aout
+        // 4. O(1)-memory Flash-Attention 2 bidirectional self-attention (BQ=16, BK=32) -> b_aout
         {
             DitPC pc{3u, T, 128u, NH, 0u, 0u, 0u, QKV_V4, 0.0f, 1.0f / std::sqrt(128.0f)};
-            eng.dispatch2d(p_dit_rope, &pc, sizeof(pc), (T + 3u) / 4u, NH);
+            eng.dispatch2d(p_dit_rope, &pc, sizeof(pc), (T + 15u) / 16u, NH);
             eng.barrier();
         }
         // 5. Out projection -> b_aout (quantize b_aout -> b_xq/b_xs first; note non-IDP fallback reads b_aout in-place so swap!)
