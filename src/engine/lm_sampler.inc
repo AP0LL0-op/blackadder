@@ -142,12 +142,23 @@
         const auto& C = model.cfg;
         int H = C.hidden_size;
         const uint16_t* lmp = model.lm_bf16_ptr();
-        std::vector<float> exact_sc(top.size());
-        pool.run([&](int tid, int nt) {
-            for (size_t i = tid; i < top.size(); i += nt) {
+        const size_t n_top = top.size();
+        float exact_sc_stk[256];
+        std::vector<float> exact_sc_vec;
+        float* exact_sc = exact_sc_stk;
+        if (n_top > 256u) { exact_sc_vec.resize(n_top); exact_sc = exact_sc_vec.data(); }
+        // Avoid waking sleeping CpuPool threads (futex cv.notify_all after 35ms GPU step) for tiny BF16 reranks (<=128 rows).
+        static const int lm_st_max = []() {
+            const char* e = std::getenv("OROCHI_LM_ST_MAX");
+            return e ? std::max(0, std::atoi(e)) : 128;
+        }();
+        auto rerank_range = [&](size_t i0, size_t step) {
+            const bool has_512 = runtime_has_avx512f();
+            for (size_t i = i0; i < n_top; i += step) {
                 const uint16_t* row = lmp + (size_t)top[i].second * H;
-                if (runtime_has_avx512f()) {
-                    exact_sc[i] = bf16_dot_avx512(row, x, H);
+                float sc_v;
+                if (has_512) {
+                    sc_v = bf16_dot_avx512(row, x, H);
                 } else {
                     __m256 acc = _mm256_setzero_ps();
                     for (int c = 0; c < H; c += 8) {
@@ -155,16 +166,19 @@
                         __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16);
                         acc = _mm256_fmadd_ps(_mm256_castsi256_ps(u32), _mm256_loadu_ps(x + c), acc);
                     }
-                    exact_sc[i] = hsum256(acc);
+                    sc_v = hsum256(acc);
                 }
-                if (C.logit_scale != 1.0f) {
-                    exact_sc[i] *= C.logit_scale;
-                }
-                if (C.final_logit_softcapping > 0.0f) {
-                    exact_sc[i] = C.final_logit_softcapping * std::tanh(exact_sc[i] / C.final_logit_softcapping);
-                }
+                if (C.logit_scale != 1.0f) sc_v *= C.logit_scale;
+                if (C.final_logit_softcapping > 0.0f)
+                    sc_v = C.final_logit_softcapping * std::tanh(sc_v / C.final_logit_softcapping);
+                exact_sc[i] = sc_v;
             }
-        });
+        };
+        if ((int)n_top <= lm_st_max || pool.n_threads <= 1) {
+            rerank_range(0, 1);
+        } else {
+            pool.run([&](int tid, int nt) { rerank_range((size_t)tid, (size_t)nt); });
+        }
         if (!recent_toks.empty()) {
             size_t n_rec = recent_toks.size();
             if (samp_rep_pen > 1.0f || samp_pres_pen > 0.0f) {
@@ -199,14 +213,16 @@
             if (n_rec >= 40) {
                 for (int P = 12; P <= 128; ++P) {
                     if ((size_t)(3 * P) > n_rec) break;
-                    int eq = 0;
-                    for (int k = 0; k < P; ++k) {
-                        int t0 = recent_toks[n_rec - 1 - k];
-                        if (recent_toks[n_rec - 1 - k - P] == t0 && recent_toks[n_rec - 1 - k - 2 * P] == t0) eq++;
-                    }
                     // Allow up to ~4% differing tokens per period (e.g. incrementing digits/timestamps!)
                     int tol = std::max(2, P / 24);
-                    if (eq >= P - tol) {
+                    int miss = 0;
+                    for (int k = 0; k < P; ++k) {
+                        int t0 = recent_toks[n_rec - 1 - k];
+                        if (recent_toks[n_rec - 1 - k - P] != t0 || recent_toks[n_rec - 1 - k - 2 * P] != t0) {
+                            if (++miss > tol) break;
+                        }
+                    }
+                    if (miss <= tol) {
                         int ban_t = recent_toks[n_rec - P];
                         for (size_t i = 0; i < top.size(); ++i) {
                             if (top[i].second == ban_t) { exact_sc[i] -= 45.0f; break; }

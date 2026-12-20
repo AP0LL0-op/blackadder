@@ -474,7 +474,219 @@ void main() {
             return;
         }
 
-        // Generic path for D = 64, 256, 512 (unchanged semantics; g_chunks = (G + 7) >> 3).
+        // Fast pure-FP32 D==256 path (Qwen3.8-27B G=6, qwen4exp FullAttn G=8):
+        // Same dispatch grid lnkv * ((G + 7) >> 3): 1 warp owns 2 query heads sharing decoded K/V,
+        // 4-token unrolled online softmax (1 rescale/4 tok), zero LDS/barriers in inner loop!
+        // Adaptive warps_per_g (4 for G<=2, 2 for G<=4, 1 for G>4) keeps warps busy without changing host grid.
+        // Sparse-indexer hook slot: future qwen4exp >2K block-list can replace seg_s/seg_e iteration here.
+        if (D == 256u) {
+            uint g_chunks    = (G + 7u) >> 3u;
+            uint kvh         = blk / g_chunks;
+            uint g_chunk     = blk % g_chunks;
+            uint g_rem       = G - g_chunk * 8u;
+            uint warps_per_g = (g_rem <= 2u) ? 4u : ((g_rem <= 4u) ? 2u : 1u);
+            uint h_grp       = warp / warps_per_g;
+            uint w_t         = warp % warps_per_g;
+            uint h0          = g_chunk * 8u + h_grp * 2u;
+            uint qh0         = kvh * G + h0;
+            uint ob          = lane << 3u;
+            uint sc_w        = lane >> 3u;
+            bool sc_hi       = (((lane >> 2u) & 1u) != 0u);
+            uint base_h      = pc.kv_base_u32 + kvh * pc.max_slots * 36u;
+
+            if (warps_per_g == 1u && h0 >= G) return;
+
+            #define LDF_G256(h, o) (((h0 + (h)) < G) ? (vec4( \
+                q_rot[(qh0 + (h)) * 256u + ob + (o) + 0u], q_rot[(qh0 + (h)) * 256u + ob + (o) + 1u], \
+                q_rot[(qh0 + (h)) * 256u + ob + (o) + 2u], q_rot[(qh0 + (h)) * 256u + ob + (o) + 3u]) * scale_log2) : vec4(0.0))
+            vec4 q0a = LDF_G256(0u, 0u), q0b = LDF_G256(0u, 4u);
+            vec4 q1a = LDF_G256(1u, 0u), q1b = LDF_G256(1u, 4u);
+            #undef LDF_G256
+
+            vec4 o0a = vec4(0.0), o0b = vec4(0.0), o1a = vec4(0.0), o1b = vec4(0.0);
+            vec2 mm = vec2(-1e30), ll = vec2(0.0);
+
+            #define KDF256(kw, ks, sv) { \
+                vec4 ka = dec4(kw), kb = dec4((kw) >> 16u); \
+                vec2 kp = unpackHalf2x16(ks); \
+                float c = sc_hi ? kp.y : kp.x; \
+                sv = vec2(subgroupAdd((dot(ka, q0a) + dot(kb, q0b)) * c), \
+                          subgroupAdd((dot(ka, q1a) + dot(kb, q1b)) * c)); \
+            }
+            #define VAF256(vw, vs, pp) { \
+                vec2 vp = unpackHalf2x16(vs); \
+                vec2 pv = (pp) * (sc_hi ? vp.y : vp.x); \
+                vec4 va = dec4(vw), vb = dec4((vw) >> 16u); \
+                o0a = fma(vec4(pv.x), va, o0a); o0b = fma(vec4(pv.x), vb, o0b); \
+                o1a = fma(vec4(pv.y), va, o1a); o1b = fma(vec4(pv.y), vb, o1b); \
+            }
+
+            uint t_abs_start = (pc.win_len > 0u && (pc.pos + 1u) > pc.win_len) ? (pc.pos + 1u - pc.win_len) : 0u;
+            uint split_len   = t_end - t_start;
+            for (uint seg = 0u; seg < 2u; ++seg) {
+                uint seg_s = 0u, seg_e = 0u;
+                if (pc.win_len > 0u) {
+                    uint phys_s = (t_abs_start + t_start) % pc.max_slots;
+                    uint len0   = min(split_len, pc.max_slots - phys_s);
+                    if (seg == 0u) { seg_s = phys_s; seg_e = phys_s + len0; }
+                    else           { seg_s = 0u;     seg_e = split_len - len0; }
+                } else if (seg == 0u) {
+                    seg_s = t_start;
+                    seg_e = min(t_end, eff_hot);
+                } else if (eff_recall > 0u && t_end > eff_hot) {
+                    seg_s = pc.recall_base + (max(t_start, eff_hot) - eff_hot);
+                    seg_e = pc.recall_base + (t_end - eff_hot);
+                }
+                if (seg_s >= seg_e) continue;
+
+                uint seg_len = seg_e - seg_s;
+                uint step4   = warps_per_g << 2u;
+                uint n_full  = seg_len / step4;
+                for (uint it = 0u; it < n_full; ++it) {
+                    uint t   = seg_s + it * step4 + (w_t << 2u);
+                    uint kb0 = base_h + t * 36u, kb1 = kb0 + 36u, kb2 = kb0 + 72u, kb3 = kb0 + 108u;
+                    uint kw0 = k_cache[kb0 + lane], ks0 = k_cache[kb0 + 32u + sc_w];
+                    uint kw1 = k_cache[kb1 + lane], ks1 = k_cache[kb1 + 32u + sc_w];
+                    uint kw2 = k_cache[kb2 + lane], ks2 = k_cache[kb2 + 32u + sc_w];
+                    uint kw3 = k_cache[kb3 + lane], ks3 = k_cache[kb3 + 32u + sc_w];
+                    uint vw0 = v_cache[kb0 + lane], vs0 = v_cache[kb0 + 32u + sc_w];
+                    uint vw1 = v_cache[kb1 + lane], vs1 = v_cache[kb1 + 32u + sc_w];
+                    uint vw2 = v_cache[kb2 + lane], vs2 = v_cache[kb2 + 32u + sc_w];
+                    uint vw3 = v_cache[kb3 + lane], vs3 = v_cache[kb3 + 32u + sc_w];
+                    vec2 s0, s1, s2, s3;
+                    KDF256(kw0, ks0, s0); KDF256(kw1, ks1, s1); KDF256(kw2, ks2, s2); KDF256(kw3, ks3, s3);
+                    vec2 mn = max(mm, max(max(s0, s1), max(s2, s3)));
+                    vec2 al = exp2(mm - mn);
+                    mm = mn;
+                    ll *= al;
+                    o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                    vec2 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
+                    ll += p0 + p1 + p2 + p3;
+                    VAF256(vw0, vs0, p0); VAF256(vw1, vs1, p1); VAF256(vw2, vs2, p2); VAF256(vw3, vs3, p3);
+                }
+
+                uint t_tail0    = seg_s + n_full * step4;
+                uint tail_iters = (seg_e - t_tail0 + warps_per_g - 1u) / warps_per_g;
+                for (uint ti = 0u; ti < tail_iters; ++ti) {
+                    uint t  = t_tail0 + ti * warps_per_g + w_t;
+                    bool tv = (t < seg_e);
+                    uint kb = base_h + (tv ? t : seg_s) * 36u;
+                    uint kw = tv ? k_cache[kb + lane] : 0u;
+                    uint ks = tv ? k_cache[kb + 32u + sc_w] : 0u;
+                    uint vw = tv ? v_cache[kb + lane] : 0u;
+                    uint vs = tv ? v_cache[kb + 32u + sc_w] : 0u;
+                    vec2 s;
+                    KDF256(kw, ks, s);
+                    if (tv) {
+                        vec2 mn = max(mm, s);
+                        vec2 al = exp2(mm - mn);
+                        vec2 p  = exp2(s - mn);
+                        mm = mn;
+                        ll = ll * al + p;
+                        o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                        VAF256(vw, vs, p);
+                    }
+                }
+            }
+            #undef KDF256
+            #undef VAF256
+
+            if (warps_per_g == 1u) {
+                #define STORE_D256(idx, ra, rb, om_v, lo_v) { \
+                    if ((h0 + (idx)) < G) { \
+                        uint qh = qh0 + (idx); \
+                        if (pc.n_splits == 1u) { \
+                            float inv_l = 1.0 / ((lo_v) + 1e-12); \
+                            vec4 oa_f = (ra) * inv_l, ob_f = (rb) * inv_l; \
+                            if ((pc.flags & 8u) != 0u) { \
+                                uint gb = qh * 512u + 256u + ob; \
+                                vec4 ga  = vec4(q_in[gb + 0u], q_in[gb + 1u], q_in[gb + 2u], q_in[gb + 3u]); \
+                                vec4 gbv = vec4(q_in[gb + 4u], q_in[gb + 5u], q_in[gb + 6u], q_in[gb + 7u]); \
+                                oa_f /= (vec4(1.0) + exp(-ga)); \
+                                ob_f /= (vec4(1.0) + exp(-gbv)); \
+                            } \
+                            uint dst = qh * 256u + ob; \
+                            a_out[dst + 0u] = oa_f.x; a_out[dst + 1u] = oa_f.y; a_out[dst + 2u] = oa_f.z; a_out[dst + 3u] = oa_f.w; \
+                            a_out[dst + 4u] = ob_f.x; a_out[dst + 5u] = ob_f.y; a_out[dst + 6u] = ob_f.z; a_out[dst + 7u] = ob_f.w; \
+                        } else { \
+                            uint sb = (qh * pc.n_splits + sp) * 258u; \
+                            if (lane == 0u) { split_buf[sb] = (om_v); split_buf[sb + 1u] = (lo_v); } \
+                            uint dst = sb + 2u + ob; \
+                            split_buf[dst + 0u] = (ra).x; split_buf[dst + 1u] = (ra).y; split_buf[dst + 2u] = (ra).z; split_buf[dst + 3u] = (ra).w; \
+                            split_buf[dst + 4u] = (rb).x; split_buf[dst + 5u] = (rb).y; split_buf[dst + 6u] = (rb).z; split_buf[dst + 7u] = (rb).w; \
+                        } \
+                    } \
+                }
+                STORE_D256(0u, o0a, o0b, mm.x, ll.x);
+                STORE_D256(1u, o1a, o1b, mm.y, ll.y);
+                #undef STORE_D256
+            } else {
+                // Cross-warp t-split merge for G<=4 reusing s_m, s_l, s_tile_k (oa), s_tile_v (ob).
+                if (lane == 0u) {
+                    s_m[warp * 2u + 0u] = mm.x; s_l[warp * 2u + 0u] = ll.x;
+                    s_m[warp * 2u + 1u] = mm.y; s_l[warp * 2u + 1u] = ll.y;
+                }
+                #define MERGE_D256(idx, ra, rb) { \
+                    { \
+                        uint bs = warp * 128u + (lane << 2u); \
+                        s_tile_k[bs + 0u] = floatBitsToUint((ra).x); s_tile_k[bs + 1u] = floatBitsToUint((ra).y); \
+                        s_tile_k[bs + 2u] = floatBitsToUint((ra).z); s_tile_k[bs + 3u] = floatBitsToUint((ra).w); \
+                        s_tile_v[bs + 0u] = floatBitsToUint((rb).x); s_tile_v[bs + 1u] = floatBitsToUint((rb).y); \
+                        s_tile_v[bs + 2u] = floatBitsToUint((rb).z); s_tile_v[bs + 3u] = floatBitsToUint((rb).w); \
+                    } \
+                    barrier(); \
+                    if (w_t == 0u && (h0 + (idx)) < G) { \
+                        uint w0 = h_grp * warps_per_g; \
+                        float gm = -1e30; \
+                        for (uint k = 0u; k < warps_per_g; ++k) gm = max(gm, s_m[(w0 + k) * 2u + (idx)]); \
+                        float gl = 0.0; \
+                        vec4 aa = vec4(0.0), ab = vec4(0.0); \
+                        for (uint k = 0u; k < warps_per_g; ++k) { \
+                            float lk = s_l[(w0 + k) * 2u + (idx)]; \
+                            if (lk > 0.0) { \
+                                float sc = exp2(s_m[(w0 + k) * 2u + (idx)] - gm); \
+                                gl += lk * sc; \
+                                uint ks = (w0 + k) * 128u + (lane << 2u); \
+                                vec4 xa = vec4(uintBitsToFloat(s_tile_k[ks + 0u]), uintBitsToFloat(s_tile_k[ks + 1u]), \
+                                               uintBitsToFloat(s_tile_k[ks + 2u]), uintBitsToFloat(s_tile_k[ks + 3u])); \
+                                vec4 xb = vec4(uintBitsToFloat(s_tile_v[ks + 0u]), uintBitsToFloat(s_tile_v[ks + 1u]), \
+                                               uintBitsToFloat(s_tile_v[ks + 2u]), uintBitsToFloat(s_tile_v[ks + 3u])); \
+                                aa = fma(xa, vec4(sc), aa); \
+                                ab = fma(xb, vec4(sc), ab); \
+                            } \
+                        } \
+                        uint qh = qh0 + (idx); \
+                        if (pc.n_splits == 1u) { \
+                            float inv_l = 1.0 / (gl + 1e-12); \
+                            vec4 oa_f = aa * inv_l, ob_f = ab * inv_l; \
+                            if ((pc.flags & 8u) != 0u) { \
+                                uint gb = qh * 512u + 256u + ob; \
+                                vec4 ga  = vec4(q_in[gb + 0u], q_in[gb + 1u], q_in[gb + 2u], q_in[gb + 3u]); \
+                                vec4 gbv = vec4(q_in[gb + 4u], q_in[gb + 5u], q_in[gb + 6u], q_in[gb + 7u]); \
+                                oa_f /= (vec4(1.0) + exp(-ga)); \
+                                ob_f /= (vec4(1.0) + exp(-gbv)); \
+                            } \
+                            uint dst = qh * 256u + ob; \
+                            a_out[dst + 0u] = oa_f.x; a_out[dst + 1u] = oa_f.y; a_out[dst + 2u] = oa_f.z; a_out[dst + 3u] = oa_f.w; \
+                            a_out[dst + 4u] = ob_f.x; a_out[dst + 5u] = ob_f.y; a_out[dst + 6u] = ob_f.z; a_out[dst + 7u] = ob_f.w; \
+                        } else { \
+                            uint sb = (qh * pc.n_splits + sp) * 258u; \
+                            if (lane == 0u) { split_buf[sb] = gm; split_buf[sb + 1u] = gl; } \
+                            uint dst = sb + 2u + ob; \
+                            split_buf[dst + 0u] = aa.x; split_buf[dst + 1u] = aa.y; split_buf[dst + 2u] = aa.z; split_buf[dst + 3u] = aa.w; \
+                            split_buf[dst + 4u] = ab.x; split_buf[dst + 5u] = ab.y; split_buf[dst + 6u] = ab.z; split_buf[dst + 7u] = ab.w; \
+                        } \
+                    } \
+                    barrier(); \
+                }
+                MERGE_D256(0u, o0a, o0b);
+                MERGE_D256(1u, o1a, o1b);
+                #undef MERGE_D256
+            }
+            return;
+        }
+
+        // Generic path for D = 64, 512 (unchanged semantics; g_chunks = (G + 7) >> 3).
         uint g_chunks = (G + 7u) >> 3u;
         uint kvh      = blk / g_chunks;
         uint g_chunk  = blk % g_chunks;
