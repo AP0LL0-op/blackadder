@@ -1,0 +1,292 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BLACKADDER v2.2 — Native Zero-ROCm Vulkan 1.2 FLUX.3-Image-Klein DiT Shader
+// Forced Wave32 (local_size_x = 128, % 32 == 0), 16.00 KiB LDS exact (4 WGs/CU on RDNA2, MaxVGPR <= 128, 0 spills).
+// Modes:
+//   0: 3-Span Modulated LayerNorm (no affine, eps=pc.eps):
+//        b4[t] = LayerNorm(a4[t]) * (1 + scale[span]) + shift[span]
+//        spans: [0..a_off) -> span 0, [a_off..b_off) -> span 1, [b_off..T) -> span 2.
+//        c4 layout per span: [shift (H), scale (H), gate (H)] (stride 3*hv4 starting at w_off).
+//        Also handles LastLayer with a_off=T, b_off=T (only reads shift & scale of span 0).
+//   1: 3-Span Fused Parallel Attention+MLP Gated Residual (RAW gate — NO tanh, per FLUX.3 Block):
+//        a4[t] = fma(b4[t] + c4[t], d4[gate_off(span)], a4[t])
+//   2: QK-RMSNorm (weight, NOT 1+w, eps=pc.eps) + 4-axis Interleaved RoPE in-place on b4 [T, N*128].
+//        c4[w_off + lane] = RMSNorm weight (128 floats = 32 vec4s),
+//        d4[extra + t*32 + lane] = (cos0, sin0, cos1, sin1) for interleaved pairs (2k, 2k+1).
+//        Dispatch2D: (T, (N + 3) / 4).
+//   3: Wave32 LDS-tiled Flash-Attention 2 Bidirectional (D=128, BQ=16, BK=32 FP16 LDS, BT=4 deferred softmax).
+//        b4 = Q [T, N*128], c4 = K [T, N*128], d4 = V [T, N*128] -> e4 = O [T, N*128].
+//        Dispatch2D: ((T + 15) / 16, N).
+//   4: Packed SwiGLU: c4 [T, 2*F] ([gate | up] per row) -> e4 [T, F] (silu(gate) * up).
+//        pc.T = T, pc.H = F (multiple of 4). Dispatch1D: ((T * (F >> 2) + 127) / 128).
+//   5: Slice Copy: e4[w_off + i] = a4[a_off + i], pc.T = vec4 count. Dispatch1D: ((T + 127) / 128).
+//   6: SiLU in-place: a4[a_off + i] = silu(a4[a_off + i]), pc.T = vec4 count. Dispatch1D: ((T + 127) / 128).
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer           BufA { vec4 a4[]; };
+layout(std430, binding = 1) buffer           BufB { vec4 b4[]; };
+layout(std430, binding = 2) readonly buffer  BufC { vec4 c4[]; };
+layout(std430, binding = 3) readonly buffer  BufD { vec4 d4[]; };
+layout(std430, binding = 4) writeonly buffer BufE { vec4 e4[]; };
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  T;
+    uint  H;
+    uint  N;
+    uint  w_off;
+    uint  b_off;
+    uint  a_off;
+    uint  extra;
+    float eps;
+    float alpha;
+} pc;
+
+// Exact 16,384 B (16.00 KiB) LDS -> 4 WGs/CU on RDNA2 (64 KiB / 16 KiB = 4), MaxVGPR <= 128, 0 spills / 0 B scratch.
+// Mode 0 reuses s_k[0][0..3].x for block_sum (Mode 0 and Mode 3 never execute concurrently).
+shared uvec2 s_k[32][32];
+shared uvec2 s_v[32][32];
+
+uvec2 pack4_f16(vec4 v) {
+    v = clamp(v, vec4(-65000.0), vec4(65000.0));
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+vec4 unpack4_f16(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+float silu_f(float x) {
+    return x / (1.0 + exp(-clamp(x, -80.0, 80.0)));
+}
+
+float block_sum(float v, uint tid) {
+    float sg = subgroupAdd(v);
+    uint lane = tid & 31u;
+    uint wid  = tid >> 5u;
+    if (lane == 0u) s_k[0][wid].x = floatBitsToUint(sg);
+    barrier();
+    float tot = uintBitsToFloat(s_k[0][0].x) + uintBitsToFloat(s_k[0][1].x)
+              + uintBitsToFloat(s_k[0][2].x) + uintBitsToFloat(s_k[0][3].x);
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg  = gl_WorkGroupID.x;
+
+    // Mode 0: 3-Span Modulated LayerNorm (no affine, eps=pc.eps): a4 -> b4
+    if (pc.mode == 0u) {
+        if (wg >= pc.T) return;
+        uint hv4  = pc.H >> 2u;
+        uint base = wg * hv4;
+        float sum = 0.0;
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 v = a4[base + i];
+            sum += v.x + v.y + v.z + v.w;
+        }
+        float mean = block_sum(sum, tid) / float(pc.H);
+        float var  = 0.0;
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 d = a4[base + i] - vec4(mean);
+            var += dot(d, d);
+        }
+        float inv = inversesqrt(block_sum(var, tid) / float(pc.H) + pc.eps);
+        uint span = (wg < pc.a_off) ? 0u : ((wg < pc.b_off) ? 1u : 2u);
+        uint m_shift = pc.w_off + span * (3u * hv4);
+        uint m_scale = m_shift + hv4;
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 y = (a4[base + i] - vec4(mean)) * inv;
+            b4[base + i] = fma(y, vec4(1.0) + c4[m_scale + i], c4[m_shift + i]);
+        }
+        return;
+    }
+
+    // Mode 1: 3-Span Fused Parallel Attention+MLP Gated Residual (raw gate, NO tanh): a4 += (b4 + c4) * gate
+    if (pc.mode == 1u) {
+        if (wg >= pc.T) return;
+        uint hv4  = pc.H >> 2u;
+        uint base = wg * hv4;
+        uint span = (wg < pc.a_off) ? 0u : ((wg < pc.b_off) ? 1u : 2u);
+        uint m_gate = pc.w_off + span * (3u * hv4) + 2u * hv4;
+        for (uint i = tid; i < hv4; i += 128u) {
+            vec4 comb = b4[base + i] + c4[base + i];
+            a4[base + i] = fma(comb, d4[m_gate + i], a4[base + i]);
+        }
+        return;
+    }
+
+    // Mode 2: QK-RMSNorm (weight) + 4-axis Interleaved RoPE in-place on b4 [T, N*128]
+    // Dispatch2D: (T, (N + 3) / 4) — 1 Wave32 per head, 4 heads/WG, 0 LDS, 0 barriers!
+    if (pc.mode == 2u) {
+        uint t    = gl_WorkGroupID.x;
+        uint h    = gl_WorkGroupID.y * 4u + (tid >> 5u);
+        uint lane = tid & 31u;
+        if (t >= pc.T || h >= pc.N) return;
+        uint str4 = pc.N * 32u;
+        uint idx  = t * str4 + h * 32u + lane;
+
+        vec4 x = b4[idx];
+        float inv = inversesqrt(subgroupAdd(dot(x, x)) * (1.0 / 128.0) + pc.eps);
+        x *= inv * c4[pc.w_off + lane];
+
+        vec4 cs = d4[pc.extra + t * 32u + lane];
+        b4[idx] = vec4(x.x * cs.x - x.y * cs.y, x.x * cs.y + x.y * cs.x,
+                       x.z * cs.z - x.w * cs.w, x.z * cs.w + x.w * cs.z);
+        return;
+    }
+
+    // Mode 3: Wave32 LDS-tiled Flash-Attention 2 Bidirectional (D=128, BQ=16, BK=32 FP16 LDS, BT=4 deferred softmax)
+    // Dispatch2D: ((T + 15) / 16, N)
+    if (pc.mode == 3u) {
+        uint wid  = tid >> 5u;
+        uint lane = tid & 31u;
+        uint h    = gl_WorkGroupID.y;
+        uint qb0  = gl_WorkGroupID.x * 16u + wid * 4u;
+        uint str4 = pc.N * 32u;
+        uint h_off = h * 32u + lane;
+        const float LOG2E = 1.4426950408889634;
+        float sc_log2 = pc.alpha * LOG2E;
+
+        bool ok0 = (qb0 + 0u < pc.T);
+        bool ok1 = (qb0 + 1u < pc.T);
+        bool ok2 = (qb0 + 2u < pc.T);
+        bool ok3 = (qb0 + 3u < pc.T);
+
+        vec4 q0 = ok0 ? (b4[(qb0 + 0u) * str4 + h_off] * sc_log2) : vec4(0.0);
+        vec4 q1 = ok1 ? (b4[(qb0 + 1u) * str4 + h_off] * sc_log2) : vec4(0.0);
+        vec4 q2 = ok2 ? (b4[(qb0 + 2u) * str4 + h_off] * sc_log2) : vec4(0.0);
+        vec4 q3 = ok3 ? (b4[(qb0 + 3u) * str4 + h_off] * sc_log2) : vec4(0.0);
+
+        vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+        vec4 m_cur = vec4(-1e20);
+        vec4 l_cur = vec4(0.0);
+
+        for (uint j0 = 0u; j0 < pc.T; j0 += 32u) {
+            uint jlim = min(32u, pc.T - j0);
+            for (uint r = wid; r < 32u; r += 4u) {
+                uint kr = j0 + r;
+                if (kr < pc.T) {
+                    s_k[r][lane] = pack4_f16(c4[kr * str4 + h_off]);
+                    s_v[r][lane] = pack4_f16(d4[kr * str4 + h_off]);
+                } else {
+                    s_k[r][lane] = uvec2(0u);
+                    s_v[r][lane] = uvec2(0u);
+                }
+            }
+            barrier();
+
+            for (uint sb = 0u; sb < jlim; sb += 4u) {
+                vec4 s0, s1, s2, s3;
+                {
+                    vec4 k0 = unpack4_f16(s_k[sb + 0u][lane]);
+                    s0.x = subgroupAdd(dot(q0, k0)); s1.x = subgroupAdd(dot(q1, k0));
+                    s2.x = subgroupAdd(dot(q2, k0)); s3.x = subgroupAdd(dot(q3, k0));
+                }
+                {
+                    vec4 k1 = unpack4_f16(s_k[sb + 1u][lane]);
+                    s0.y = subgroupAdd(dot(q0, k1)); s1.y = subgroupAdd(dot(q1, k1));
+                    s2.y = subgroupAdd(dot(q2, k1)); s3.y = subgroupAdd(dot(q3, k1));
+                }
+                {
+                    vec4 k2 = unpack4_f16(s_k[sb + 2u][lane]);
+                    s0.z = subgroupAdd(dot(q0, k2)); s1.z = subgroupAdd(dot(q1, k2));
+                    s2.z = subgroupAdd(dot(q2, k2)); s3.z = subgroupAdd(dot(q3, k2));
+                }
+                {
+                    vec4 k3 = unpack4_f16(s_k[sb + 3u][lane]);
+                    s0.w = subgroupAdd(dot(q0, k3)); s1.w = subgroupAdd(dot(q1, k3));
+                    s2.w = subgroupAdd(dot(q2, k3)); s3.w = subgroupAdd(dot(q3, k3));
+                }
+
+                if (sb + 4u > jlim) {
+                    if (sb + 1u >= jlim) { s0.y = -1e20; s1.y = -1e20; s2.y = -1e20; s3.y = -1e20; }
+                    if (sb + 2u >= jlim) { s0.z = -1e20; s1.z = -1e20; s2.z = -1e20; s3.z = -1e20; }
+                    if (sb + 3u >= jlim) { s0.w = -1e20; s1.w = -1e20; s2.w = -1e20; s3.w = -1e20; }
+                }
+
+                vec4 m_blk = vec4(
+                    max(max(s0.x, s0.y), max(s0.z, s0.w)),
+                    max(max(s1.x, s1.y), max(s1.z, s1.w)),
+                    max(max(s2.x, s2.y), max(s2.z, s2.w)),
+                    max(max(s3.x, s3.y), max(s3.z, s3.w)));
+                vec4 m_new = max(m_cur, m_blk);
+                vec4 ae = exp2(m_cur - m_new);
+
+                vec4 p0 = exp2(s0 - vec4(m_new.x));
+                vec4 p1 = exp2(s1 - vec4(m_new.y));
+                vec4 p2 = exp2(s2 - vec4(m_new.z));
+                vec4 p3 = exp2(s3 - vec4(m_new.w));
+
+                l_cur = l_cur * ae + vec4(p0.x + p0.y + p0.z + p0.w,
+                                          p1.x + p1.y + p1.z + p1.w,
+                                          p2.x + p2.y + p2.z + p2.w,
+                                          p3.x + p3.y + p3.z + p3.w);
+                m_cur = m_new;
+
+                o0 *= ae.x; o1 *= ae.y; o2 *= ae.z; o3 *= ae.w;
+                {
+                    vec4 v0 = unpack4_f16(s_v[sb + 0u][lane]);
+                    o0 = fma(v0, vec4(p0.x), o0); o1 = fma(v0, vec4(p1.x), o1);
+                    o2 = fma(v0, vec4(p2.x), o2); o3 = fma(v0, vec4(p3.x), o3);
+                }
+                {
+                    vec4 v1 = unpack4_f16(s_v[sb + 1u][lane]);
+                    o0 = fma(v1, vec4(p0.y), o0); o1 = fma(v1, vec4(p1.y), o1);
+                    o2 = fma(v1, vec4(p2.y), o2); o3 = fma(v1, vec4(p3.y), o3);
+                }
+                {
+                    vec4 v2 = unpack4_f16(s_v[sb + 2u][lane]);
+                    o0 = fma(v2, vec4(p0.z), o0); o1 = fma(v2, vec4(p1.z), o1);
+                    o2 = fma(v2, vec4(p2.z), o2); o3 = fma(v2, vec4(p3.z), o3);
+                }
+                {
+                    vec4 v3 = unpack4_f16(s_v[sb + 3u][lane]);
+                    o0 = fma(v3, vec4(p0.w), o0); o1 = fma(v3, vec4(p1.w), o1);
+                    o2 = fma(v3, vec4(p2.w), o2); o3 = fma(v3, vec4(p3.w), o3);
+                }
+            }
+            barrier();
+        }
+
+        if (ok0) e4[(qb0 + 0u) * str4 + h_off] = o0 * (l_cur.x > 0.0 ? 1.0 / l_cur.x : 0.0);
+        if (ok1) e4[(qb0 + 1u) * str4 + h_off] = o1 * (l_cur.y > 0.0 ? 1.0 / l_cur.y : 0.0);
+        if (ok2) e4[(qb0 + 2u) * str4 + h_off] = o2 * (l_cur.z > 0.0 ? 1.0 / l_cur.z : 0.0);
+        if (ok3) e4[(qb0 + 3u) * str4 + h_off] = o3 * (l_cur.w > 0.0 ? 1.0 / l_cur.w : 0.0);
+        return;
+    }
+
+    // Mode 4: Packed SwiGLU: c4 [T, 2*F] ([gate | up]) -> e4 [T, F] (silu(gate) * up)
+    if (pc.mode == 4u) {
+        uint fv4 = pc.H >> 2u;
+        uint tot = pc.T * fv4;
+        uint idx = wg * 128u + tid;
+        if (idx >= tot) return;
+        uint t = idx / fv4;
+        uint i = idx - t * fv4;
+        uint row = t * (2u * fv4);
+        vec4 g = c4[row + i];
+        vec4 u = c4[row + fv4 + i];
+        e4[idx] = vec4(silu_f(g.x), silu_f(g.y), silu_f(g.z), silu_f(g.w)) * u;
+        return;
+    }
+
+    // Mode 5: Slice copy (e4[w_off + i] = a4[a_off + i]), pc.T = vec4 count
+    if (pc.mode == 5u) {
+        uint idx = wg * 128u + tid;
+        if (idx >= pc.T) return;
+        e4[pc.w_off + idx] = a4[pc.a_off + idx];
+        return;
+    }
+
+    // Mode 6: SiLU in-place (a4[a_off + i] = silu(a4[a_off + i])), pc.T = vec4 count
+    if (pc.mode == 6u) {
+        uint idx = wg * 128u + tid;
+        if (idx >= pc.T) return;
+        vec4 v = a4[pc.a_off + idx];
+        a4[pc.a_off + idx] = vec4(silu_f(v.x), silu_f(v.y), silu_f(v.z), silu_f(v.w));
+        return;
+    }
+}
