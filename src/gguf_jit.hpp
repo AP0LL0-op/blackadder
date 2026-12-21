@@ -661,6 +661,8 @@ static bool load_tokenizer_from_gguf(const std::string& spec, BpeTokenizer& tok)
     std::string tpre   = idx.get_s("tokenizer.ggml.pre", "");
     if (tmodel == "llama" || tmodel == "spm" || tmodel.find("gemma") != std::string::npos) tok.use_metaspace = true;
     if (tpre == "qwen4" || tpre == "qwen35") tok.use_qwen4_pretok = true;
+    if (tpre == "tekken" || tpre == "pixtral") tok.use_tekken_pretok = true;
+    if (tpre == "gpt-4o" || tpre == "llama4" || tpre == "inkling2") tok.use_gpt4o_pretok = true;
 
     int V = (int)idx.tok_tokens.size();
     tok.id_to_tok.resize(V);
@@ -805,31 +807,64 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
     // GGUF converters already bake (1 + w) into RMSNorm tensors for Qwen3.5 / Gemma!
     C.one_plus_w_norm = false;
 
-    // Hybrid DeltaNet + Full Attention auto-detection
-    int fai = (int)idx.get_i(ap + "full_attention_interval", 0);
-    bool has_ssm_tensors = idx.has_tensor("blk.0.ssm_a") || idx.has_tensor("blk.0.ssm_conv1d.weight");
-    if (has_ssm_tensors || fai > 1) {
-        C.has_deltanet = true;
-        C.deltanet_tiled_v = true; // llama.cpp GGUF reorders V heads into tiled broadcast order!
-        C.full_attention_interval = (fai > 1) ? fai : 4;
-        C.lin_conv = (int)idx.get_i(ap + "ssm.conv_kernel", 4);
-        C.lin_kd   = (int)idx.get_i(ap + "ssm.state_size", 128);
-        C.lin_nk   = (int)idx.get_i(ap + "ssm.group_count", 16);
-        C.lin_nv   = (int)idx.get_i(ap + "ssm.time_step_rank", 32);
-        int inner  = (int)idx.get_i(ap + "ssm.inner_size", C.lin_nv * 128);
-        C.lin_vd   = (C.lin_nv > 0) ? (inner / C.lin_nv) : 128;
-    } else {
+    // Hybrid Mamba-2 (Nemotron-H / Nemotron-Cascade-3 `nemotron_h_moe`) vs DeltaNet + Full Attention auto-detection
+    const bool is_nemotron_h_arch = (arch == "nemotron_h_moe" || arch == "nemotron_h");
+    if (is_nemotron_h_arch) {
+        C.is_nemotron_h = true;
+        C.has_mamba2 = true;
         C.has_deltanet = false;
         C.full_attention_interval = 1;
-    }
-    C.n_lin_layers = 0; C.n_full_layers = 0;
-    for (int li = 0; li < C.num_hidden_layers; ++li) {
-        if (C.is_linear_layer(li)) C.n_lin_layers++; else C.n_full_layers++;
+        C.use_relu2 = true;
+        C.moe_non_gated = true;
+        C.rot_dim = 0; // Pure NoPE attention verified in llama.cpp nemotron-h.cpp
+        C.partial_rotary_factor = 0.0f;
+        C.mamba_d_conv  = (int)idx.get_i(ap + "ssm.conv_kernel", 4);
+        C.mamba_d_state = (int)idx.get_i(ap + "ssm.state_size", 128);
+        C.mamba_n_group = (int)idx.get_i(ap + "ssm.group_count", 8);
+        C.mamba_d_inner = (int)idx.get_i(ap + "ssm.inner_size", 4096);
+        C.mamba_n_head  = (int)idx.get_i(ap + "ssm.time_step_rank", 64);
+        C.mamba_head_dim = (C.mamba_n_head > 0) ? (C.mamba_d_inner / C.mamba_n_head) : 64;
+        C.layer_kind.assign(C.num_hidden_layers, ModelConfig::LAYER_STD_TRANSFORMER);
+        C.n_lin_layers = 0; C.n_mamba2_layers = 0; C.n_full_layers = 0; C.n_moe_only_layers = 0;
+        for (int li = 0; li < C.num_hidden_layers; ++li) {
+            std::string bp = "blk." + std::to_string(li) + ".";
+            if (idx.has_tensor(bp + "ssm_in.weight")) {
+                C.layer_kind[(size_t)li] = ModelConfig::LAYER_MAMBA2;
+                C.n_mamba2_layers++;
+            } else if (idx.has_tensor(bp + "attn_q.weight")) {
+                C.layer_kind[(size_t)li] = ModelConfig::LAYER_ATTN_ONLY;
+                C.n_full_layers++;
+            } else {
+                C.layer_kind[(size_t)li] = ModelConfig::LAYER_MOE_ONLY;
+                C.n_moe_only_layers++;
+            }
+        }
+    } else {
+        int fai = (int)idx.get_i(ap + "full_attention_interval", 0);
+        bool has_ssm_tensors = idx.has_tensor("blk.0.ssm_a") || idx.has_tensor("blk.0.ssm_conv1d.weight");
+        if (has_ssm_tensors || fai > 1) {
+            C.has_deltanet = true;
+            C.deltanet_tiled_v = true; // llama.cpp GGUF reorders V heads into tiled broadcast order!
+            C.full_attention_interval = (fai > 1) ? fai : 4;
+            C.lin_conv = (int)idx.get_i(ap + "ssm.conv_kernel", 4);
+            C.lin_kd   = (int)idx.get_i(ap + "ssm.state_size", 128);
+            C.lin_nk   = (int)idx.get_i(ap + "ssm.group_count", 16);
+            C.lin_nv   = (int)idx.get_i(ap + "ssm.time_step_rank", 32);
+            int inner  = (int)idx.get_i(ap + "ssm.inner_size", C.lin_nv * 128);
+            C.lin_vd   = (C.lin_nv > 0) ? (inner / C.lin_nv) : 128;
+        } else {
+            C.has_deltanet = false;
+            C.full_attention_interval = 1;
+        }
+        C.n_lin_layers = 0; C.n_full_layers = 0;
+        for (int li = 0; li < C.num_hidden_layers; ++li) {
+            if (C.is_linear_layer(li)) C.n_lin_layers++; else C.n_full_layers++;
+        }
     }
 
     // Probe first full-attention layer directly from tensor directory (0% hardcoding!)
     int first_full = 0;
-    for (int li = 0; li < C.num_hidden_layers; ++li) if (!C.is_linear_layer(li)) { first_full = li; break; }
+    for (int li = 0; li < C.num_hidden_layers; ++li) if (C.has_kv_cache_layer(li)) { first_full = li; break; }
     std::string fbp = "blk." + std::to_string(first_full) + ".";
     C.has_qk_norm  = idx.has_tensor(fbp + "attn_q_norm.weight") && idx.has_tensor(fbp + "attn_k_norm.weight");
     C.has_qkv_bias = idx.has_tensor(fbp + "attn_q.bias");
@@ -877,14 +912,17 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
     C.num_experts_per_tok = (int)idx.get_i(ap + "expert_used_count", 0);
     if (C.num_experts > 1 && C.num_experts_per_tok > 0) {
         C.is_moe = true;
-        C.moe_intermediate_size = (int)idx.get_i(ap + "expert_feed_forward_length", 0);
+        C.moe_intermediate_raw = (int)idx.get_i(ap + "expert_feed_forward_length", 0);
+        C.moe_intermediate_size = (is_nemotron_h_arch && C.moe_intermediate_raw > 0)
+                                ? ((C.moe_intermediate_raw + 127) & ~127)
+                                : C.moe_intermediate_raw;
         C.shared_expert_intermediate_size = (int)idx.get_i(ap + "expert_shared_feed_forward_length", 0);
         if (C.shared_expert_intermediate_size <= 0) {
             int nsh = (int)idx.get_i(ap + "expert_shared_count", 0);
-            if (nsh > 0) C.shared_expert_intermediate_size = nsh * C.moe_intermediate_size;
+            if (nsh > 0) C.shared_expert_intermediate_size = nsh * C.moe_intermediate_raw;
         }
         // Detect leading dense layers automatically from tensor presence!
-        int lead_dense = (int)idx.get_i(ap + "leading_dense_block_count", -1);
+        int lead_dense = is_nemotron_h_arch ? 0 : (int)idx.get_i(ap + "leading_dense_block_count", -1);
         if (lead_dense < 0) {
             lead_dense = 0;
             for (int li = 0; li < C.num_hidden_layers; ++li) {
@@ -896,10 +934,10 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
         }
         C.first_k_dense_replace = lead_dense;
         int gating = (int)idx.get_i(ap + "expert_gating_func", 0); // 1=softmax, 2=sigmoid
-        C.use_sigmoid_router = (gating == 2) || (arch == "glm4moe") || (arch == "deepseek2");
+        C.use_sigmoid_router = (gating == 2) || (arch == "glm4moe") || (arch == "deepseek2") || is_nemotron_h_arch;
         C.routed_scaling_factor = (float)idx.get_f(ap + "expert_weights_scale", 1.0);
         C.norm_topk_prob = (idx.get_i(ap + "expert_weights_norm", 1) != 0);
-        if (C.intermediate_size <= 0)
+        if (C.intermediate_size <= 0 || is_nemotron_h_arch)
             C.intermediate_size = std::max(C.moe_intermediate_size, C.shared_expert_intermediate_size);
     }
 
@@ -982,7 +1020,7 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
             for (int li = 3; li < C.num_hidden_layers; li += 4) C.layer_is_sliding[li] = 0;
         }
     }
-    if (arch.find("qwen3") != std::string::npos || arch == "qwen4exp" || arch == "glm4moe" || arch == "deepseek2") {
+    if (arch.find("qwen3") != std::string::npos || arch == "qwen4exp" || arch == "glm4moe" || arch == "deepseek2" || is_nemotron_h_arch) {
         C.supports_thinking = true;
     }
 
@@ -1097,12 +1135,16 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     uint32_t s8_mask = 0u;
     std::string s8_cache_sfx;
     const char* s8_mode_name = "off";
-    if (out.cfg.has_hc) {
+    if (out.cfg.has_hc || out.cfg.is_nemotron_h) {
         const char* sm = std::getenv("OROCHI_S8_MODE");
         const char* mk = std::getenv("OROCHI_S8_MASK");
+        const bool default_s8_on = out.cfg.has_hc || (vram_budget_bytes >= (10ULL << 30));
         if (mk && mk[0]) {
             s8_mask = (uint32_t)std::strtoul(mk, nullptr, 0) & S8M_ALL;
             s8_mode_name = "mask";
+        } else if ((!sm || !sm[0]) && !default_s8_on) {
+            s8_mask = 0u;
+            s8_mode_name = "0";
         } else if (!sm || !sm[0] || std::strcmp(sm, "backbone") == 0) {
             s8_mask = S8M_ALL;
             s8_mode_name = "backbone";
@@ -1171,13 +1213,14 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     const auto lora_specs = lora::parse_lora_specs(lora_raw_specs);
     const std::string lora_sfx = lora::compute_cache_suffix(lora_specs);
     const std::string mtp_cache_sfx = has_mtp_tensors ? ".mtp" : "";
+    const std::string nh_cache_sfx  = out.cfg.is_nemotron_h ? ".nhv1" : "";
     std::string budget_mb_s = std::to_string(vram_budget_bytes / (1024ULL * 1024ULL)) + "M";
-    std::string cache_path = idx.files[0] + ".orochi_s4.v11." + budget_mb_s + s8_cache_sfx + mtp_cache_sfx + lora_sfx + ".cache";
+    std::string cache_path = idx.files[0] + ".orochi_s4.v11." + budget_mb_s + s8_cache_sfx + mtp_cache_sfx + nh_cache_sfx + lora_sfx + ".cache";
     std::string legacy_v10_path = idx.files[0] + ".orochi_s4.v10." + budget_mb_s + s8_cache_sfx + mtp_cache_sfx + ".cache";
     bool cache_hit = false;
     if (use_cache) {
         cache_hit = try_load_oro_cache(cache_path, vram_budget_bytes, out) && (!has_mtp_tensors || out.mtp.present);
-        if (!cache_hit && lora_sfx.empty())
+        if (!cache_hit && lora_sfx.empty() && !out.cfg.is_nemotron_h)
             cache_hit = try_load_oro_cache(legacy_v10_path, vram_budget_bytes, out) && (!has_mtp_tensors || out.mtp.present);
         if (!cache_hit) {
             out.layers.clear(); out.gpu_slabs.clear(); out.s8_slab.clear(); out.cpu_slab.clear(); out.misc_f32.clear();
@@ -1233,6 +1276,25 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     const int hc_w = C.hc_width();
     const bool has_out_hc = C.has_hc && idx.has_tensor("output_hc_norm.weight");
     for (int li = 0; li < C.num_hidden_layers; ++li) {
+        if (C.is_nemotron_h) {
+            if (C.is_mamba2_layer(li)) {
+                lin_s4 += mat_bytes(s8_qkv, C.mamba_in_proj_dim(), H) + mat_bytes(s8_smot, H, C.mamba_d_inner);
+                if (!s8_qkv)  sv_qkv  += delta_s8(C.mamba_in_proj_dim(), H);
+                if (!s8_smot) sv_smot += delta_s8(H, C.mamba_d_inner);
+            } else if (C.is_attn_only_layer(li)) {
+                int lhd = C.layer_head_dim(li);
+                int lnkv = C.layer_n_kv(li);
+                int lqdim = C.num_attention_heads * lhd;
+                int lkvdim = lnkv * lhd;
+                full_attn_s4 += mat_bytes(s8_aq, lqdim, H) + mat_bytes(s8_ak, lkvdim, H)
+                              + mat_bytes(s8_av, lkvdim, H) + mat_bytes(s8_ao, H, lqdim);
+                if (!s8_aq) sv_aq += delta_s8(lqdim, H);
+                if (!s8_ak) sv_ak += delta_s8(lkvdim, H);
+                if (!s8_av) sv_av += delta_s8(lkvdim, H);
+                if (!s8_ao) sv_ao += delta_s8(H, lqdim);
+            }
+            continue;
+        }
         if (C.is_linear_layer(li)) {
             lin_s4 += mat_bytes(s8_qkv, lin_c, H) + mat_bytes(s8_zg, lin_vdim, H) + mat_bytes(s8_smot, H, lin_vdim);
             if (!s8_qkv)  sv_qkv  += delta_s8(lin_c, H);
@@ -1307,8 +1369,11 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
 
     if (C.is_moe) {
         int fm = std::min(C.num_hidden_layers - 1, std::max(0, C.first_k_dense_replace));
+        if (C.is_nemotron_h) {
+            for (int li = 0; li < C.num_hidden_layers; ++li) if (C.is_moe_only_layer(li)) { fm = li; break; }
+        }
         std::string fmp = "blk." + std::to_string(fm) + ".";
-        moe_has_shared = (SI > 0) && idx.has_tensor(fmp + "ffn_gate_shexp.weight");
+        moe_has_shared = (SI > 0) && (C.moe_non_gated ? idx.has_tensor(fmp + "ffn_up_shexp.weight") : idx.has_tensor(fmp + "ffn_gate_shexp.weight"));
         moe_has_shgate = moe_has_shared && idx.has_tensor(fmp + "ffn_gate_inp_shexp.weight");
         moe_has_rbias  = idx.has_tensor(fmp + "exp_probs_b.bias");
 
@@ -1316,19 +1381,32 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         uint64_t g_sb = s4_scale_bytes(MI, H);
         uint64_t d_qb = ((uint64_t)H * (MI / 2) + 15ULL) & ~15ULL;
         uint64_t d_sb = s4_scale_bytes(H, MI);
-        out.exp_off_gq = 0;
-        out.exp_off_gs = g_qb;
-        out.exp_off_uq = g_qb + g_sb;
-        out.exp_off_us = out.exp_off_uq + g_qb;
-        out.exp_off_dq = out.exp_off_us + g_sb;
-        out.exp_off_ds = out.exp_off_dq + d_qb;
-        out.exp_one_bytes = out.exp_off_ds + d_sb;
+        if (C.moe_non_gated) {
+            // Non-gated ReLU^2 MoE: ONLY up + down (33% smaller VRAM & bandwidth!)
+            out.exp_off_gq = 0;
+            out.exp_off_gs = 0;
+            out.exp_off_uq = 0;
+            out.exp_off_us = g_qb;
+            out.exp_off_dq = g_qb + g_sb;
+            out.exp_off_ds = out.exp_off_dq + d_qb;
+            out.exp_one_bytes = out.exp_off_ds + d_sb;
+        } else {
+            out.exp_off_gq = 0;
+            out.exp_off_gs = g_qb;
+            out.exp_off_uq = g_qb + g_sb;
+            out.exp_off_us = out.exp_off_uq + g_qb;
+            out.exp_off_dq = out.exp_off_us + g_sb;
+            out.exp_off_ds = out.exp_off_dq + d_qb;
+            out.exp_one_bytes = out.exp_off_ds + d_sb;
+        }
 
-        int n_dense_l = std::min(C.num_hidden_layers, std::max(0, C.first_k_dense_replace));
-        int n_moe_l   = std::max(1, C.num_hidden_layers - n_dense_l);
-        uint64_t sh_bytes = moe_has_shared ? (mat_bytes(s8_sh, SI, H) * 2 + mat_bytes(s8_sh, H, SI)) : 0ULL;
-        if (moe_has_shared && !s8_sh) sv_sh = (uint64_t)n_moe_l * (delta_s8(SI, H) * 2 + delta_s8(H, SI));
-        if (out.cfg.has_hc) {
+        int n_dense_l = C.is_nemotron_h ? 0 : std::min(C.num_hidden_layers, std::max(0, C.first_k_dense_replace));
+        int n_moe_l   = C.is_nemotron_h ? std::max(1, C.n_moe_only_layers) : std::max(1, C.num_hidden_layers - n_dense_l);
+        uint64_t sh_bytes = moe_has_shared
+            ? (mat_bytes(s8_sh, SI, H) * (C.moe_non_gated ? 1ULL : 2ULL) + mat_bytes(s8_sh, H, SI))
+            : 0ULL;
+        if (moe_has_shared && !s8_sh) sv_sh = (uint64_t)n_moe_l * (delta_s8(SI, H) * (C.moe_non_gated ? 1ULL : 2ULL) + delta_s8(H, SI));
+        if (out.cfg.has_hc || out.cfg.is_nemotron_h) {
             uint64_t sv_tot = sv_aq + sv_ak + sv_av + sv_ao + sv_qkv + sv_zg + sv_smot + sv_sh + sv_hc + sv_ple + sv_idx;
             printf("[OROCHI S8 POLICY] mode=%s mask=0x%03x suffix='%s' | saved=%.1f MiB (qkv=%.1f zg=%.1f aq=%.1f ao=%.1f ak=%.1f av=%.1f smot=%.1f sh=%.1f hc=%.1f ple=%.1f idx=%.1f)\n",
                    s8_mode_name, (unsigned)s8_mask, s8_cache_sfx.c_str(), (double)sv_tot / 1048576.0,
@@ -1501,6 +1579,57 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         L.is_sliding = C.is_sliding_layer(li);
         L.layer_scalar = 1.0f;
         std::string bp = "blk." + std::to_string(li) + ".";
+        if (C.is_nemotron_h) {
+            L.in_ln_off = alloc_misc(H);
+            misc_targets[bp + "attn_norm.weight"] = L.in_ln_off;
+            if (C.is_mamba2_layer(li)) {
+                const int m2_in   = C.mamba_in_proj_dim();
+                const int m2_conv = C.mamba_conv_dim();
+                L.lin_idx = l_cnt++;
+                L.is_dense_layer = true;
+                L.gpu_hot_experts = 0;
+                L.wqkv = alloc_mat(s8_qkv, m2_in, H);            mat_targets[bp + "ssm_in.weight"]  = &L.wqkv;
+                L.wout = alloc_mat(s8_smot, H, C.mamba_d_inner); mat_targets[bp + "ssm_out.weight"] = &L.wout;
+                L.conv1d_off   = alloc_misc(m2_conv * C.mamba_d_conv); misc_targets[bp + "ssm_conv1d.weight"] = L.conv1d_off;
+                L.in_a_off     = alloc_misc(m2_conv);                  misc_targets[bp + "ssm_conv1d.bias"]   = L.in_a_off;
+                L.dt_bias_off  = alloc_misc(C.mamba_n_head);           misc_targets[bp + "ssm_dt.bias"]       = L.dt_bias_off;
+                L.alog_off     = alloc_misc(C.mamba_n_head);           misc_targets[bp + "ssm_a"]             = L.alog_off; // raw negative (NOT in ssm_a_names!)
+                L.in_b_off     = alloc_misc(C.mamba_n_head);           misc_targets[bp + "ssm_d"]             = L.in_b_off;
+                L.lin_norm_off = alloc_misc(C.mamba_d_inner);          misc_targets[bp + "ssm_norm.weight"]   = L.lin_norm_off;
+            } else if (C.is_attn_only_layer(li)) {
+                int lhd    = C.layer_head_dim(li);
+                int lnkv   = C.layer_n_kv(li);
+                int lqdim  = C.num_attention_heads * lhd;
+                int lkvdim = lnkv * lhd;
+                L.full_idx = f_cnt++;
+                L.head_dim = lhd; L.n_kv = lnkv; L.k_eq_v = false;
+                L.is_dense_layer = true;
+                L.gpu_hot_experts = 0;
+                L.wq = alloc_mat(s8_aq, lqdim, H);  mat_targets[bp + "attn_q.weight"]      = &L.wq;
+                L.wk = alloc_mat(s8_ak, lkvdim, H); mat_targets[bp + "attn_k.weight"]      = &L.wk;
+                L.wv = alloc_mat(s8_av, lkvdim, H); mat_targets[bp + "attn_v.weight"]      = &L.wv;
+                L.wo = alloc_mat(s8_ao, H, lqdim);  mat_targets[bp + "attn_output.weight"] = &L.wo;
+            } else {
+                // Single-sublayer Non-Gated ReLU^2 MoE block ('E')
+                L.is_dense_layer = false;
+                L.router_off = alloc_misc(C.num_experts * H);
+                misc_targets[bp + "ffn_gate_inp.weight"] = L.router_off;
+                if (moe_has_rbias && idx.has_tensor(bp + "exp_probs_b.bias")) {
+                    L.has_router_bias = true;
+                    L.router_bias_off = alloc_misc(C.num_experts);
+                    misc_targets[bp + "exp_probs_b.bias"] = L.router_bias_off;
+                }
+                if (moe_has_shared && idx.has_tensor(bp + "ffn_up_shexp.weight")) {
+                    L.has_shared_expert = true;
+                    L.has_shared_gate = false;
+                    L.wup   = alloc_mat(s8_sh, SI, H); mat_targets[bp + "ffn_up_shexp.weight"]   = &L.wup;
+                    L.wdown = alloc_mat(s8_sh, H, SI); mat_targets[bp + "ffn_down_shexp.weight"] = &L.wdown;
+                }
+                exp_up_l[bp + "ffn_up_exps.weight"]     = li;
+                exp_down_l[bp + "ffn_down_exps.weight"] = li;
+            }
+            continue;
+        }
         if (idx.has_tensor(bp + "layer_output_scale.weight"))
             layer_scalar_l[bp + "layer_output_scale.weight"] = li;
 
@@ -1822,11 +1951,19 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     out.cpu_slab.assign(std::max<uint64_t>(256, curc), 0);
     if (dense_hot_mode) tmp_dense_slab.assign(std::max<uint64_t>(256, cur_tmp), 0);
 
-    printf("[OROCHI GGUF PLAN] Probed %s (%s) | %.2f GB GGUF | L=%d%s (%d DeltaNet + %d FullAttn) | H=%d\n",
-           idx.get_s("general.name", C.model_type).c_str(), C.model_type.c_str(),
-           (double)idx.total_file_bytes / 1e9, C.num_hidden_layers,
-           (C.nextn_predict_layers > 0 ? " (MTP clamped)" : ""),
-           C.n_lin_layers, C.n_full_layers, H);
+    if (C.is_nemotron_h) {
+        printf("[OROCHI GGUF PLAN] Probed %s (%s) | %.2f GB GGUF | L=%d (%d Mamba2 + %d ReLU2-MoE + %d NoPE-Attn) | H=%d | MI=%d(pad=%d)\n",
+               idx.get_s("general.name", C.model_type).c_str(), C.model_type.c_str(),
+               (double)idx.total_file_bytes / 1e9, C.num_hidden_layers,
+               C.n_mamba2_layers, C.n_moe_only_layers, C.n_full_layers, H,
+               (C.moe_intermediate_raw > 0 ? C.moe_intermediate_raw : MI), MI);
+    } else {
+        printf("[OROCHI GGUF PLAN] Probed %s (%s) | %.2f GB GGUF | L=%d%s (%d DeltaNet + %d FullAttn) | H=%d\n",
+               idx.get_s("general.name", C.model_type).c_str(), C.model_type.c_str(),
+               (double)idx.total_file_bytes / 1e9, C.num_hidden_layers,
+               (C.nextn_predict_layers > 0 ? " (MTP clamped)" : ""),
+               C.n_lin_layers, C.n_full_layers, H);
+    }
     if (C.is_moe) {
         if (curs8 > 0) {
             printf("[OROCHI GGUF PLAN] Mode=DUAL-BRAIN S8-BB + S4-MoE (0%% 2-bit!) | S4=%.2f GiB (%d slabs) + S8=%.2f GiB (%d/%d hot experts/L) | Host RAM=%.2f GiB\n",
@@ -2081,9 +2218,10 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         } else if (auto itu = exp_up_l.find(name); itu != exp_up_l.end()) {
             if (!check_ggml_type(gt)) return false;
             int li = itu->second;
+            const int MI_raw = (C.moe_intermediate_raw > 0 && C.moe_intermediate_raw <= MI) ? C.moe_intermediate_raw : MI;
             std::vector<std::thread> ths;
             for (int t = 0; t < nt; ++t) {
-                ths.emplace_back([&, t, li]() {
+                ths.emplace_back([&, t, li, MI_raw]() {
                     FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
                     if (!f) { dequant_err.store(true); return; }
                     size_t rb = ggml_row_bytes(gt.type, H);
@@ -2092,12 +2230,12 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                     std::vector<uint8_t> raw_row(rb);
                     std::vector<float> row_f(H);
                     int e0 = (t * C.num_experts) / nt, e1 = ((t + 1) * C.num_experts) / nt;
-                    fseek64(f, gt.abs_offset + (uint64_t)e0 * (uint64_t)MI * rb);
+                    fseek64(f, gt.abs_offset + (uint64_t)e0 * (uint64_t)MI_raw * rb);
                     for (int e = e0; e < e1 && !dequant_err.load(); ++e) {
                         uint8_t* bp = expert_base_ptr(li, e);
                         uint32_t* qd = (uint32_t*)(bp + out.exp_off_uq);
                         uint16_t* sd = (uint16_t*)(bp + out.exp_off_us);
-                        for (int r = 0; r < MI; ++r) {
+                        for (int r = 0; r < MI_raw; ++r) {
                             if (!read_exact(f, raw_row.data(), rb) ||
                                 !dequant_ggml_row(raw_row.data(), gt.type, H, row_f.data())) {
                                 dequant_err.store(true); break;
@@ -2107,6 +2245,15 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                             for (int g = 0; g < ng128; ++g)
                                 quant128_s4_magic(row_f.data() + (g << 7), rq + (g << 4), rs + g);
                         }
+                        if (MI > MI_raw && !dequant_err.load()) {
+                            std::fill(row_f.begin(), row_f.end(), 0.0f);
+                            for (int r = MI_raw; r < MI; ++r) {
+                                uint32_t* rq = qd + (size_t)r * (H / 8);
+                                uint16_t* rs = sd + (size_t)r * s_str;
+                                for (int g = 0; g < ng128; ++g)
+                                    quant128_s4_magic(row_f.data() + (g << 7), rq + (g << 4), rs + g);
+                            }
+                        }
                     }
                     std::fclose(f);
                 });
@@ -2115,16 +2262,17 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         } else if (auto itd = exp_down_l.find(name); itd != exp_down_l.end()) {
             if (!check_ggml_type(gt)) return false;
             int li = itd->second;
+            const int MI_raw = (C.moe_intermediate_raw > 0 && C.moe_intermediate_raw <= MI) ? C.moe_intermediate_raw : MI;
             std::vector<std::thread> ths;
             for (int t = 0; t < nt; ++t) {
-                ths.emplace_back([&, t, li]() {
+                ths.emplace_back([&, t, li, MI_raw]() {
                     FILE* f = std::fopen(idx.files[gt.file_idx].c_str(), "rb");
                     if (!f) { dequant_err.store(true); return; }
-                    size_t rb = ggml_row_bytes(gt.type, MI);
+                    size_t rb = ggml_row_bytes(gt.type, MI_raw);
                     size_t s_str = s4_row_s16_stride(MI);
                     int ng128 = MI >> 7;
                     std::vector<uint8_t> raw_row(rb);
-                    std::vector<float> row_f(MI);
+                    std::vector<float> row_f(MI, 0.0f);
                     int e0 = (t * C.num_experts) / nt, e1 = ((t + 1) * C.num_experts) / nt;
                     fseek64(f, gt.abs_offset + (uint64_t)e0 * (uint64_t)H * rb);
                     for (int e = e0; e < e1 && !dequant_err.load(); ++e) {
@@ -2132,8 +2280,9 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                         uint32_t* qd = (uint32_t*)(bp + out.exp_off_dq);
                         uint16_t* sd = (uint16_t*)(bp + out.exp_off_ds);
                         for (int r = 0; r < H; ++r) {
+                            if (MI > MI_raw) std::fill(row_f.begin() + MI_raw, row_f.end(), 0.0f);
                             if (!read_exact(f, raw_row.data(), rb) ||
-                                !dequant_ggml_row(raw_row.data(), gt.type, MI, row_f.data())) {
+                                !dequant_ggml_row(raw_row.data(), gt.type, MI_raw, row_f.data())) {
                                 dequant_err.store(true); break;
                             }
                             uint32_t* rq = qd + (size_t)r * (MI / 8);

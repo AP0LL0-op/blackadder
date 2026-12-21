@@ -144,6 +144,9 @@ public:
     bool s8_active = false;
     // Core ops
     VkPipe p_rmsnorm, p_rmsnorm_sub, p_rmsnorm_f, p_rmsnorm_fb, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
+    // [v2.3-nemotron] Mamba-2 SSM & Non-Gated ReLU^2 MoE pipelines
+    VkPipe p_mamba2_step{}, p_mamba2_batch{};
+    VkPipe p_relu2_sh{}, p_relu2_sh_b{}, p_relu2_e{}, p_relu2_em{};
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;
     // Bidirectional Decision-Model Engine (lazy-allocated only when forward_bidir_hidden() is used!)
     int bidir_cap_t = 0, bidir_mlp_cap = 0;
@@ -377,6 +380,9 @@ public:
         free_pipe(p_is8_idx_q); free_pipe(p_is8_idx_k);
         free_pipe(p_qx_hc_xn); free_pipe(p_qx_hc_lo); free_pipe(p_qx_ple_emb);
         free_pipe(p_hc_ops_moe_io);
+        // [v2.3-nemotron]
+        free_pipe(p_mamba2_step); free_pipe(p_mamba2_batch);
+        free_pipe(p_relu2_sh); free_pipe(p_relu2_sh_b); free_pipe(p_relu2_e); free_pipe(p_relu2_em);
     }
 
     // Modular engine implementation units (zero virtual-call overhead)

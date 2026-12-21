@@ -16,7 +16,8 @@
         int nm = (int)misses.size();
         size_t s_str_h = s4_row_s16_stride(H);
         size_t s_str_mi = s4_row_s16_stride(MI);
-        // Phase 1: Parallel gate+up+SwiGLU across all CPU cold experts (misses[m].first is cpu_slot!)
+        // Phase 1: Parallel gate+up+act (or non-gated up+ReLU^2) across all CPU cold experts (misses[m].first is cpu_slot!)
+        const bool non_gated = C.moe_non_gated;
         pool.run([&](int tid, int nt) {
             int total_r = nm * MI;
             int r0 = (tid * total_r) / nt, r1 = ((tid + 1) * total_r) / nt;
@@ -24,20 +25,30 @@
                 int m = idx / MI, r = idx - m * MI;
                 int cslot = misses[m].first;
                 const uint8_t* bp = model.cpu_slab.data() + L.cpu_exp_off + (uint64_t)cslot * model.exp_one_bytes;
-                const uint32_t* gq = (const uint32_t*)(bp + model.exp_off_gq);
-                const uint16_t* gs = (const uint16_t*)(bp + model.exp_off_gs);
                 const uint32_t* uq = (const uint32_t*)(bp + model.exp_off_uq);
                 const uint16_t* us = (const uint16_t*)(bp + model.exp_off_us);
-                float gv = 0.0f, uv = 0.0f;
-                if (use_vnni512) {
-                    s4_dual_dot_avx512(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h,
-                                       uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h,
-                                       cpu_xq512.data(), cpu_xs512.data(), cpu_xb128.data(), H, gv, uv);
+                if (non_gated) {
+                    float uv = use_vnni512
+                        ? s4_row_dot_avx512_fast(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h,
+                                                 cpu_xq512.data(), cpu_xs512.data(), cpu_xb128.data(), H)
+                        : s4_row_dot_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h,
+                                             cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
+                    float rv = (uv > 0.0f) ? uv : 0.0f;
+                    cpu_h[idx] = rv * rv;
                 } else {
-                    gv = s4_row_dot_avx2_i8(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
-                    uv = s4_row_dot_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
+                    const uint32_t* gq = (const uint32_t*)(bp + model.exp_off_gq);
+                    const uint16_t* gs = (const uint16_t*)(bp + model.exp_off_gs);
+                    float gv = 0.0f, uv = 0.0f;
+                    if (use_vnni512) {
+                        s4_dual_dot_avx512(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h,
+                                           uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h,
+                                           cpu_xq512.data(), cpu_xs512.data(), cpu_xb128.data(), H, gv, uv);
+                    } else {
+                        gv = s4_row_dot_avx2_i8(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
+                        uv = s4_row_dot_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, cpu_xq.data(), cpu_xs.data(), cpu_xbias.data(), H);
+                    }
+                    cpu_h[idx] = mlp_act_f32(gv, C.use_gelu) * uv;
                 }
-                cpu_h[idx] = mlp_act_f32(gv, C.use_gelu) * uv;
             }
         });
         for (int m = 0; m < nm; ++m) {
@@ -167,18 +178,32 @@
                         xsp[k] = cpu_xs128_b[tb].data();
                         xbp[k] = cpu_xb128_b[tb].data();
                     }
-                    // Gate + Up + SwiGLU: read each row ONCE for all `cnt` tokens!
+                    // Gate + Up + SwiGLU (or Non-Gated Up + ReLU^2): read each row ONCE for all `cnt` tokens!
                     float gv[8], uv[8];
-                    for (int r = 0; r < MI; ++r) {
-                        if (use_vnni512) {
-                            s4_single_dot_batch_avx512(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, gv);
-                            s4_single_dot_batch_avx512(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
-                        } else {
-                            s4_row_dot_batch_avx2_i8(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, gv);
-                            s4_row_dot_batch_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
+                    if (C.moe_non_gated) {
+                        for (int r = 0; r < MI; ++r) {
+                            if (use_vnni512) {
+                                s4_single_dot_batch_avx512(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
+                            } else {
+                                s4_row_dot_batch_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
+                            }
+                            for (int k = 0; k < cnt; ++k) {
+                                float rv = (uv[k] > 0.0f) ? uv[k] : 0.0f;
+                                h_loc[(size_t)k * MI + r] = rv * rv;
+                            }
                         }
-                        for (int k = 0; k < cnt; ++k) {
-                            h_loc[(size_t)k * MI + r] = mlp_act_f32(gv[k], C.use_gelu) * uv[k];
+                    } else {
+                        for (int r = 0; r < MI; ++r) {
+                            if (use_vnni512) {
+                                s4_single_dot_batch_avx512(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, gv);
+                                s4_single_dot_batch_avx512(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
+                            } else {
+                                s4_row_dot_batch_avx2_i8(gq + (size_t)r * (H / 8), gs + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, gv);
+                                s4_row_dot_batch_avx2_i8(uq + (size_t)r * (H / 8), us + (size_t)r * s_str_h, xqp, xsp, xbp, cnt, H, uv);
+                            }
+                            for (int k = 0; k < cnt; ++k) {
+                                h_loc[(size_t)k * MI + r] = mlp_act_f32(gv[k], C.use_gelu) * uv[k];
+                            }
                         }
                     }
                     if (mi_batch_ok) {

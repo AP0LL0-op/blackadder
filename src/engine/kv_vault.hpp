@@ -168,7 +168,7 @@ public:
 
         if (lcp == old_len) return old_len;
 
-        if (C.has_deltanet || C.n_lin_layers > 0 || C.has_ple ||
+        if (C.has_deltanet || C.n_lin_layers > 0 || C.has_mamba2 || C.n_mamba2_layers > 0 || C.has_ple ||
             C.has_sparse_indexer || kv_vault_active || mtp_active) {
             return 0u;
         }
@@ -176,7 +176,7 @@ public:
         bool has_swa = false;
         if (C.sliding_window > 0) {
             for (int li = 0; li < C.num_hidden_layers; ++li) {
-                if (!C.is_linear_layer(li) && C.is_sliding_layer(li)) { has_swa = true; break; }
+                if (C.has_kv_cache_layer(li) && C.is_sliding_layer(li)) { has_swa = true; break; }
             }
         }
         if (has_swa) {
@@ -211,7 +211,7 @@ public:
         out.max_slots.assign((size_t)std::max(0, n_slots_vec), full_slots);
         uint64_t tot_u32 = 0ULL;
         for (int li = 0; li < C.num_hidden_layers; ++li) {
-            if (C.is_linear_layer(li)) continue;
+            if (!C.has_kv_cache_layer(li)) continue;
             uint32_t d = (uint32_t)std::max(64, C.layer_head_dim(li));
             uint32_t nkv = (uint32_t)std::max(1, C.layer_n_kv(li));
             uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
@@ -378,6 +378,12 @@ public:
             ? ((uint64_t)C.n_lin_layers * (uint64_t)C.lin_nv * 128ULL * 128ULL * 4ULL
                + (uint64_t)C.n_lin_layers * (uint64_t)C.lin_nv * (uint64_t)C.hidden_size * 8ULL + 32ULL * 1024 * 1024)
             : 0ULL;
+        if (C.has_mamba2 && C.n_mamba2_layers > 0) {
+            uint64_t m2_state_b = (uint64_t)C.n_mamba2_layers * (uint64_t)std::max(1, C.mamba_n_head) *
+                                  (uint64_t)std::max(1, C.mamba_head_dim) * (uint64_t)std::max(1, C.mamba_d_state) * 4ULL;
+            uint64_t m2_conv_b  = (uint64_t)C.n_mamba2_layers * (uint64_t)std::max(1, C.mamba_conv_dim()) * 4ULL * 4ULL;
+            p.st_bytes += m2_state_b + m2_conv_b + (32ULL << 20);
+        }
 
         p.q4_extra_vram = 0ULL;
         if (C.has_hc) p.q4_extra_vram += (96ULL << 20);
@@ -426,14 +432,14 @@ public:
         const uint64_t g_sb = s4_scale_bytes(MI, H);
         const uint64_t d_qb = ((uint64_t)H * (uint64_t)(MI / 2) + 15ULL) & ~15ULL;
         const uint64_t d_sb = s4_scale_bytes(H, MI);
-        const uint64_t exp_one = 2ULL * (g_qb + g_sb) + d_qb + d_sb;
+        const uint64_t exp_one = (C.moe_non_gated ? 1ULL : 2ULL) * (g_qb + g_sb) + d_qb + d_sb;
 
         const uint64_t frag_slack = (weight_budget > max_slab_bytes) ? (512ULL * 1024 * 1024) : 0ULL;
         const uint64_t eff_budget = (weight_budget > frag_slack) ? (weight_budget - frag_slack) : weight_budget;
         const uint64_t gpu_avail  = std::min<uint64_t>((uint64_t)MAX_S4_SLABS * max_slab_bytes, eff_budget);
 
         const int n_dense_l = std::min(C.num_hidden_layers, std::max(0, C.first_k_dense_replace));
-        const int n_moe_l   = std::max(1, C.num_hidden_layers - n_dense_l);
+        const int n_moe_l   = C.is_nemotron_h ? std::max(1, C.n_moe_only_layers) : std::max(1, C.num_hidden_layers - n_dense_l);
         uint64_t rem = (gpu_avail > backbone_bytes + 160ULL * 1024 * 1024)
                      ? (gpu_avail - backbone_bytes - 160ULL * 1024 * 1024) : 0ULL;
         int mtp_hot = 0;
@@ -457,7 +463,7 @@ public:
     static uint64_t estimate_vram_bytes(const ModelConfig& C, uint32_t hot_cap_slots) {
         uint64_t tot_u32 = 0;
         for (int li = 0; li < C.num_hidden_layers; ++li) {
-            if (C.is_linear_layer(li)) continue;
+            if (!C.has_kv_cache_layer(li)) continue;
             uint32_t d = (uint32_t)C.layer_head_dim(li);
             uint32_t nkv = (uint32_t)C.layer_n_kv(li);
             uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
@@ -477,7 +483,7 @@ public:
         max_n_kv = 0;
         max_s4_str = 0;
         for (int li = 0; li < C.num_hidden_layers; ++li) {
-            if (C.is_linear_layer(li)) continue;
+            if (!C.has_kv_cache_layer(li)) continue;
             if (C.is_sliding_layer(li) && C.sliding_window > 0) continue; // sliding layers already bounded
             KvVaultLayer vl;
             vl.layer_idx   = li;
