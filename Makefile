@@ -11,7 +11,8 @@ SPVS := $(BUILD)/gemv_s4_off.spv $(BUILD)/gemv_s4_gu_act.spv $(BUILD)/gemv_s2_of
         $(BUILD)/hc_ops.spv $(BUILD)/ple_fuse.spv $(BUILD)/indexer_qsa.spv $(BUILD)/gemv_s8_off.spv $(BUILD)/gemm_s8_batch.spv $(BUILD)/gemm_s8_idp.spv $(BUILD)/mtp_ops.spv $(BUILD)/mtp_moe_allgpu.spv \
         $(BUILD)/audio_dit_ops.spv $(BUILD)/vae_conv1d.spv $(BUILD)/dit_ops.spv $(BUILD)/vae_conv2d.spv $(BUILD)/vit_ops.spv \
         $(BUILD)/vae_qwen21.spv $(BUILD)/qwen21_dit_ops.spv \
-        $(BUILD)/vae_flux2_down.spv $(BUILD)/flux3_dit_ops.spv # [v2.2-flux3]
+        $(BUILD)/vae_flux2_down.spv $(BUILD)/flux3_dit_ops.spv \
+        $(BUILD)/mamba2_step.spv $(BUILD)/mamba2_batch.spv $(BUILD)/relu2_moe_ops.spv # [v2.3-nemotron]
 
 all: $(BUILD)/orochi
 
@@ -113,9 +114,13 @@ test_vision_mmproj: src/vision_encoder.hpp tests/test_vision_mmproj.cpp | $(BUIL
 	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_vision_mmproj.cpp -o $(BUILD)/test_vision_mmproj -lpthread
 	./$(BUILD)/test_vision_mmproj
 
-test_all: test_agent_tools test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj
+test_mamba2_nemotron: $(BUILD)/embedded_spv.hpp tests/test_mamba2_nemotron.cpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_mamba2_nemotron.cpp -o $(BUILD)/test_mamba2_nemotron $(LDFLAGS)
+	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/test_mamba2_nemotron
+
+test_all: test_agent_tools test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_all clean
+.PHONY: all windows verify test_agent_tools test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_all clean
