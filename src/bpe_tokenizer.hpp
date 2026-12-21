@@ -26,6 +26,7 @@ public:
     bool use_metaspace = false;
     bool use_qwen4_pretok = false;
     bool use_gpt4o_pretok = false;
+    bool use_ignore_merges = false;
 
     BpeTokenizer() { init_byte_table(); }
 
@@ -231,6 +232,16 @@ public:
 
     void bpe_encode_chunk(const std::string& raw, std::vector<int>& out) const {
         if (raw.empty()) return;
+        if (use_ignore_merges || is_tekken_family()) {
+            std::string enc;
+            enc.reserve(raw.size() * 2);
+            for (unsigned char b : raw) enc += byte_to_u8[b];
+            auto it_whole = vocab.find(enc);
+            if (it_whole != vocab.end()) {
+                out.push_back(it_whole->second);
+                return;
+            }
+        }
         std::vector<std::string> syms;
         syms.reserve(raw.size());
         for (unsigned char b : raw) syms.push_back(byte_to_u8[b]);
@@ -252,7 +263,19 @@ public:
         }
         for (const auto& s : syms) {
             auto it = vocab.find(s);
-            if (it != vocab.end()) out.push_back(it->second);
+            if (it != vocab.end()) {
+                out.push_back(it->second);
+            } else {
+                // Single UTF-8 char byte-encoded fallback (matches llama-vocab.cpp)
+                for (size_t i = 0; i < s.size();) {
+                    unsigned char c = (unsigned char)s[i];
+                    size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+                    if (i + len > s.size()) len = 1;
+                    auto itb = vocab.find(s.substr(i, len));
+                    if (itb != vocab.end()) out.push_back(itb->second);
+                    i += len;
+                }
+            }
         }
     }
 
@@ -262,60 +285,9 @@ public:
     static bool is_lower(unsigned char c)  { return std::islower(c) != 0 || c >= 0x80; }
     static bool is_ws(unsigned char c)     { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
+    // Exact LLAMA_VOCAB_PRE_TYPE_TEKKEN pre-tokenizer (Mistral Tekken / Pixtral / Nemotron-Cascade-3)
     void encode_plain_tekken(const std::string& text, std::vector<int>& out) const {
-        size_t i = 0, n = text.size();
-        while (i < n) {
-            size_t start = i;
-            unsigned char c = (unsigned char)text[i];
-
-            // Branches 1 & 2: [^\r\n\p{L}\p{N}]?[\p{Lu}]*[\p{Ll}]+ | [^\r\n\p{L}\p{N}]?[\p{Lu}]+[\p{Ll}]*
-            if (is_letter(c)) {
-                while (i < n && is_upper((unsigned char)text[i])) ++i;
-                while (i < n && is_lower((unsigned char)text[i])) ++i;
-                bpe_encode_chunk(text.substr(start, i - start), out);
-                continue;
-            }
-            if (c != '\r' && c != '\n' && !std::isdigit(c) && i + 1 < n && is_letter((unsigned char)text[i + 1])) {
-                ++i;
-                while (i < n && is_upper((unsigned char)text[i])) ++i;
-                while (i < n && is_lower((unsigned char)text[i])) ++i;
-                bpe_encode_chunk(text.substr(start, i - start), out);
-                continue;
-            }
-
-            // Branch 3: \p{N} (single digit)
-            if (std::isdigit(c)) {
-                ++i;
-                bpe_encode_chunk(text.substr(start, 1), out);
-                continue;
-            }
-
-            // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
-            if (!is_ws(c) || (c == ' ' && i + 1 < n && !is_ws((unsigned char)text[i + 1]) && !is_letter((unsigned char)text[i + 1]) && !std::isdigit((unsigned char)text[i + 1]))) {
-                if (c == ' ') ++i;
-                while (i < n && !is_ws((unsigned char)text[i]) && !is_letter((unsigned char)text[i]) && !std::isdigit((unsigned char)text[i])) ++i;
-                while (i < n && (text[i] == '\r' || text[i] == '\n' || text[i] == '/')) ++i;
-                bpe_encode_chunk(text.substr(start, i - start), out);
-                continue;
-            }
-
-            // Branch 5: \s*[\r\n]+
-            {
-                size_t j = i;
-                while (j < n && (text[j] == ' ' || text[j] == '\t')) ++j;
-                if (j < n && (text[j] == '\r' || text[j] == '\n')) {
-                    while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
-                    i = j;
-                    bpe_encode_chunk(text.substr(start, i - start), out);
-                    continue;
-                }
-            }
-
-            // Branches 6 & 7: \s+(?!\S) | \s+
-            while (i < n && is_ws((unsigned char)text[i])) ++i;
-            if (i - start > 1 && i < n && !is_ws((unsigned char)text[i])) --i;
-            bpe_encode_chunk(text.substr(start, i - start), out);
-        }
+        encode_plain_unicode_o200k(text, out, false, 1);
     }
 
     void bpe_encode_metaspace_chunk(const std::string& raw, std::vector<int>& out) const {
@@ -712,11 +684,23 @@ public:
         return false;
     }
 
-    // Exact LLAMA_VOCAB_PRE_TYPE_GPT4O pre-tokenizer (Muse-Glimmer-1.5 / inkling2 / llama4 / gpt-4o):
-    // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
-    // |[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
-    // |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
-    void encode_plain_gpt4o(const std::string& text, std::vector<int>& out) const {
+    bool is_tekken_family() const {
+        if (use_tekken_pretok) return true;
+        if (use_metaspace || use_qwen4_pretok || use_gpt4o_pretok) return false;
+        // Tekken / Pixtral / Ministral / Nemotron-Cascade-3 (1000-slot Tekken special token header)
+        if (vocab.find("[INST]") != vocab.end() &&
+            vocab.find("[/INST]") != vocab.end() &&
+            (vocab.find("<SPECIAL_18>") != vocab.end() || vocab.find("<SPECIAL_100>") != vocab.end())) {
+            return true;
+        }
+        return false;
+    }
+
+    // Exact shared Unicode pre-tokenizer matching llama.cpp's:
+    // - LLAMA_VOCAB_PRE_TYPE_GPT4O  (allow_contractions=true,  max_digits=3)
+    // - LLAMA_VOCAB_PRE_TYPE_TEKKEN (allow_contractions=false, max_digits=1)
+    void encode_plain_unicode_o200k(const std::string& text, std::vector<int>& out,
+                                    bool allow_contractions, size_t max_digits) const {
         std::vector<uint32_t> cps;
         std::vector<size_t> offs;
         cps.reserve(text.size());
@@ -736,6 +720,7 @@ public:
 
         const size_t M = cps.size();
         auto match_contraction = [&](size_t pos) -> size_t {
+            if (!allow_contractions) return pos;
             if (pos + 1 < M && cps[pos] == '\'') {
                 uint32_t c1 = cps[pos + 1];
                 if (eq_ci(c1, 's', 'S') || eq_ci(c1, 't', 'T') || eq_ci(c1, 'm', 'M') || eq_ci(c1, 'd', 'D')) {
@@ -809,10 +794,10 @@ public:
                 continue;
             }
 
-            // Branch 3: \p{N}{1,3} (up to 3 consecutive digits)
+            // Branch 3: \p{N}{1,max_digits} (1 for Tekken, 1..3 for GPT-4o)
             if (uc_is_N(cp)) {
                 ++k;
-                while (k < M && (k - start) < 3 && uc_is_N(cps[k])) ++k;
+                while (k < M && (k - start) < max_digits && uc_is_N(cps[k])) ++k;
                 bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
                 continue;
             }
@@ -850,11 +835,16 @@ public:
         }
     }
 
+    // Exact LLAMA_VOCAB_PRE_TYPE_GPT4O pre-tokenizer (Muse-Glimmer-1.5 / inkling2 / llama4 / gpt-4o)
+    void encode_plain_gpt4o(const std::string& text, std::vector<int>& out) const {
+        encode_plain_unicode_o200k(text, out, true, 3);
+    }
+
     void encode_plain(const std::string& text, std::vector<int>& out) const {
         if (use_metaspace) { encode_plain_metaspace(text, out); return; }
         if (use_qwen4_pretok) { encode_plain_qwen4(text, out); return; }
         if (is_gpt4o_family()) { encode_plain_gpt4o(text, out); return; }
-        if (use_tekken_pretok) { encode_plain_tekken(text, out); return; }
+        if (is_tekken_family()) { encode_plain_tekken(text, out); return; }
         size_t i = 0, n = text.size();
         while (i < n) {
             size_t start = i;
@@ -931,16 +921,41 @@ public:
 
     std::vector<int> encode(const std::string& text) const {
         std::vector<int> out;
-        size_t pos = 0, n = text.size();
+        const size_t n = text.size();
+        if (n == 0) return out;
+        if (added_tokens.empty()) {
+            encode_plain(text, out);
+            return out;
+        }
+        // Thread-safe first-byte index so 1000-slot Tekken/Nemotron special headers scan in O(1) per byte
+        uint8_t first_has[256]{};
+        std::vector<size_t> by_first[256];
+        for (size_t idx = 0; idx < added_tokens.size(); ++idx) {
+            const auto& tok_s = added_tokens[idx].first;
+            if (!tok_s.empty()) {
+                unsigned char b0 = (unsigned char)tok_s[0];
+                first_has[b0] = 1;
+                by_first[b0].push_back(idx);
+            }
+        }
+        size_t pos = 0;
         std::string plain;
         while (pos < n) {
+            unsigned char c0 = (unsigned char)text[pos];
             int matched_id = -1;
             size_t matched_len = 0;
-            for (const auto& at : added_tokens) {
-                if (at.first.size() <= n - pos && text.compare(pos, at.first.size(), at.first) == 0) {
-                    matched_id = at.second;
-                    matched_len = at.first.size();
-                    break;
+            if (first_has[c0]) {
+                const size_t rem = n - pos;
+                const char c1 = (pos + 1 < n) ? text[pos + 1] : '\0';
+                for (size_t idx : by_first[c0]) {
+                    const auto& at = added_tokens[idx];
+                    if (at.first.size() <= rem &&
+                        (at.first.size() < 2 || at.first[1] == c1) &&
+                        text.compare(pos, at.first.size(), at.first) == 0) {
+                        matched_id = at.second;
+                        matched_len = at.first.size();
+                        break;
+                    }
                 }
             }
             if (matched_id >= 0) {

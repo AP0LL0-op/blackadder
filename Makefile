@@ -62,6 +62,10 @@ test_agent_tools: tests/test_agent_tools.cpp src/bpe_tokenizer.hpp src/server/ch
 	$(CXX) -O2 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Isrc tests/test_agent_tools.cpp -o $(BUILD)/test_agent_tools -lpthread
 	./$(BUILD)/test_agent_tools
 
+test_nemotron_chat: tests/test_nemotron_chat.cpp src/bpe_tokenizer.hpp src/gguf_jit.hpp src/server/chat_format.hpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_nemotron_chat.cpp -o $(BUILD)/test_nemotron_chat -lpthread
+	./$(BUILD)/test_nemotron_chat
+
 test_lora_api: $(BUILD)/embedded_spv.hpp tests/test_lora_api.cpp src/server/http_server.hpp src/chat_ui.hpp src/lora_jit.hpp src/dit_flux3_engine.hpp | $(BUILD)
 	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_lora_api.cpp -o $(BUILD)/test_lora_api $(LDFLAGS)
 	./$(BUILD)/test_lora_api
@@ -118,9 +122,9 @@ test_mamba2_nemotron: $(BUILD)/embedded_spv.hpp tests/test_mamba2_nemotron.cpp |
 	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_mamba2_nemotron.cpp -o $(BUILD)/test_mamba2_nemotron $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/test_mamba2_nemotron
 
-test_all: test_agent_tools test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron
+test_all: test_agent_tools test_nemotron_chat test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_all clean
+.PHONY: all windows verify test_agent_tools test_nemotron_chat test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_all clean

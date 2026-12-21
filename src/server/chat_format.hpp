@@ -452,9 +452,53 @@ static bool is_muse_template(const BpeTokenizer& tok) {
     return tok.token_to_id("<|start|>") >= 0 && tok.token_to_id("<|message|>") >= 0 && tok.token_to_id("<|eot|>") >= 0;
 }
 
+static bool is_nemotron_cascade_template(const BpeTokenizer& tok, const ModelConfig& C) {
+    if (C.model_type == "nemotron_h_moe" || C.model_type == "nemotron_h") return true;
+    if (tok.token_to_id("<|im_start|>") >= 0 && tok.token_to_id("<|im_end|>") >= 0 &&
+        tok.token_to_id("<think>") >= 0 && tok.token_to_id("</think>") >= 0 &&
+        (tok.is_tekken_family() || (tok.token_to_id("<s>") == 1 && tok.token_to_id("[INST]") >= 0))) {
+        return true;
+    }
+    return false;
+}
+
+static std::string cf_trim_ws_inline(const std::string& x) {
+    size_t a = 0, b = x.size();
+    while (a < b && (x[a] == ' ' || x[a] == '\n' || x[a] == '\r' || x[a] == '\t')) ++a;
+    while (b > a && (x[b - 1] == ' ' || x[b - 1] == '\n' || x[b - 1] == '\r' || x[b - 1] == '\t')) --b;
+    return x.substr(a, b - a);
+}
+
 static std::string format_chat_msgs(const BpeTokenizer& tok, const ModelConfig& C,
                                     const std::vector<std::pair<std::string, std::string>>& msgs,
                                     bool enable_think = false, int reasoning_strength = -1) {
+    if (is_nemotron_cascade_template(tok, C)) {
+        std::string s = (tok.token_to_id("<s>") >= 0) ? "<s>" : "";
+        std::string sys_msg;
+        size_t start_m = 0;
+        if (!msgs.empty() && (msgs[0].first == "system" || msgs[0].first == "developer")) {
+            sys_msg = msgs[0].second;
+            start_m = 1;
+        }
+        // Nemotron-Cascade-3 chat_template.jinja ALWAYS emits the leading system block (even when empty)
+        s += "<|im_start|>system\n" + sys_msg + "<|im_end|>\n";
+        for (size_t i = start_m; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            if (m.first == "assistant") {
+                std::string content = m.second;
+                if (content.find("<think>") == std::string::npos && content.find("</think>") == std::string::npos) {
+                    content = "<think></think>" + content;
+                }
+                s += "<|im_start|>assistant\n" + cf_trim_ws_inline(content) + "<|im_end|>\n";
+            } else {
+                std::string role = (m.first == "developer") ? "system" : m.first;
+                s += "<|im_start|>" + role + "\n" + m.second + "<|im_end|>\n";
+            }
+        }
+        bool eff_think = (reasoning_strength == 0) ? false : enable_think;
+        s += eff_think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+        return s;
+    }
     if (tok.token_to_id("<|im_start|>") >= 0) {
         bool is_q3_think = (C.supports_thinking && tok.token_to_id("<think>") >= 0);
         std::string s;
@@ -560,6 +604,25 @@ static std::string format_chat_msgs(const BpeTokenizer& tok, const ModelConfig& 
 static inline std::string format_chat_suffix(const BpeTokenizer& tok, const ModelConfig& C,
                                       const std::vector<std::pair<std::string, std::string>>& msgs,
                                       size_t start_idx, bool enable_think = false, int reasoning_strength = -1) {
+    if (is_nemotron_cascade_template(tok, C)) {
+        std::string s = "<|im_end|>\n";
+        for (size_t i = start_idx; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            if (m.first == "assistant") {
+                std::string content = m.second;
+                if (content.find("<think>") == std::string::npos && content.find("</think>") == std::string::npos) {
+                    content = "<think></think>" + content;
+                }
+                s += "<|im_start|>assistant\n" + cf_trim_ws_inline(content) + "<|im_end|>\n";
+            } else {
+                std::string role = (m.first == "developer") ? "system" : m.first;
+                s += "<|im_start|>" + role + "\n" + m.second + "<|im_end|>\n";
+            }
+        }
+        bool eff_think = (reasoning_strength == 0) ? false : enable_think;
+        s += eff_think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+        return s;
+    }
     if (tok.token_to_id("<|im_start|>") >= 0) {
         bool is_q3_think = (C.supports_thinking && tok.token_to_id("<think>") >= 0);
         std::string s = "<|im_end|>\n";
@@ -930,6 +993,9 @@ static void pin_core_tokens(const BpeTokenizer& tok, EngineT& eng) {
                             "<|im_start|>", "<|im_end|>"}) {
         add_pin(tok.token_to_id(ctl));
     }
+    for (const char* xml_tc : {"<function=", "</function>", "<parameter=", "</parameter>"}) {
+        pin_str(xml_tc);
+    }
 }
 
 // =============================================================================
@@ -954,6 +1020,8 @@ struct ToolDef {
     std::string parameters_raw; // raw JSON object for parameters schema
     std::string raw_json;       // canonical {"type":"function","function":{...}} JSON
     std::vector<ToolParamSchema> prop_types;
+    bool has_description = false;
+    std::string fn_raw;         // raw function JSON object (preserves extra keys for Nemotron XML template)
 };
 
 enum class ToolChoiceMode {
@@ -1131,7 +1199,8 @@ static std::vector<ToolDef> parse_tools_array(const std::string& tools_raw) {
         }
         ToolDef td;
         if (!parse_json_string_field(fn_obj, "name", td.name) || td.name.empty()) continue;
-        parse_json_string_field(fn_obj, "description", td.description);
+        td.has_description = parse_json_string_field(fn_obj, "description", td.description);
+        td.fn_raw = fn_obj;
         if (!parse_json_raw_field(fn_obj, "parameters", td.parameters_raw) || td.parameters_raw.empty() || td.parameters_raw[0] != '{') {
             td.parameters_raw = "{\"type\":\"object\",\"properties\":{}}";
         }
@@ -1556,7 +1625,162 @@ static inline std::string muse_started_recipient_for_prompt(const BpeTokenizer& 
     return eff_think ? "self" : "user";
 }
 
-// Multi-family chat prompt formatter with native Muse Harmony/Atem & Qwen3/Qwen4 tool calling.
+static std::string cf_nemotron_render_extra_keys(const std::string& obj_json,
+                                                 const std::vector<std::string>& handled) {
+    std::vector<std::pair<std::string, std::string>> kvs;
+    if (!cf_parse_json_object_kv(obj_json, kvs)) return "";
+    std::string out;
+    for (const auto& kv : kvs) {
+        bool skip = false;
+        for (const auto& hk : handled) {
+            if (kv.first == hk) { skip = true; break; }
+        }
+        if (skip) continue;
+        std::string vt = trim_ws(kv.second);
+        std::string rendered = (!vt.empty() && (vt[0] == '{' || vt[0] == '['))
+                                   ? vt
+                                   : cf_json_raw_to_xml_text(vt);
+        out += "\n<" + kv.first + ">" + rendered + "</" + kv.first + ">";
+    }
+    return out;
+}
+
+// Exact Nemotron-Labs-Cascade-3 XML tools schema block (matches chat_template.jinja lines 1-94 byte-for-byte)
+static std::string cf_nemotron_render_tools_block(const std::vector<ToolDef>& tools,
+                                                  const ToolChoiceSpec& tc) {
+    std::string out = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+    for (const auto& td : tools) {
+        out += "\n<function>\n<name>" + td.name + "</name>";
+        if (td.has_description || !td.description.empty()) {
+            out += "\n<description>" + trim_ws(td.description) + "</description>";
+        }
+        out += "\n<parameters>";
+        std::string props_raw;
+        if (parse_json_raw_field(td.parameters_raw, "properties", props_raw) &&
+            !props_raw.empty() && props_raw[0] == '{') {
+            std::vector<std::pair<std::string, std::string>> prop_kvs;
+            if (cf_parse_json_object_kv(props_raw, prop_kvs)) {
+                for (const auto& pkv : prop_kvs) {
+                    out += "\n<parameter>";
+                    out += "\n<name>" + pkv.first + "</name>";
+                    if (!pkv.second.empty() && pkv.second[0] == '{') {
+                        std::string f_raw;
+                        if (parse_json_raw_field(pkv.second, "type", f_raw)) {
+                            out += "\n<type>" + cf_json_raw_to_xml_text(f_raw) + "</type>";
+                        }
+                        if (parse_json_raw_field(pkv.second, "description", f_raw)) {
+                            out += "\n<description>" + trim_ws(cf_json_raw_to_xml_text(f_raw)) + "</description>";
+                        }
+                        if (parse_json_raw_field(pkv.second, "enum", f_raw)) {
+                            out += "\n<enum>" + trim_ws(f_raw) + "</enum>";
+                        }
+                        out += cf_nemotron_render_extra_keys(pkv.second, {"name", "type", "description", "enum"});
+                    }
+                    out += "\n</parameter>";
+                }
+            }
+        }
+        out += cf_nemotron_render_extra_keys(td.parameters_raw, {"type", "properties", "required"});
+        std::string req_raw;
+        if (parse_json_raw_field(td.parameters_raw, "required", req_raw)) {
+            out += "\n<required>" + trim_ws(req_raw) + "</required>";
+        }
+        out += "\n</parameters>";
+        if (!td.fn_raw.empty()) {
+            out += cf_nemotron_render_extra_keys(td.fn_raw, {"type", "name", "description", "parameters"});
+        }
+        out += "\n</function>";
+    }
+    out += "\n</tools>";
+    out +=
+        "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<tool_call>\n"
+        "<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\n"
+        "value_1\n"
+        "</parameter>\n"
+        "<parameter=example_parameter_2>\n"
+        "This is the value for the second parameter\n"
+        "that can span\n"
+        "multiple lines\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n\n"
+        "<IMPORTANT>\n"
+        "Reminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+        "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+        "</IMPORTANT>";
+    if (tc.mode == ToolChoiceMode::Required) {
+        out += "\n\nYou must call at least one of the provided functions in your response.";
+    } else if (tc.mode == ToolChoiceMode::Specific && !tc.function_name.empty()) {
+        out += "\n\nYou must call the function \"" + tc.function_name + "\" in your response.";
+    }
+    return out;
+}
+
+static std::string cf_nemotron_render_message_range(const std::vector<ChatMessage>& msgs,
+                                                    size_t start_idx,
+                                                    bool enable_think,
+                                                    int reasoning_strength) {
+    std::string s;
+    for (size_t i = start_idx; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        if (m.role == "assistant") {
+            std::string rc_trim = trim_ws(m.reasoning_content);
+            std::string content;
+            if (!rc_trim.empty()) {
+                content = "<think>" + rc_trim + "</think>" + trim_ws(m.content);
+            } else {
+                content = m.content;
+                if (content.find("<think>") == std::string::npos && content.find("</think>") == std::string::npos) {
+                    content = "<think></think>" + content;
+                }
+            }
+            if (!m.tool_calls.empty()) {
+                s += "<|im_start|>assistant\n";
+                std::string ct = trim_ws(content);
+                if (!ct.empty()) s += ct + "\n";
+                else s += "<think></think>";
+                for (const auto& tc : m.tool_calls) {
+                    s += "<tool_call>\n<function=" + tc.name + ">\n";
+                    std::vector<std::pair<std::string, std::string>> kvs;
+                    if (cf_parse_json_object_kv(tc.arguments, kvs)) {
+                        for (const auto& kv : kvs) {
+                            std::string vt = trim_ws(kv.second);
+                            std::string av = (!vt.empty() && (vt[0] == '{' || vt[0] == '['))
+                                                 ? vt
+                                                 : cf_json_raw_to_xml_text(vt);
+                            s += "<parameter=" + kv.first + ">\n" + av + "\n</parameter>\n";
+                        }
+                    }
+                    s += "</function>\n</tool_call>\n";
+                }
+                s += "<|im_end|>\n";
+            } else {
+                s += "<|im_start|>assistant\n" + trim_ws(content) + "<|im_end|>\n";
+            }
+        } else if (m.role == "tool") {
+            s += "<|im_start|>tool\n";
+            while (i < msgs.size() && msgs[i].role == "tool") {
+                s += "<tool_response>\n" + msgs[i].content + "\n</tool_response>\n";
+                if (i + 1 < msgs.size() && msgs[i + 1].role == "tool") ++i;
+                else break;
+            }
+            s += "<|im_end|>\n";
+        } else {
+            std::string role = (m.role == "developer") ? "system" : m.role;
+            s += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+        }
+    }
+    bool eff_think = (reasoning_strength == 0) ? false : enable_think;
+    s += eff_think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+    return s;
+}
+
+// Multi-family chat prompt formatter with native Nemotron-Cascade-3, Muse Harmony/Atem & Qwen3/Qwen4 tool calling.
 static std::string format_chat_msgs_ex(const BpeTokenizer& tok,
                                        const ModelConfig& C,
                                        const std::vector<ChatMessage>& msgs,
@@ -1565,6 +1789,25 @@ static std::string format_chat_msgs_ex(const BpeTokenizer& tok,
                                        bool enable_think = false,
                                        int reasoning_strength = -1) {
     const bool tools_active = !tools.empty() && tool_choice.mode != ToolChoiceMode::None;
+
+    // 0. Nemotron-Labs-Cascade-3 (nemotron_h_moe): exact chat_template.jinja + BOS <s>
+    if (is_nemotron_cascade_template(tok, C)) {
+        std::string s = (tok.token_to_id("<s>") >= 0) ? "<s>" : "";
+        std::string sys_msg;
+        size_t start_m = 0;
+        if (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer")) {
+            sys_msg = msgs[0].content;
+            start_m = 1;
+        }
+        s += "<|im_start|>system\n" + sys_msg;
+        if (tools_active) {
+            if (!sys_msg.empty()) s += "\n\n";
+            s += cf_nemotron_render_tools_block(tools, tool_choice);
+        }
+        s += "<|im_end|>\n";
+        s += cf_nemotron_render_message_range(msgs, start_m, enable_think, reasoning_strength);
+        return s;
+    }
 
     // 1. Qwen2.5 / Qwen3 / Qwen3.5 / Qwen4 / ChatML (<|im_start|>)
     if (tok.token_to_id("<|im_start|>") >= 0) {
@@ -1724,11 +1967,37 @@ static std::string format_chat_msgs_ex(const BpeTokenizer& tok,
     return format_chat_msgs(tok, C, flat, enable_think, reasoning_strength);
 }
 
+// Strips whitespace outside JSON string literals so clients that JSON.parse + re-serialize tool_calls
+// (e.g. Python json.dumps adding spaces after ':' and ',') still hit 100% prefix cache!
+static inline std::string cf_minify_json_ws(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    bool in_str = false;
+    bool esc = false;
+    for (char c : s) {
+        if (in_str) {
+            out.push_back(c);
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+        } else {
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+            if (c == '"') in_str = true;
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 static inline bool cf_tool_calls_equal(const std::vector<ToolCall>& a, const std::vector<ToolCall>& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         if (a[i].name != b[i].name) return false;
-        if (trim_ws(a[i].arguments) != trim_ws(b[i].arguments)) return false;
+        if (cf_minify_json_ws(a[i].arguments) != cf_minify_json_ws(b[i].arguments)) return false;
     }
     return true;
 }
@@ -1774,6 +2043,13 @@ static inline bool format_chat_suffix_ex(const BpeTokenizer& tok,
     out_suffix.clear();
     if (start_idx >= msgs.size()) return false;
     const bool tools_active = !tools.empty() && tool_choice.mode != ToolChoiceMode::None;
+
+    if (is_nemotron_cascade_template(tok, C)) {
+        std::string s = prev_ended_with_eos ? "\n" : "<|im_end|>\n";
+        s += cf_nemotron_render_message_range(msgs, start_idx, enable_think, reasoning_strength);
+        out_suffix = std::move(s);
+        return true;
+    }
 
     if (tok.token_to_id("<|im_start|>") >= 0) {
         const bool is_q3_think = (C.supports_thinking && tok.token_to_id("<think>") >= 0);
@@ -2092,22 +2368,21 @@ static ParsedAssistantOutput parse_muse_assistant_output(const std::string& raw,
 }
 
 // Parses inner content of a single <tool_call>...</tool_call> block.
-// Supports BOTH Hermes/Qwen3 JSON {"name": ..., "arguments": ...}
-// AND Qwen3.5/Qwen4 XML <function=NAME><parameter=K>V</parameter></function>.
-static bool cf_parse_qwen_tool_call_inner(const std::string& inner_raw,
-                                          const std::vector<ToolDef>& tools,
-                                          ToolCall& out_tc) {
+// Supports Hermes/Qwen3 JSON {"name": ..., "arguments": ...} (single object or array)
+// AND Qwen3.5/Qwen4/Nemotron-Cascade-3 XML <function=NAME><parameter=K>V</parameter></function> (1 or more).
+static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
+                                                const std::vector<ToolDef>& tools,
+                                                std::vector<ToolCall>& out_calls) {
     std::string inner = trim_ws(inner_raw);
     if (inner.empty()) return false;
 
-    // Format A: Hermes / Qwen3 JSON object {"name": "...", "arguments": {...} | "..."}
-    if (inner[0] == '{') {
-        if (!cf_is_valid_json_value(inner)) return false;
+    auto parse_json_obj = [&](const std::string& obj, ToolCall& out_tc) -> bool {
+        if (obj.empty() || obj[0] != '{' || !cf_is_valid_json_value(obj)) return false;
         std::string fn_name;
-        if (!parse_json_string_field(inner, "name", fn_name) || fn_name.empty()) return false;
+        if (!parse_json_string_field(obj, "name", fn_name) || fn_name.empty()) return false;
         std::string args_raw;
         std::string args_json = "{}";
-        if (parse_json_raw_field(inner, "arguments", args_raw)) {
+        if (parse_json_raw_field(obj, "arguments", args_raw)) {
             std::string at = trim_ws(args_raw);
             if (at.empty() || at == "null") {
                 args_json = "{}";
@@ -2128,79 +2403,153 @@ static bool cf_parse_qwen_tool_call_inner(const std::string& inner_raw,
         }
         out_tc = ToolCall{cf_next_tool_call_id(), std::move(fn_name), std::move(args_json)};
         return true;
+    };
+
+    // Format A: Hermes / Qwen3 JSON object {"name": "...", "arguments": {...} | "..."}
+    if (inner[0] == '{') {
+        ToolCall tc;
+        if (!parse_json_obj(inner, tc)) return false;
+        out_calls.push_back(std::move(tc));
+        return true;
     }
 
-    // Format B: Qwen3.5 / Qwen4 XML <function=NAME><parameter=KEY>VAL</parameter></function>
-    size_t fs = inner.find("<function=");
-    if (fs != std::string::npos) {
-        size_t gt = inner.find('>', fs + 10);
-        if (gt == std::string::npos) return false;
-        size_t fe = inner.find("</function>", gt + 1);
-        if (fe == std::string::npos) return false;
-        std::string fn_name = trim_ws(inner.substr(fs + 10, gt - (fs + 10)));
-        if (fn_name.empty()) return false;
-
-        std::string fbody = inner.substr(gt + 1, fe - (gt + 1));
-        std::vector<std::pair<std::string, std::string>> params;
-        size_t pp = 0;
-        while (pp < fbody.size()) {
-            size_t ps = fbody.find("<parameter=", pp);
-            if (ps == std::string::npos) break;
-            size_t pgt = fbody.find('>', ps + 11);
-            if (pgt == std::string::npos) return false;
-            size_t pe = fbody.find("</parameter>", pgt + 1);
-            if (pe == std::string::npos) return false;
-            std::string pname = trim_ws(fbody.substr(ps + 11, pgt - (ps + 11)));
-            std::string pval = fbody.substr(pgt + 1, pe - (pgt + 1));
-            // Qwen4 template wraps parameter values with one leading \n and one trailing \n
-            if (pval.size() >= 2 && pval[0] == '\r' && pval[1] == '\n') pval.erase(0, 2);
-            else if (!pval.empty() && pval[0] == '\n') pval.erase(0, 1);
-            if (pval.size() >= 2 && pval[pval.size() - 2] == '\r' && pval.back() == '\n') pval.resize(pval.size() - 2);
-            else if (!pval.empty() && pval.back() == '\n') pval.pop_back();
-            if (!pname.empty()) params.push_back({std::move(pname), std::move(pval)});
-            pp = pe + 12;
+    // Format A2: JSON array of tool call objects [{"name": ..., "arguments": ...}, ...]
+    if (inner[0] == '[' && cf_is_valid_json_value(inner)) {
+        std::vector<ToolCall> parsed;
+        size_t p = 1;
+        while (p < inner.size()) {
+            cf_skip_ws(inner, p);
+            if (p >= inner.size() || inner[p] == ']') break;
+            if (inner[p] == ',') { ++p; continue; }
+            size_t es = p;
+            if (!cf_skip_json_value(inner, p, 1)) return false;
+            ToolCall tc;
+            if (!parse_json_obj(trim_ws(inner.substr(es, p - es)), tc)) return false;
+            parsed.push_back(std::move(tc));
         }
-        std::string args_json = cf_build_args_json_from_pairs(fn_name, params, tools);
-        if (!cf_is_valid_json_value(args_json)) return false;
-        out_tc = ToolCall{cf_next_tool_call_id(), std::move(fn_name), std::move(args_json)};
+        if (parsed.empty()) return false;
+        for (auto& tc : parsed) out_calls.push_back(std::move(tc));
+        return true;
+    }
+
+    // Format B: Qwen3.5 / Qwen4 / Nemotron-Cascade-3 XML <function=NAME><parameter=KEY>VAL</parameter></function>
+    if (inner.find("<function=") != std::string::npos) {
+        std::vector<ToolCall> parsed;
+        size_t fpos = 0;
+        while (fpos < inner.size()) {
+            size_t fs = inner.find("<function=", fpos);
+            if (fs == std::string::npos) break;
+            size_t gt = inner.find('>', fs + 10);
+            if (gt == std::string::npos) return false;
+            size_t fe = inner.find("</function>", gt + 1);
+            if (fe == std::string::npos) return false;
+            std::string fn_name = trim_ws(inner.substr(fs + 10, gt - (fs + 10)));
+            if (fn_name.empty()) return false;
+
+            std::string fbody = inner.substr(gt + 1, fe - (gt + 1));
+            std::vector<std::pair<std::string, std::string>> params;
+            size_t pp = 0;
+            while (pp < fbody.size()) {
+                size_t ps = fbody.find("<parameter=", pp);
+                if (ps == std::string::npos) break;
+                size_t pgt = fbody.find('>', ps + 11);
+                if (pgt == std::string::npos) return false;
+                size_t pe = fbody.find("</parameter>", pgt + 1);
+                if (pe == std::string::npos) return false;
+                std::string pname = trim_ws(fbody.substr(ps + 11, pgt - (ps + 11)));
+                std::string pval = fbody.substr(pgt + 1, pe - (pgt + 1));
+                // Template wraps parameter values with one leading \n and one trailing \n
+                if (pval.size() >= 2 && pval[0] == '\r' && pval[1] == '\n') pval.erase(0, 2);
+                else if (!pval.empty() && pval[0] == '\n') pval.erase(0, 1);
+                if (pval.size() >= 2 && pval[pval.size() - 2] == '\r' && pval.back() == '\n') pval.resize(pval.size() - 2);
+                else if (!pval.empty() && pval.back() == '\n') pval.pop_back();
+                if (!pname.empty()) params.push_back({std::move(pname), std::move(pval)});
+                pp = pe + 12;
+            }
+            std::string args_json = cf_build_args_json_from_pairs(fn_name, params, tools);
+            if (!cf_is_valid_json_value(args_json)) return false;
+            parsed.push_back(ToolCall{cf_next_tool_call_id(), std::move(fn_name), std::move(args_json)});
+            fpos = fe + 11;
+        }
+        if (parsed.empty()) return false;
+        for (auto& tc : parsed) out_calls.push_back(std::move(tc));
         return true;
     }
 
     return false;
 }
 
+static inline bool cf_parse_qwen_tool_call_inner(const std::string& inner_raw,
+                                                 const std::vector<ToolDef>& tools,
+                                                 ToolCall& out_tc) {
+    std::vector<ToolCall> calls;
+    if (!cf_parse_qwen_tool_call_inner_multi(inner_raw, tools, calls) || calls.empty()) return false;
+    out_tc = std::move(calls[0]);
+    return true;
+}
+
 static ParsedAssistantOutput parse_qwen_assistant_output(const std::string& raw,
                                                          const std::vector<ToolDef>& tools = {},
                                                          bool think_started = false) {
     ParsedAssistantOutput out;
-    SplitReasoning sr = split_reasoning_text(raw, think_started);
-    out.reasoning = std::move(sr.reasoning);
-    const std::string& vis = sr.content;
+    bool eff_think = think_started;
+    if (!eff_think) {
+        // Infer start-in-reasoning if bare </think> or <channel|> appears before any <think> or <tool_call>
+        size_t p_open  = std::min(raw.find("<think>"), raw.find("<|channel>thought"));
+        size_t p_tc    = raw.find("<tool_call>");
+        size_t p_close = std::min(raw.find("</think>"), raw.find("<channel|>"));
+        if (p_close != std::string::npos && p_close < p_open && p_close < p_tc) {
+            eff_think = true;
+        }
+    }
 
+    bool in_think = eff_think;
     std::string rem;
     size_t pos = 0;
-    while (pos < vis.size()) {
-        size_t ts = vis.find("<tool_call>", pos);
-        if (ts == std::string::npos) {
-            rem.append(vis, pos, vis.size() - pos);
+    while (pos < raw.size()) {
+        if (in_think) {
+            size_t p_th = raw.find("</think>", pos);
+            size_t p_ch = raw.find("<channel|>", pos);
+            size_t best = std::min(p_th, p_ch);
+            if (best == std::string::npos) {
+                out.reasoning.append(raw, pos, raw.size() - pos);
+                break;
+            }
+            out.reasoning.append(raw, pos, best - pos);
+            pos = best + ((best == p_th) ? 8 : 10);
+            in_think = false;
+            continue;
+        }
+        size_t p_tc = raw.find("<tool_call>", pos);
+        size_t p_th = raw.find("<think>", pos);
+        size_t p_ch = raw.find("<|channel>thought", pos);
+        size_t best = std::min({p_tc, p_th, p_ch});
+        if (best == std::string::npos) {
+            rem.append(raw, pos, raw.size() - pos);
             break;
         }
-        rem.append(vis, pos, ts - pos);
-        size_t te = vis.find("</tool_call>", ts + 11);
-        if (te == std::string::npos) {
-            // Unclosed <tool_call> -> preserve as text, do not emit partial tool call
-            rem.append(vis, ts, vis.size() - ts);
-            break;
-        }
-        ToolCall tc;
-        if (cf_parse_qwen_tool_call_inner(vis.substr(ts + 11, te - (ts + 11)), tools, tc)) {
-            out.tool_calls.push_back(std::move(tc));
+        rem.append(raw, pos, best - pos);
+        if (best == p_tc) {
+            size_t te = raw.find("</tool_call>", best + 11);
+            if (te == std::string::npos) {
+                // Unclosed <tool_call> -> preserve as text, do not emit partial tool call
+                rem.append(raw, best, raw.size() - best);
+                break;
+            }
+            std::vector<ToolCall> batch;
+            if (cf_parse_qwen_tool_call_inner_multi(raw.substr(best + 11, te - (best + 11)), tools, batch)) {
+                for (auto& tc : batch) out.tool_calls.push_back(std::move(tc));
+            } else {
+                // Malformed <tool_call> -> preserve raw text so nothing is silently lost
+                rem.append(raw, best, (te + 12) - best);
+            }
+            pos = te + 12;
         } else {
-            // Malformed <tool_call> -> preserve raw text so nothing is silently lost
-            rem.append(vis, ts, (te + 12) - ts);
+            pos = best + ((best == p_th) ? 7 : 17);
+            in_think = true;
         }
-        pos = te + 12;
     }
+    out.reasoning = trim_ws(strip_trailing_ctl_tags(std::move(out.reasoning)));
     out.content = trim_ws(strip_trailing_ctl_tags(std::move(rem)));
     return out;
 }
@@ -2221,6 +2570,15 @@ static inline ParsedAssistantOutput parse_assistant_output(const std::string& ra
     return parse_qwen_assistant_output(raw, tools, think_started);
 }
 
+static inline ParsedAssistantOutput parse_chat_output(const std::string& raw,
+                                                      bool is_muse,
+                                                      bool tools_active,
+                                                      bool think_started,
+                                                      const std::vector<ToolDef>& tools = {},
+                                                      const std::string& muse_started_recipient = "") {
+    return parse_assistant_output(raw, is_muse, tools_active, think_started, tools, muse_started_recipient);
+}
+
 // =============================================================================
 // Streaming Tool-Aware Parser (Muse Harmony/Atem + Qwen3/Qwen4 <tool_call>)
 // =============================================================================
@@ -2236,8 +2594,9 @@ struct ChatStreamParser {
     bool tools_active = false;
     std::vector<ToolDef> tools;
 
-    // Non-tool & Qwen reasoning path
+    // Non-tool & Qwen / Nemotron reasoning + XML/JSON <tool_call> path
     ReasoningStreamSplitter rsplit;
+    bool qwen_in_think = false;
     bool qwen_in_tc = false;
     bool qwen_emitted_content = false;
     std::string qwen_buf;
@@ -2259,7 +2618,7 @@ struct ChatStreamParser {
                      const std::vector<ToolDef>& tool_defs = {},
                      const std::string& muse_started_recip = "")
         : is_muse(muse_mode), tools_active(enable_tools), tools(tool_defs),
-          rsplit(think_started) {
+          rsplit(think_started), qwen_in_think(think_started) {
         if (is_muse && tools_active) {
             if (muse_started_recip.empty()) {
                 mstate = MuseState::WaitingHeader;
@@ -2533,39 +2892,62 @@ struct ChatStreamParser {
         qwen_ws_hold.assign(piece, trail, piece.size() - trail);
     }
 
-    void step_qwen_content(const std::string& cont, StreamDelta& out, bool eof) {
-        static const char* const kOpenTc[] = {"<tool_call>"};
-        qwen_buf += cont;
+    void step_qwen_stream(const std::string& chunk, StreamDelta& out, bool eof) {
+        static const char* const kThinkCloseTags[] = {
+            "</think>", "<channel|>", "<|im_end|>", "<|eot|>", "<|end_of_text|>", "<turn|>"
+        };
+        static const char* const kVisOpenTags[] = {
+            "<tool_call>", "<think>", "<|channel>thought", "<|im_end|>", "<|eot|>", "<|end_of_text|>", "<turn|>"
+        };
+        static const char* const kCtlTags[] = { "<|im_end|>", "<|eot|>", "<|end_of_text|>", "<turn|>" };
+        auto find_earliest_ctl = [&](size_t& out_len) -> size_t {
+            size_t best = std::string::npos;
+            out_len = 0;
+            for (const char* t : kCtlTags) {
+                size_t p = qwen_buf.find(t);
+                if (p != std::string::npos && p < best) {
+                    best = p;
+                    out_len = std::strlen(t);
+                }
+            }
+            return best;
+        };
+        qwen_buf += chunk;
         while (!qwen_buf.empty()) {
-            if (!qwen_in_tc) {
-                size_t ts = qwen_buf.find("<tool_call>");
-                if (ts != std::string::npos) {
-                    if (ts > 0) emit_qwen_text(qwen_buf.substr(0, ts), out);
-                    qwen_buf.erase(0, ts + 11);
-                    qwen_in_tc = true;
+            if (qwen_in_think) {
+                size_t p_th = qwen_buf.find("</think>");
+                size_t p_ch = qwen_buf.find("<channel|>");
+                size_t ctl_len = 0;
+                size_t p_ctl = find_earliest_ctl(ctl_len);
+                size_t best = std::min({p_th, p_ch, p_ctl});
+                if (best != std::string::npos) {
+                    if (best > 0) out.reasoning.append(qwen_buf, 0, best);
+                    if (best == p_th) { qwen_buf.erase(0, best + 8); qwen_in_think = false; }
+                    else if (best == p_ch) { qwen_buf.erase(0, best + 10); qwen_in_think = false; }
+                    else { qwen_buf.erase(0, best + ctl_len); }
                     continue;
                 }
                 if (eof) {
-                    emit_qwen_text(strip_trailing_ctl_tags(std::move(qwen_buf)), out);
+                    out.reasoning += strip_trailing_ctl_tags(std::move(qwen_buf));
                     qwen_buf.clear();
                     break;
                 }
-                size_t hold = partial_prefix_tail(qwen_buf, kOpenTc, 1);
+                size_t hold = partial_prefix_tail(qwen_buf, kThinkCloseTags, 6);
                 if (qwen_buf.size() > hold) {
-                    emit_qwen_text(qwen_buf.substr(0, qwen_buf.size() - hold), out);
+                    out.reasoning.append(qwen_buf, 0, qwen_buf.size() - hold);
                     qwen_buf.erase(0, qwen_buf.size() - hold);
                 }
                 break;
-            } else {
+            } else if (qwen_in_tc) {
                 size_t te = qwen_buf.find("</tool_call>");
                 if (te != std::string::npos) {
                     std::string inner = qwen_buf.substr(0, te);
                     qwen_buf.erase(0, te + 12);
                     qwen_in_tc = false;
-                    ToolCall tc;
-                    if (cf_parse_qwen_tool_call_inner(inner, tools, tc)) {
+                    std::vector<ToolCall> batch;
+                    if (cf_parse_qwen_tool_call_inner_multi(inner, tools, batch)) {
                         qwen_ws_hold.clear(); // drop separator whitespace around valid <tool_call>
-                        out.tool_calls.push_back(std::move(tc));
+                        for (auto& tc : batch) out.tool_calls.push_back(std::move(tc));
                     } else {
                         emit_qwen_text("<tool_call>" + inner + "</tool_call>", out);
                     }
@@ -2577,6 +2959,37 @@ struct ChatStreamParser {
                     qwen_buf.clear();
                     qwen_in_tc = false;
                     break;
+                }
+                break;
+            } else {
+                size_t p_tc = qwen_buf.find("<tool_call>");
+                size_t p_th = qwen_buf.find("<think>");
+                size_t p_ch = qwen_buf.find("<|channel>thought");
+                size_t ctl_len = 0;
+                size_t p_ctl = find_earliest_ctl(ctl_len);
+                size_t best = std::min({p_tc, p_th, p_ch, p_ctl});
+                if (best != std::string::npos) {
+                    if (best > 0) emit_qwen_text(qwen_buf.substr(0, best), out);
+                    if (best == p_tc) {
+                        qwen_buf.erase(0, best + 11);
+                        qwen_in_tc = true;
+                    } else if (best == p_th || best == p_ch) {
+                        qwen_buf.erase(0, best + ((best == p_th) ? 7 : 17));
+                        qwen_in_think = true;
+                    } else {
+                        qwen_buf.erase(0, best + ctl_len);
+                    }
+                    continue;
+                }
+                if (eof) {
+                    emit_qwen_text(strip_trailing_ctl_tags(std::move(qwen_buf)), out);
+                    qwen_buf.clear();
+                    break;
+                }
+                size_t hold = partial_prefix_tail(qwen_buf, kVisOpenTags, 7);
+                if (qwen_buf.size() > hold) {
+                    emit_qwen_text(qwen_buf.substr(0, qwen_buf.size() - hold), out);
+                    qwen_buf.erase(0, qwen_buf.size() - hold);
                 }
                 break;
             }
@@ -2598,9 +3011,7 @@ struct ChatStreamParser {
             step_muse(out, false);
             return out;
         }
-        SplitReasoning sr = rsplit.push(chunk);
-        out.reasoning = std::move(sr.reasoning);
-        step_qwen_content(sr.content, out, false);
+        step_qwen_stream(chunk, out, false);
         return out;
     }
 
@@ -2616,9 +3027,7 @@ struct ChatStreamParser {
             step_muse(out, true);
             return out;
         }
-        SplitReasoning sr = rsplit.finish();
-        out.reasoning = std::move(sr.reasoning);
-        step_qwen_content(sr.content, out, true);
+        step_qwen_stream("", out, true);
         return out;
     }
 };
