@@ -54,7 +54,11 @@ windows: $(BUILD)/orochi.exe
 verify:
 	python3 -u scripts/regression_gate.py http://127.0.0.1:8080
 
+test_agent_tools: tests/test_agent_tools.cpp src/bpe_tokenizer.hpp src/server/chat_format.hpp | $(BUILD)
+	$(CXX) -O2 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Isrc tests/test_agent_tools.cpp -o $(BUILD)/test_agent_tools -lpthread
+	$(BUILD)/test_agent_tools
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify clean
+.PHONY: all windows verify test_agent_tools clean

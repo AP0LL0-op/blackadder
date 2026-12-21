@@ -25,6 +25,7 @@ public:
     bool use_tekken_pretok = false;
     bool use_metaspace = false;
     bool use_qwen4_pretok = false;
+    bool use_gpt4o_pretok = false;
 
     BpeTokenizer() { init_byte_table(); }
 
@@ -105,8 +106,11 @@ public:
         {
             size_t pt = js.find("\"pre_tokenizer\"");
             if (pt != std::string::npos) {
-                std::string head = js.substr(pt, std::min<size_t>(1024, js.size() - pt));
-                use_tekken_pretok = (head.find("p{Lu}") != std::string::npos);
+                std::string head = js.substr(pt, std::min<size_t>(2048, js.size() - pt));
+                bool has_plu = (head.find("p{Lu}") != std::string::npos);
+                bool has_n13 = (head.find("p{N}{1,3}") != std::string::npos);
+                if (has_plu && has_n13) use_gpt4o_pretok = true;
+                else use_tekken_pretok = has_plu;
             }
             size_t dc = js.find("\"decoder\"");
             if (dc != std::string::npos) {
@@ -691,9 +695,165 @@ public:
         }
     }
 
+    bool is_gpt4o_family() const {
+        if (use_gpt4o_pretok) return true;
+        if (use_metaspace || use_qwen4_pretok || use_tekken_pretok) return false;
+        // Muse-Glimmer-1.5 (inkling2 / llama4 Harmony/Atem): o200k-based GPT-4o pre-tokenizer
+        if (vocab.find("<|start|>") != vocab.end() &&
+            vocab.find("<|message|>") != vocab.end() &&
+            vocab.find("<|eot|>") != vocab.end()) {
+            return true;
+        }
+        // Llama-4 header tokens also use GPT-4o pre-tokenizer
+        if (vocab.find("<|header_start|>") != vocab.end() &&
+            vocab.find("<|header_end|>") != vocab.end()) {
+            return true;
+        }
+        return false;
+    }
+
+    // Exact LLAMA_VOCAB_PRE_TYPE_GPT4O pre-tokenizer (Muse-Glimmer-1.5 / inkling2 / llama4 / gpt-4o):
+    // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
+    // |[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
+    // |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    void encode_plain_gpt4o(const std::string& text, std::vector<int>& out) const {
+        std::vector<uint32_t> cps;
+        std::vector<size_t> offs;
+        cps.reserve(text.size());
+        offs.reserve(text.size() + 1);
+        for (size_t i = 0; i < text.size();) {
+            offs.push_back(i);
+            cps.push_back(decode_utf8_cp(text, i));
+        }
+        offs.push_back(text.size());
+
+        auto is_LM  = [](uint32_t cp) { return uc_is_L(cp) || uc_is_M(cp); };
+        auto is_U   = [&](uint32_t cp) { return is_LM(cp) && !(cp >= 'a' && cp <= 'z'); };
+        auto is_L   = [&](uint32_t cp) { return is_LM(cp) && !(cp >= 'A' && cp <= 'Z'); };
+        auto is_pfx = [](uint32_t cp) { return cp != '\r' && cp != '\n' && !uc_is_L(cp) && !uc_is_N(cp); };
+        auto is_sym = [](uint32_t cp) { return !uc_is_ws(cp) && !uc_is_L(cp) && !uc_is_N(cp); };
+        auto eq_ci  = [](uint32_t cp, char lo, char hi) { return cp == (uint32_t)(unsigned char)lo || cp == (uint32_t)(unsigned char)hi; };
+
+        const size_t M = cps.size();
+        auto match_contraction = [&](size_t pos) -> size_t {
+            if (pos + 1 < M && cps[pos] == '\'') {
+                uint32_t c1 = cps[pos + 1];
+                if (eq_ci(c1, 's', 'S') || eq_ci(c1, 't', 'T') || eq_ci(c1, 'm', 'M') || eq_ci(c1, 'd', 'D')) {
+                    return pos + 2;
+                }
+                if (pos + 2 < M) {
+                    uint32_t c2 = cps[pos + 2];
+                    if ((eq_ci(c1, 'r', 'R') && eq_ci(c2, 'e', 'E')) ||
+                        (eq_ci(c1, 'v', 'V') && eq_ci(c2, 'e', 'E')) ||
+                        (eq_ci(c1, 'l', 'L') && eq_ci(c2, 'l', 'L'))) {
+                        return pos + 3;
+                    }
+                }
+            }
+            return pos;
+        };
+
+        auto try_branch1 = [&](size_t p) -> size_t {
+            size_t q = p;
+            while (q < M && is_U(cps[q])) ++q;
+            if (q < M && is_L(cps[q])) {
+                size_t r = q + 1;
+                while (r < M && is_L(cps[r])) ++r;
+                return match_contraction(r);
+            }
+            size_t r = q;
+            while (r > p && !is_L(cps[r - 1])) --r;
+            if (r > p) return match_contraction(r);
+            return 0;
+        };
+
+        auto try_branch2 = [&](size_t p) -> size_t {
+            if (p >= M || !is_U(cps[p])) return 0;
+            size_t q = p + 1;
+            while (q < M && is_U(cps[q])) ++q;
+            size_t r = q;
+            while (r < M && is_L(cps[r])) ++r;
+            return match_contraction(r);
+        };
+
+        size_t k = 0;
+        while (k < M) {
+            size_t start = k;
+            uint32_t cp = cps[k];
+
+            // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
+            if (is_pfx(cp) && k + 1 < M) {
+                if (size_t e = try_branch1(k + 1); e > 0) {
+                    k = e;
+                    bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+                    continue;
+                }
+            }
+            if (size_t e = try_branch1(k); e > 0) {
+                k = e;
+                bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+                continue;
+            }
+
+            // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* contraction?
+            if (is_pfx(cp) && k + 1 < M) {
+                if (size_t e = try_branch2(k + 1); e > 0) {
+                    k = e;
+                    bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+                    continue;
+                }
+            }
+            if (size_t e = try_branch2(k); e > 0) {
+                k = e;
+                bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+                continue;
+            }
+
+            // Branch 3: \p{N}{1,3} (up to 3 consecutive digits)
+            if (uc_is_N(cp)) {
+                ++k;
+                while (k < M && (k - start) < 3 && uc_is_N(cps[k])) ++k;
+                bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+                continue;
+            }
+
+            // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (is_sym(cp) || (cp == ' ' && k + 1 < M && is_sym(cps[k + 1]))) {
+                k = (cp == ' ') ? (k + 2) : (k + 1);
+                while (k < M && is_sym(cps[k])) ++k;
+                while (k < M && (cps[k] == '\r' || cps[k] == '\n' || cps[k] == '/')) ++k;
+                bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+                continue;
+            }
+
+            // Branch 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (uc_is_ws(cp)) {
+                size_t j = k;
+                size_t last_nl = M;
+                while (j < M && uc_is_ws(cps[j])) {
+                    if (cps[j] == '\r' || cps[j] == '\n') last_nl = j;
+                    ++j;
+                }
+                if (last_nl < M) {
+                    k = last_nl + 1;
+                    bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+                    continue;
+                }
+                if (j < M && (j - start) > 1) k = j - 1;
+                else k = j;
+                bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+                continue;
+            }
+
+            ++k;
+            bpe_encode_chunk(text.substr(offs[start], offs[k] - offs[start]), out);
+        }
+    }
+
     void encode_plain(const std::string& text, std::vector<int>& out) const {
         if (use_metaspace) { encode_plain_metaspace(text, out); return; }
         if (use_qwen4_pretok) { encode_plain_qwen4(text, out); return; }
+        if (is_gpt4o_family()) { encode_plain_gpt4o(text, out); return; }
         if (use_tekken_pretok) { encode_plain_tekken(text, out); return; }
         size_t i = 0, n = text.size();
         while (i < n) {
