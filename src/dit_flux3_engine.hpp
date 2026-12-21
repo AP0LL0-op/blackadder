@@ -264,6 +264,60 @@ static inline bool is_flux3_dit_gguf(const std::string& path) {
            idx.has_tensor("single_stream_modulations.txt.lin.weight");
 }
 
+// Bilinearly resize RGB24 buffer (sw, sh) -> (dst_w, dst_h)
+static inline void flux3_resize_rgb_bilinear(const unsigned char* src, int sw, int sh,
+                                             int dst_w, int dst_h, std::vector<uint8_t>& out_rgb) {
+    out_rgb.resize((size_t)dst_w * (size_t)dst_h * 3u);
+    if (sw == dst_w && sh == dst_h) {
+        std::memcpy(out_rgb.data(), src, out_rgb.size());
+        return;
+    }
+    for (int y = 0; y < dst_h; ++y) {
+        float fy = (((float)y + 0.5f) * (float)sh / (float)dst_h) - 0.5f;
+        fy = std::max(0.0f, std::min((float)(sh - 1), fy));
+        int y0 = (int)std::floor(fy);
+        int y1 = std::min(sh - 1, y0 + 1);
+        float wy = fy - (float)y0;
+        for (int x = 0; x < dst_w; ++x) {
+            float fx = (((float)x + 0.5f) * (float)sw / (float)dst_w) - 0.5f;
+            fx = std::max(0.0f, std::min((float)(sw - 1), fx));
+            int x0 = (int)std::floor(fx);
+            int x1 = std::min(sw - 1, x0 + 1);
+            float wx = fx - (float)x0;
+            for (int c = 0; c < 3; ++c) {
+                float v00 = (float)src[((size_t)y0 * (size_t)sw + (size_t)x0) * 3u + (size_t)c];
+                float v01 = (float)src[((size_t)y0 * (size_t)sw + (size_t)x1) * 3u + (size_t)c];
+                float v10 = (float)src[((size_t)y1 * (size_t)sw + (size_t)x0) * 3u + (size_t)c];
+                float v11 = (float)src[((size_t)y1 * (size_t)sw + (size_t)x1) * 3u + (size_t)c];
+                float v0 = v00 + (v01 - v00) * wx;
+                float v1 = v10 + (v11 - v10) * wx;
+                float v  = v0 + (v1 - v0) * wy;
+                out_rgb[((size_t)y * (size_t)dst_w + (size_t)x) * 3u + (size_t)c] =
+                    (uint8_t)std::max(0, std::min(255, (int)std::lround(v)));
+            }
+        }
+    }
+}
+
+// Decode PNG/JPG/WEBP/GIF/BMP from in-memory bytes via stb_image.h and bilinearly resize to (dst_w, dst_h) RGB24
+static inline bool flux3_load_image_rgb_mem(const uint8_t* data, size_t len, int dst_w, int dst_h,
+                                            std::vector<uint8_t>& out_rgb, std::string& out_err) {
+    if (!data || len == 0 || len > (size_t)INT32_MAX) {
+        out_err = "Empty or oversized in-memory reference image";
+        return false;
+    }
+    int sw = 0, sh = 0, comp = 0;
+    unsigned char* src = stbi_load_from_memory(data, (int)len, &sw, &sh, &comp, 3);
+    if (!src || sw <= 0 || sh <= 0) {
+        out_err = "Failed decoding in-memory reference image";
+        if (src) stbi_image_free(src);
+        return false;
+    }
+    flux3_resize_rgb_bilinear(src, sw, sh, dst_w, dst_h, out_rgb);
+    stbi_image_free(src);
+    return true;
+}
+
 // Load PNG/JPG/BMP from CLI path via stb_image.h and bilinearly resize to exact (dst_w, dst_h) RGB24
 static inline bool flux3_load_image_rgb(const std::string& path, int dst_w, int dst_h,
                                         std::vector<uint8_t>& out_rgb, std::string& out_err) {
@@ -274,36 +328,7 @@ static inline bool flux3_load_image_rgb(const std::string& path, int dst_w, int 
         if (src) stbi_image_free(src);
         return false;
     }
-    out_rgb.resize((size_t)dst_w * (size_t)dst_h * 3u);
-    if (sw == dst_w && sh == dst_h) {
-        std::memcpy(out_rgb.data(), src, out_rgb.size());
-    } else {
-        for (int y = 0; y < dst_h; ++y) {
-            float fy = (((float)y + 0.5f) * (float)sh / (float)dst_h) - 0.5f;
-            fy = std::max(0.0f, std::min((float)(sh - 1), fy));
-            int y0 = (int)std::floor(fy);
-            int y1 = std::min(sh - 1, y0 + 1);
-            float wy = fy - (float)y0;
-            for (int x = 0; x < dst_w; ++x) {
-                float fx = (((float)x + 0.5f) * (float)sw / (float)dst_w) - 0.5f;
-                fx = std::max(0.0f, std::min((float)(sw - 1), fx));
-                int x0 = (int)std::floor(fx);
-                int x1 = std::min(sw - 1, x0 + 1);
-                float wx = fx - (float)x0;
-                for (int c = 0; c < 3; ++c) {
-                    float v00 = (float)src[((size_t)y0 * (size_t)sw + (size_t)x0) * 3u + (size_t)c];
-                    float v01 = (float)src[((size_t)y0 * (size_t)sw + (size_t)x1) * 3u + (size_t)c];
-                    float v10 = (float)src[((size_t)y1 * (size_t)sw + (size_t)x0) * 3u + (size_t)c];
-                    float v11 = (float)src[((size_t)y1 * (size_t)sw + (size_t)x1) * 3u + (size_t)c];
-                    float v0 = v00 + (v01 - v00) * wx;
-                    float v1 = v10 + (v11 - v10) * wx;
-                    float v  = v0 + (v1 - v0) * wy;
-                    out_rgb[((size_t)y * (size_t)dst_w + (size_t)x) * 3u + (size_t)c] =
-                        (uint8_t)std::max(0, std::min(255, (int)std::lround(v)));
-                }
-            }
-        }
-    }
+    flux3_resize_rgb_bilinear(src, sw, sh, dst_w, dst_h, out_rgb);
     stbi_image_free(src);
     return true;
 }
@@ -529,13 +554,9 @@ public:
             auto it = idx.tensors.find(n);
             return it == idx.tensors.end() ? nullptr : &it->second;
         };
-        auto find_lora_keys = [&](const std::string& tn) -> std::vector<std::string> {
-            std::vector<std::string> matched;
-            if (loras.empty()) return matched;
-            for (const auto& alias : flux3_lora_aliases(tn)) {
-                if (loras.has_gguf_target(alias)) matched.push_back(alias);
-            }
-            return matched;
+        auto find_lora_idxs = [&](const std::string& tn, int M, int K) -> std::vector<size_t> {
+            if (loras.empty()) return {};
+            return loras.find_matches(flux3_lora_aliases(tn), M, K);
         };
 
         auto read_f32_tensor = [&](const std::string& n, std::vector<float>& dst) -> bool {
@@ -551,8 +572,8 @@ public:
             if (!f) { fprintf(stderr, "[FLUX3 DIT ERR] Cannot open %s\n", gguf_path.c_str()); return false; }
             std::vector<uint8_t> raw(rb);
             dst.resize((size_t)M * (size_t)K);
-            auto lkeys = find_lora_keys(gt->name);
-            for (const auto& lk : lkeys) loras.mark_tensor_fused(lk);
+            auto lidxs = find_lora_idxs(gt->name, M, K);
+            if (!lidxs.empty()) loras.mark_matches_fused(lidxs);
             gguf::fseek64(f, gt->abs_offset);
             for (int r = 0; r < M; ++r) {
                 if (!gguf::read_exact(f, raw.data(), rb) ||
@@ -561,7 +582,7 @@ public:
                     fprintf(stderr, "[FLUX3 DIT ERR] Dequant failed for '%s'\n", n.c_str());
                     return false;
                 }
-                for (const auto& lk : lkeys) loras.apply_row_gguf(lk, r, K, dst.data() + (size_t)r * (size_t)K);
+                if (!lidxs.empty()) loras.apply_row_matches(lidxs, gt->name, r, K, dst.data() + (size_t)r * (size_t)K);
             }
             std::fclose(f);
             return true;
@@ -714,8 +735,8 @@ public:
             const auto* gt = find_t(j.name);
             int M = j.fm.m.M, K = j.fm.m.K;
             size_t rb = gguf::ggml_row_bytes(gt->type, K);
-            auto lkeys = find_lora_keys(j.lora_target);
-            for (const auto& lk : lkeys) loras.mark_tensor_fused(lk);
+            auto lidxs = find_lora_idxs(j.lora_target, M, K);
+            if (!lidxs.empty()) loras.mark_matches_fused(lidxs);
             uint8_t* slab = j.fm.is_s8 ? host_s8[j.fm.m.slab_id].data() : host_s4[j.fm.m.slab_id].data();
             int workers = (M >= 64) ? nt : 1;
             auto worker = [&](int t) {
@@ -735,7 +756,7 @@ public:
                             !gguf::dequant_ggml_row(raw.data(), gt->type, K, row_f.data())) {
                             pack_err.store(true); break;
                         }
-                        for (const auto& lk : lkeys) loras.apply_row_gguf(lk, r, K, row_f.data());
+                        if (!lidxs.empty()) loras.apply_row_matches(lidxs, j.lora_target, r, K, row_f.data());
                         for (int g = 0; g < ng32; ++g) {
                             quant32_s8(row_f.data() + (g << 5),
                                        qd + (size_t)r * (size_t)K + (g << 5),
@@ -752,7 +773,7 @@ public:
                             !gguf::dequant_ggml_row(raw.data(), gt->type, K, row_f.data())) {
                             pack_err.store(true); break;
                         }
-                        for (const auto& lk : lkeys) loras.apply_row_gguf(lk, r, K, row_f.data());
+                        if (!lidxs.empty()) loras.apply_row_matches(lidxs, j.lora_target, r, K, row_f.data());
                         for (int g = 0; g < ng128; ++g) {
                             quant128_s4_magic(row_f.data() + (g << 7),
                                               qd + (size_t)r * (size_t)(K / 8) + (g << 4),
@@ -797,8 +818,7 @@ public:
                use_idp ? "ON" : "OFF",
                loras.empty() ? "" : (", LoRA fused=" + std::to_string(loras.fused_tensors.load()) + "t").c_str());
         if (!loras.empty()) {
-            printf("[FLUX3 DIT] LoRA summary: %s (shape_mismatches=%llu)\n",
-                   lora_summary.c_str(), (unsigned long long)loras.shape_mismatches.load());
+            loras.report_fusion_telemetry("FLUX3 DIT");
         }
         fflush(stdout);
         return true;
@@ -1305,9 +1325,19 @@ static inline ResT run_flux3_pipeline_impl(const ReqT& req, bool strength_explic
     bool do_cfg = (std::fabs(cfg_scale - 1.0f) > 1e-4f);
     res.cfg_used = cfg_scale;
 
-    // Preload any --ref images to RGB24 before touching GPU VRAM
+    // Preload any --ref images (HTTP in-memory data:image/* bytes OR CLI paths) to RGB24 before touching GPU VRAM
     std::vector<std::vector<uint8_t>> ref_rgb_list;
     std::vector<std::pair<int, int>> ref_pixel_shapes;
+    for (const auto& bytes : req.ref_encoded_mem) {
+        std::vector<uint8_t> rgb;
+        std::string rerr;
+        if (!flux3_load_image_rgb_mem(bytes.data(), bytes.size(), req.width, req.height, rgb, rerr)) {
+            res.error = rerr;
+            return res;
+        }
+        ref_rgb_list.push_back(std::move(rgb));
+        ref_pixel_shapes.emplace_back(req.height, req.width);
+    }
     for (const auto& rp : req.ref_paths) {
         std::vector<uint8_t> rgb;
         std::string rerr;

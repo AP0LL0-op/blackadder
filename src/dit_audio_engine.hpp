@@ -321,8 +321,9 @@ public:
         slab.resize((size_t)(off + qb + sb), 0u);
         out_m = {off, off + qb, M, K_pad};
 
-        const bool has_lora = loras.has_gguf_target(name);
-        if (has_lora) loras.mark_tensor_fused(name);
+        auto lidxs = loras.find_matches(name, (int)M, (int)K_src);
+        const bool has_lora = !lidxs.empty();
+        if (has_lora) loras.mark_matches_fused(lidxs);
         size_t rb = gguf::ggml_row_bytes(gt.type, (int)K_src);
         if (rb == 0) return false;
         int nt = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
@@ -346,7 +347,7 @@ public:
                     !gguf::dequant_ggml_row(raw.data(), gt.type, (int)K_src, row_f.data())) {
                     failed.store(true); break;
                 }
-                if (has_lora) loras.apply_row_gguf(name, r, (int)K_src, row_f.data());
+                if (has_lora) loras.apply_row_matches(lidxs, name, r, (int)K_src, row_f.data());
                 for (uint32_t c = K_src; c < K_pad; ++c) row_f[c] = 0.0f;
                 int8_t* rq = q_base + (size_t)r * K_pad;
                 uint16_t* rs = s_base + (size_t)r * s_str;
@@ -374,8 +375,9 @@ public:
         uint64_t qb = s8_q_bytes(H, K), sb = s8_scale_bytes(H, K), off = slab.size();
         slab.resize((size_t)(off + qb + sb), 0u);
         out_m = {off, off + qb, (uint32_t)H, (uint32_t)K};
-        const bool has_lora = loras.has_gguf_target(name);
-        if (has_lora) loras.mark_tensor_fused(name);
+        auto lidxs = loras.find_matches(name, H, K);
+        const bool has_lora = !lidxs.empty();
+        if (has_lora) loras.mark_matches_fused(lidxs);
         std::vector<float> row_f(K);
         int8_t* q_base = (int8_t*)(slab.data() + out_m.off_q);
         uint16_t* s_base = (uint16_t*)(slab.data() + out_m.off_s);
@@ -384,7 +386,7 @@ public:
             for (int ic = 0; ic < in_ch; ++ic)
                 for (int p = 0; p < P; ++p)
                     row_f[p * in_ch + ic] = raw[((size_t)h * in_ch + ic) * P + p];
-            if (has_lora) loras.apply_row_gguf(name, h, K, row_f.data());
+            if (has_lora) loras.apply_row_matches(lidxs, name, h, K, row_f.data());
             int8_t* rq = q_base + (size_t)h * K;
             uint16_t* rs = s_base + (size_t)h * s_str;
             for (int g = 0; g < (K >> 5); ++g) quant32_s8(row_f.data() + (g << 5), rq + (g << 5), rs + g);
@@ -403,8 +405,9 @@ public:
         uint64_t qb = s8_q_bytes(M, H), sb = s8_scale_bytes(M, H), off = slab.size();
         slab.resize((size_t)(off + qb + sb), 0u);
         out_m = {off, off + qb, (uint32_t)M, (uint32_t)H};
-        const bool has_lora = loras.has_gguf_target(name);
-        if (has_lora) loras.mark_tensor_fused(name);
+        auto lidxs = loras.find_matches(name, M, H);
+        const bool has_lora = !lidxs.empty();
+        if (has_lora) loras.mark_matches_fused(lidxs);
         std::vector<float> row_f(H);
         int8_t* q_base = (int8_t*)(slab.data() + out_m.off_q);
         uint16_t* s_base = (uint16_t*)(slab.data() + out_m.off_s);
@@ -414,7 +417,7 @@ public:
                 int r = p * out_ch + oc;
                 for (int h = 0; h < H; ++h)
                     row_f[h] = raw[((size_t)h * out_ch + oc) * P + p];
-                if (has_lora) loras.apply_row_gguf(name, r, H, row_f.data());
+                if (has_lora) loras.apply_row_matches(lidxs, name, r, H, row_f.data());
                 int8_t* rq = q_base + (size_t)r * H;
                 uint16_t* rs = s_base + (size_t)r * s_str;
                 for (int g = 0; g < (H >> 5); ++g) quant32_s8(row_f.data() + (g << 5), rq + (g << 5), rs + g);
@@ -942,6 +945,9 @@ public:
             if (!read_f32_tensor(dit_idx, "decoder.proj_out.1.bias", tmp)) return false;
             uint32_t proj_out_b_off = append_misc(misc, tmp);
 
+            if (!loras.empty()) {
+                loras.report_fusion_telemetry("AUDIO-DIT");
+            }
             if (loras.fused_tensors.load() > 0) {
                 printf("[AUDIO-DIT LORA ACTIVE] %zu tensor(s) JIT-fused in FP32 (0%% runtime overhead, 0 MiB extra VRAM)\n",
                        (size_t)loras.fused_tensors.load());
