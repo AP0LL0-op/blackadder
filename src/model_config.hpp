@@ -90,17 +90,55 @@ struct ModelConfig {
         return false;
     }
 
-    // Mixture-of-Experts fields (Qwen3.5-35B-A3B, Qwen3-30B-A3B, GLM-4.5-Air, Mixtral, etc.)
+    // Mixture-of-Experts fields (Qwen3.5-35B-A3B, Qwen3-30B-A3B, GLM-4.5-Air, Mixtral, Nemotron-H MoE, etc.)
     bool is_moe = false;
     int num_experts = 0;
     int num_experts_per_tok = 0;
     int moe_intermediate_size = 0;
+    int moe_intermediate_raw = 0;  // unpadded GGUF expert FFN width (e.g. 1856 -> padded 1920 for S4 K%128==0)
     int shared_expert_intermediate_size = 0;
     int first_k_dense_replace = 0;
     bool use_sigmoid_router = false;
     bool norm_topk_prob = true;
     float routed_scaling_factor = 1.0f;
-    bool is_moe_layer(int li) const { return is_moe && (li >= first_k_dense_replace); }
+    bool use_relu2 = false;        // non-gated ReLU^2(x) = max(0,x)^2 MLP/MoE (Nemotron-H)
+    bool moe_non_gated = false;    // routed & shared experts have ONLY up + down (no gate matrix)
+
+    // Hybrid Mamba-2 SSM + single-sublayer block topology (Nemotron-H / Nemotron-Cascade-3 `nemotron_h_moe`)
+    enum LayerKind : uint8_t {
+        LAYER_STD_TRANSFORMER = 0, // standard Attn/DeltaNet + FFN/MoE block
+        LAYER_MAMBA2          = 1, // single-sublayer Mamba-2 SSM ('M')
+        LAYER_ATTN_ONLY       = 2, // single-sublayer NoPE/GQA Attention ('*')
+        LAYER_MOE_ONLY        = 3, // single-sublayer MoE/MLP ('E')
+    };
+    bool is_nemotron_h = false;
+    bool has_mamba2 = false;
+    int mamba_d_inner = 0;
+    int mamba_d_state = 128;
+    int mamba_n_head = 0;
+    int mamba_head_dim = 64;
+    int mamba_n_group = 8;
+    int mamba_d_conv = 4;
+    int n_mamba2_layers = 0;
+    int n_moe_only_layers = 0;
+    std::vector<uint8_t> layer_kind; // [num_hidden_layers] LayerKind (empty for standard models)
+
+    int mamba_conv_dim() const { return mamba_d_inner + 2 * mamba_n_group * mamba_d_state; }
+    int mamba_in_proj_dim() const { return 2 * mamba_d_inner + 2 * mamba_n_group * mamba_d_state + mamba_n_head; }
+    uint8_t get_layer_kind(int li) const {
+        return (li >= 0 && li < (int)layer_kind.size()) ? layer_kind[(size_t)li] : (uint8_t)LAYER_STD_TRANSFORMER;
+    }
+    bool is_mamba2_layer(int li) const { return get_layer_kind(li) == LAYER_MAMBA2; }
+    bool is_attn_only_layer(int li) const { return get_layer_kind(li) == LAYER_ATTN_ONLY; }
+    bool is_moe_only_layer(int li) const { return get_layer_kind(li) == LAYER_MOE_ONLY; }
+    bool has_kv_cache_layer(int li) const {
+        if (is_nemotron_h) return is_attn_only_layer(li);
+        return !is_linear_layer(li);
+    }
+    bool is_moe_layer(int li) const {
+        if (is_nemotron_h) return is_moe_only_layer(li);
+        return is_moe && (li >= first_k_dense_replace);
+    }
     std::vector<int> eos_token_ids;
     int bos_token_id = -1;
 
@@ -166,6 +204,7 @@ struct ModelConfig {
         return (global_rope_theta > 0.0f && !is_sliding_layer(li)) ? global_rope_theta : rope_theta;
     }
     int layer_rot_dim(int li) const {
+        if (is_nemotron_h) return 0; // Pure NoPE attention verified in llama.cpp nemotron-h.cpp
         if (global_no_rope && !is_sliding_layer(li)) return 0;
         int d = layer_head_dim(li);
         float pf = (global_rope_theta > 0.0f && !is_sliding_layer(li)) ? global_partial_rotary_factor : partial_rotary_factor;
@@ -274,7 +313,7 @@ struct ModelConfig {
         num_key_value_heads = get_int(js, "num_key_value_heads", num_attention_heads, base);
         intermediate_size   = get_int(js, "intermediate_size", 0, base);
         vocab_size          = get_int(js, "vocab_size", 0, base);
-        rms_norm_eps        = (float)get_double(js, "rms_norm_eps", 1e-6, base);
+        rms_norm_eps        = (float)get_double(js, "rms_norm_eps", get_double(js, "norm_eps", get_double(js, "layer_norm_epsilon", 1e-6, base), base), base);
         size_t rp = base;
         bool has_rp = find_key(js, "rope_parameters", rp, base);
         rope_theta            = (float)get_double(js, "rope_theta", (float)get_double(js, "rope_theta", 1000000.0, base), rp);
@@ -351,7 +390,8 @@ struct ModelConfig {
                                       get_int(js, "n_routed_experts", 0, base), base), base);
         num_experts_per_tok = get_int(js, "num_experts_per_tok", 2, base);
         moe_intermediate_size = get_int(js, "moe_intermediate_size", 0, base);
-        shared_expert_intermediate_size = get_int(js, "shared_expert_intermediate_size", 0, base);
+        shared_expert_intermediate_size = get_int(js, "shared_expert_intermediate_size",
+                                                  get_int(js, "moe_shared_expert_intermediate_size", 0, base), base);
         first_k_dense_replace = get_int(js, "first_k_dense_replace", 0, base);
         norm_topk_prob = get_bool(js, "norm_topk_prob", true, base);
         routed_scaling_factor = (float)get_double(js, "routed_scaling_factor", 1.0, base);
@@ -364,8 +404,38 @@ struct ModelConfig {
             if (moe_intermediate_size <= 0) moe_intermediate_size = intermediate_size;
             if (intermediate_size <= 0) intermediate_size = std::max(moe_intermediate_size, shared_expert_intermediate_size);
         }
-        if (model_type.find("glm4_moe") != std::string::npos || model_type.find("deepseek") != std::string::npos) {
+        if (model_type.find("glm4_moe") != std::string::npos || model_type.find("deepseek") != std::string::npos ||
+            model_type.find("nemotron_h") != std::string::npos) {
             use_sigmoid_router = true;
+        }
+        if (model_type.find("nemotron_h") != std::string::npos) {
+            is_nemotron_h = true;
+            has_mamba2 = true;
+            has_deltanet = false;
+            one_plus_w_norm = false;
+            rot_dim = 0;
+            partial_rotary_factor = 0.0f;
+            std::string mact = get_str(js, "mlp_hidden_act", "relu2", base);
+            use_relu2 = (mact == "relu2");
+            moe_non_gated = use_relu2;
+            mamba_n_head = get_int(js, "mamba_num_heads", 64, base);
+            mamba_head_dim = get_int(js, "mamba_head_dim", 64, base);
+            mamba_d_inner = mamba_n_head * mamba_head_dim;
+            mamba_d_state = get_int(js, "ssm_state_size", 128, base);
+            mamba_n_group = get_int(js, "n_groups", 8, base);
+            mamba_d_conv = get_int(js, "conv_kernel", 4, base);
+            moe_intermediate_raw = moe_intermediate_size;
+            if (moe_intermediate_size > 0) moe_intermediate_size = (moe_intermediate_size + 127) & ~127;
+            std::string pat = get_str(js, "hybrid_override_pattern", "", base);
+            if ((int)pat.size() == num_hidden_layers) {
+                layer_kind.assign(num_hidden_layers, LAYER_STD_TRANSFORMER);
+                n_mamba2_layers = 0; n_full_layers = 0; n_moe_only_layers = 0; n_lin_layers = 0;
+                for (int li = 0; li < num_hidden_layers; ++li) {
+                    if (pat[li] == 'M')      { layer_kind[li] = LAYER_MAMBA2;    n_mamba2_layers++; }
+                    else if (pat[li] == '*') { layer_kind[li] = LAYER_ATTN_ONLY; n_full_layers++; }
+                    else                     { layer_kind[li] = LAYER_MOE_ONLY;  n_moe_only_layers++; }
+                }
+            }
         }
         if (model_type.find("qwen3_5") != std::string::npos) {
             one_plus_w_norm = true;

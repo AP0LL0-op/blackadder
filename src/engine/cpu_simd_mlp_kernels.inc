@@ -676,6 +676,147 @@
         for (int t = 0; t < B; ++t) out_v[t] = hsum256(acc[t]) + bsum[t];
     }
 
+    // Exact FP32-activation 4-bit S4 dot products (AVX-512 & AVX2) for ReLU^2 MoE cold experts:
+    // Eliminates 1%-4% per-layer activation quantization loss on non-negative quadratically-skewed ReLU^2!
+    __attribute__((target("avx512f,avx512bw,avx512dq,f16c"), noinline))
+    static float s4_row_dot_fp32_avx512(const uint32_t* __restrict__ rq, const uint16_t* __restrict__ rs,
+                                        const float* __restrict__ x, int K) {
+        const __m512i m0f  = _mm512_set1_epi8(0x0F);
+        const __m512i b8   = _mm512_set1_epi8(8);
+        const __m512i shuf = _mm512_broadcast_i32x4(_mm_setr_epi8(0,2,1,3, 4,6,5,7, 8,10,9,11, 12,14,13,15));
+        __m512 acc0 = _mm512_setzero_ps();
+        __m512 acc1 = _mm512_setzero_ps();
+        int nb128 = K >> 7;
+        for (int b = 0; b < nb128; ++b) {
+            if (b + 2 < nb128) _mm_prefetch((const char*)(rq + ((size_t)(b + 2) << 4)), _MM_HINT_T0);
+            __m512i raw = _mm512_loadu_si512((const __m512i*)(rq + ((size_t)b << 4)));
+            __m512i lo  = _mm512_shuffle_epi8(_mm512_sub_epi8(_mm512_and_si512(raw, m0f), b8), shuf);
+            __m512i hi  = _mm512_shuffle_epi8(_mm512_sub_epi8(_mm512_and_si512(_mm512_srli_epi16(raw, 4), m0f), b8), shuf);
+            __m512i v0  = _mm512_unpacklo_epi16(lo, hi);
+            __m512i v1  = _mm512_unpackhi_epi16(lo, hi);
+            const float* xb = x + ((size_t)b << 7);
+            __m512 s0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v0, 0))), _mm512_loadu_ps(xb +   0));
+            __m512 s1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v1, 0))), _mm512_loadu_ps(xb +  16));
+            s0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v0, 1))), _mm512_loadu_ps(xb +  32), s0);
+            s1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v1, 1))), _mm512_loadu_ps(xb +  48), s1);
+            s0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v0, 2))), _mm512_loadu_ps(xb +  64), s0);
+            s1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v1, 2))), _mm512_loadu_ps(xb +  80), s1);
+            s0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v0, 3))), _mm512_loadu_ps(xb +  96), s0);
+            s1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v1, 3))), _mm512_loadu_ps(xb + 112), s1);
+            __m512 vsc = _mm512_set1_ps(_cvtsh_ss(rs[b]));
+            acc0 = _mm512_fmadd_ps(s0, vsc, acc0);
+            acc1 = _mm512_fmadd_ps(s1, vsc, acc1);
+        }
+        return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    }
+
+    static inline float s4_row_dot_fp32_avx2(const uint32_t* __restrict__ rq, const uint16_t* __restrict__ rs,
+                                             const float* __restrict__ x, int K) {
+        const __m256i vsh   = _mm256_setr_epi32(0, 16, 4, 20, 8, 24, 12, 28);
+        const __m256i vmask = _mm256_set1_epi32(15);
+        const __m256i vbias = _mm256_set1_epi32(8);
+        __m256 acc = _mm256_setzero_ps();
+        int nb128 = K >> 7;
+        for (int b = 0; b < nb128; ++b) {
+            const uint32_t* bq = rq + ((size_t)b << 4);
+            const float* xb = x + ((size_t)b << 7);
+            __m256 bacc = _mm256_setzero_ps();
+            for (int u = 0; u < 16; ++u) {
+                __m256i vw = _mm256_set1_epi32((int)bq[u]);
+                __m256i vq = _mm256_sub_epi32(_mm256_and_si256(_mm256_srlv_epi32(vw, vsh), vmask), vbias);
+                bacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(vq), _mm256_loadu_ps(xb + u * 8), bacc);
+            }
+            acc = _mm256_fmadd_ps(bacc, _mm256_set1_ps(fp16_to_f32(rs[b])), acc);
+        }
+        return hsum256(acc);
+    }
+
+    template<int BC>
+    __attribute__((target("avx512f,avx512bw,avx512dq,f16c"), noinline))
+    static void s4_single_dot_batch_fp32_avx512_t(const uint32_t* __restrict__ rq, const uint16_t* __restrict__ rs,
+                                                  const float* const* __restrict__ x_b, int K, float* __restrict__ out_v) {
+        const __m512i m0f  = _mm512_set1_epi8(0x0F);
+        const __m512i b8   = _mm512_set1_epi8(8);
+        const __m512i shuf = _mm512_broadcast_i32x4(_mm_setr_epi8(0,2,1,3, 4,6,5,7, 8,10,9,11, 12,14,13,15));
+        __m512 acc[BC];
+        const float* xp[BC];
+        #pragma GCC unroll 8
+        for (int t = 0; t < BC; ++t) { acc[t] = _mm512_setzero_ps(); xp[t] = x_b[t]; }
+        int nb128 = K >> 7;
+        for (int b = 0; b < nb128; ++b) {
+            if (b + 2 < nb128) _mm_prefetch((const char*)(rq + ((size_t)(b + 2) << 4)), _MM_HINT_T0);
+            __m512i raw = _mm512_loadu_si512((const __m512i*)(rq + ((size_t)b << 4)));
+            __m512i lo  = _mm512_shuffle_epi8(_mm512_sub_epi8(_mm512_and_si512(raw, m0f), b8), shuf);
+            __m512i hi  = _mm512_shuffle_epi8(_mm512_sub_epi8(_mm512_and_si512(_mm512_srli_epi16(raw, 4), m0f), b8), shuf);
+            __m512i v0  = _mm512_unpacklo_epi16(lo, hi);
+            __m512i v1  = _mm512_unpackhi_epi16(lo, hi);
+            __m512 vsc  = _mm512_set1_ps(_cvtsh_ss(rs[b]));
+            __m512 w0   = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v0, 0))), vsc);
+            __m512 w1   = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v1, 0))), vsc);
+            __m512 w2   = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v0, 1))), vsc);
+            __m512 w3   = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v1, 1))), vsc);
+            __m512 w4   = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v0, 2))), vsc);
+            __m512 w5   = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v1, 2))), vsc);
+            __m512 w6   = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v0, 3))), vsc);
+            __m512 w7   = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(v1, 3))), vsc);
+            size_t xo = (size_t)b << 7;
+            #pragma GCC unroll 8
+            for (int t = 0; t < BC; ++t) {
+                const float* xb = xp[t] + xo;
+                __m512 a = acc[t];
+                a = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xb +   0), a);
+                a = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xb +  16), a);
+                a = _mm512_fmadd_ps(w2, _mm512_loadu_ps(xb +  32), a);
+                a = _mm512_fmadd_ps(w3, _mm512_loadu_ps(xb +  48), a);
+                a = _mm512_fmadd_ps(w4, _mm512_loadu_ps(xb +  64), a);
+                a = _mm512_fmadd_ps(w5, _mm512_loadu_ps(xb +  80), a);
+                a = _mm512_fmadd_ps(w6, _mm512_loadu_ps(xb +  96), a);
+                a = _mm512_fmadd_ps(w7, _mm512_loadu_ps(xb + 112), a);
+                acc[t] = a;
+            }
+        }
+        #pragma GCC unroll 8
+        for (int t = 0; t < BC; ++t) out_v[t] = _mm512_reduce_add_ps(acc[t]);
+    }
+
+    static inline void s4_single_dot_batch_fp32_avx512(const uint32_t* rq, const uint16_t* rs,
+                                                       const float* const* x_b, int B, int K, float* out_v) {
+        switch (B) {
+            case 1: s4_single_dot_batch_fp32_avx512_t<1>(rq, rs, x_b, K, out_v); break;
+            case 2: s4_single_dot_batch_fp32_avx512_t<2>(rq, rs, x_b, K, out_v); break;
+            case 3: s4_single_dot_batch_fp32_avx512_t<3>(rq, rs, x_b, K, out_v); break;
+            case 4: s4_single_dot_batch_fp32_avx512_t<4>(rq, rs, x_b, K, out_v); break;
+            case 5: s4_single_dot_batch_fp32_avx512_t<5>(rq, rs, x_b, K, out_v); break;
+            case 6: s4_single_dot_batch_fp32_avx512_t<6>(rq, rs, x_b, K, out_v); break;
+            case 7: s4_single_dot_batch_fp32_avx512_t<7>(rq, rs, x_b, K, out_v); break;
+            default: s4_single_dot_batch_fp32_avx512_t<8>(rq, rs, x_b, K, out_v); break;
+        }
+    }
+
+    static inline void s4_single_dot_batch_fp32_avx2(const uint32_t* __restrict__ rq, const uint16_t* __restrict__ rs,
+                                                     const float* const* __restrict__ x_b, int B, int K, float* __restrict__ out_v) {
+        const __m256i vsh   = _mm256_setr_epi32(0, 16, 4, 20, 8, 24, 12, 28);
+        const __m256i vmask = _mm256_set1_epi32(15);
+        const __m256i vbias = _mm256_set1_epi32(8);
+        __m256 acc[8];
+        for (int t = 0; t < B; ++t) acc[t] = _mm256_setzero_ps();
+        int nb128 = K >> 7;
+        for (int b = 0; b < nb128; ++b) {
+            const uint32_t* bq = rq + ((size_t)b << 4);
+            __m256 vsc = _mm256_set1_ps(fp16_to_f32(rs[b]));
+            size_t xo = (size_t)b << 7;
+            for (int u = 0; u < 16; ++u) {
+                __m256i vw = _mm256_set1_epi32((int)bq[u]);
+                __m256i vq = _mm256_sub_epi32(_mm256_and_si256(_mm256_srlv_epi32(vw, vsh), vmask), vbias);
+                __m256  wf = _mm256_mul_ps(_mm256_cvtepi32_ps(vq), vsc);
+                size_t uo = xo + (size_t)u * 8ULL;
+                for (int t = 0; t < B; ++t)
+                    acc[t] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x_b[t] + uo), acc[t]);
+            }
+        }
+        for (int t = 0; t < B; ++t) out_v[t] = hsum256(acc[t]);
+    }
+
     template<int BC>
     __attribute__((target("avx512f,avx512bw,avx512dq,avx512vnni,f16c"), noinline))
     static void s2_single_dot_batch_avx512_t(const uint8_t* __restrict__ wq, const uint16_t* __restrict__ wsz,

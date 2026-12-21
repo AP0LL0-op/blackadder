@@ -119,7 +119,12 @@
         int kv_dim = C.max_kv_dim();
         int lin_vdim = std::max(1, C.lin_nv * C.lin_vd);
         int lin_c    = std::max(1, C.lin_nk * C.lin_kd * 2 + lin_vdim);
-        int aout_dim = std::max(q_dim, lin_vdim);
+        int m2_in_proj  = C.has_mamba2 ? std::max(1, C.mamba_in_proj_dim()) : 1;
+        int m2_conv_dim = C.has_mamba2 ? std::max(1, C.mamba_conv_dim()) : 1;
+        int m2_d_inner  = C.has_mamba2 ? std::max(1, C.mamba_d_inner) : 1;
+        int qkv_buf_dim = std::max(lin_c, m2_in_proj);
+        int qkv_act_dim = std::max(lin_c, m2_conv_dim);
+        int aout_dim = std::max({q_dim, lin_vdim, m2_d_inner});
 
         // Optional in-place Heat-Map GPU Hot-Neuron Promotion (swaps top K_HOT real heat-map neurons onto GPU before upload!)
         if (!C.is_moe) {
@@ -1130,10 +1135,24 @@
                    kv_on_host ? "Zero-Copy Host-Mapped PCIe · 0.00 GiB VRAM stolen from weights!" : "100% GPU VRAM Resident");
         }
         fflush(stdout);
-        uint64_t state_sz = C.has_deltanet ? ((uint64_t)C.n_lin_layers * C.lin_nv * 128ULL * 128ULL * 4ULL) : 256ULL;
-        uint64_t conv_sz  = C.has_deltanet ? ((uint64_t)C.n_lin_layers * lin_c * C.lin_conv * 4ULL) : 256ULL;
+        uint64_t state_sz = 256ULL;
+        uint64_t conv_sz  = 256ULL;
+        if (C.has_deltanet) {
+            state_sz = (uint64_t)C.n_lin_layers * C.lin_nv * 128ULL * 128ULL * 4ULL;
+            conv_sz  = (uint64_t)C.n_lin_layers * lin_c * C.lin_conv * 4ULL;
+        } else if (C.has_mamba2 && C.n_mamba2_layers > 0) {
+            state_sz = (uint64_t)C.n_mamba2_layers * (uint64_t)C.mamba_n_head *
+                       (uint64_t)C.mamba_head_dim * (uint64_t)C.mamba_d_state * 4ULL;
+            conv_sz  = (uint64_t)C.n_mamba2_layers * (uint64_t)m2_conv_dim * 4ULL * 4ULL;
+        }
         b_state      = make_buf(state_sz, S, DL);
         b_conv       = make_buf(conv_sz,  S, DL);
+        if (C.has_mamba2) {
+            begin_cmd();
+            vkCmdFillBuffer(cmd, b_state.buf, 0, b_state.size, 0);
+            vkCmdFillBuffer(cmd, b_conv.buf,  0, b_conv.size,  0);
+            submit_and_wait();
+        }
         if (!ngram_spec_enabled && std::getenv("OROCHI_NGRAM_SPEC") && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0)
             ngram_spec_enabled = true;
         bool all_mlps_gpu = (!dual_brain_active && !C.is_moe && !gpu_s2_active);
@@ -1155,13 +1174,13 @@
         b_k        = make_buf(kv_dim * 4, S, DL);
         b_v        = make_buf(kv_dim * 4, S, DL);
         b_qrot     = make_buf(q_dim * 4, S, DL);
-        b_qkv      = make_buf(lin_c * 4, S, DL);
-        b_qkv_act  = make_buf(lin_c * 4, S, DL);
+        b_qkv      = make_buf((size_t)qkv_buf_dim * 4ULL, S, DL);
+        b_qkv_act  = make_buf((size_t)qkv_act_dim * 4ULL, S, DL);
         b_z        = make_buf(lin_vdim * 4, S, DL);
         b_aout     = make_buf(aout_dim * 4, S, DL);
         b_attn_split = make_buf(std::max<size_t>(256, (size_t)C.num_attention_heads * (size_t)MAX_ATTN_SPLITS * ((size_t)C.max_head_dim() + 2ULL) * 4ULL), S, DL);
         b_sub      = make_buf(H * 4, S, DL);
-        b_gate     = make_buf(I * 4, S, DL);
+        b_gate     = make_buf(C.moe_non_gated ? 256ULL : ((size_t)I * 4ULL), S, DL);
         b_up       = make_buf(I * 4, S, DL);
         b_h        = make_buf(I * 4, S, DL);
         if (need_spec_save && (all_gpu_batch_active || C.is_moe) && C.has_deltanet && C.n_lin_layers > 0) { // [v1.2-mtp]
@@ -1191,7 +1210,7 @@
 
         int moe_tk = std::max(1, C.num_experts_per_tok);
         int moe_mi = std::max(1, C.moe_intermediate_size);
-        b_egate = make_buf(C.is_moe ? ((size_t)moe_tk * moe_mi * 4) : 256ULL, S, DL);
+        b_egate = make_buf((C.is_moe && !C.moe_non_gated) ? ((size_t)moe_tk * moe_mi * 4) : 256ULL, S, DL);
         b_eup   = make_buf(C.is_moe ? ((size_t)moe_tk * moe_mi * 4) : 256ULL, S, DL);
         b_eh    = make_buf(C.is_moe ? ((size_t)moe_tk * moe_mi * 4) : 256ULL, S, DL);
         b_eout  = make_buf(C.is_moe ? ((size_t)moe_tk * H * 4)      : 256ULL, S, DL);
@@ -1242,6 +1261,25 @@
         p_attn        = make_pipe_mem(attn_gqa_step_spv, attn_gqa_step_spv_len, {b_q, b_k, b_v, b_misc, b_qrot, b_kcache, b_vcache, b_aout, b_attn_split, b_idx_sel}, 96, true); // [v2.0-vision]
         p_conv1d      = make_pipe_mem(conv1d_silu_spv, conv1d_silu_spv_len, {b_qkv, b_misc, b_conv, b_qkv_act}, 12, false);
         p_deltanet    = make_pipe_mem(deltanet_off_spv, deltanet_off_spv_len, {b_state, b_qkv_act, b_z, b_xn, b_misc, b_aout}, 44, false);
+        if (C.has_mamba2 || C.use_relu2) {
+#if __has_include("../../shaders/mamba2_step.comp") && __has_include("../../shaders/mamba2_batch.comp") && __has_include("../../shaders/relu2_moe_ops.comp")
+            if (C.has_mamba2) {
+                p_mamba2_step = make_pipe_mem(mamba2_step_spv, mamba2_step_spv_len,
+                                              {b_state, b_conv, b_qkv, b_qkv_act, b_misc, b_aout}, 72, true);
+            }
+            if (C.use_relu2) {
+                p_relu2_sh = make_pipe_mem(relu2_moe_ops_spv, relu2_moe_ops_spv_len,
+                                           {b_up, b_misc, b_h, b_idx_sel}, 32, false);
+                if (C.is_moe) {
+                    p_relu2_e = make_pipe_mem(relu2_moe_ops_spv, relu2_moe_ops_spv_len,
+                                              {b_eup, b_misc, b_eh, b_idx_sel}, 32, false);
+                }
+            }
+#else
+            fprintf(stderr, "[OROCHI ERR] Nemotron-H Mamba-2/ReLU2 shaders not yet linked in this build!\n");
+            return false;
+#endif
+        }
         p_swiglu      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_gate, b_up, b_h}, 16, false);
         p_add_sub     = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_sub, b_sub, b_x}, 16, false);
         p_add_xn      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_xn, b_xn, b_x}, 16, false);
@@ -1261,12 +1299,12 @@
             b_k_b    = make_buf(batch_cap * kv_dim * 4, S, DL);
             b_v_b    = make_buf(batch_cap * kv_dim * 4, S, DL);
             b_qrot_b = make_buf(batch_cap * q_dim * 4, S, DL);
-            b_qkv_b  = make_buf(batch_cap * lin_c * 4, S, DL);
-            b_qkv_act_b = make_buf(batch_cap * lin_c * 4, S, DL);
+            b_qkv_b  = make_buf(batch_cap * (size_t)qkv_buf_dim * 4ULL, S, DL);
+            b_qkv_act_b = make_buf(batch_cap * (size_t)qkv_act_dim * 4ULL, S, DL);
             b_z_b    = make_buf(batch_cap * lin_vdim * 4, S, DL);
             b_aout_b = make_buf(batch_cap * aout_dim * 4, S, DL);
             b_sub_b  = make_buf(batch_cap * H * 4, S, DL);
-            b_gate_b = make_buf(batch_cap * max_hot_kh * 4, S, DL);
+            b_gate_b = make_buf(C.moe_non_gated ? 256ULL : (batch_cap * (size_t)max_hot_kh * 4ULL), S, DL);
             b_up_b   = make_buf(batch_cap * max_hot_kh * 4, S, DL);
             b_h_b    = make_buf(batch_cap * max_hot_kh * 4, S, DL);
 
@@ -1338,6 +1376,16 @@
             p_scale_xb      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_x_b, b_x_b, b_x_b}, 16, false);
             p_conv1d_b      = make_pipe_mem(conv1d_batch_spv, conv1d_batch_spv_len, {b_qkv_b, b_misc, b_conv, b_qkv_act_b}, 16, false);
             p_deltanet_b    = make_pipe_mem(deltanet_batch_spv, deltanet_batch_spv_len, {b_state, b_qkv_act_b, b_z_b, b_xn_b, b_misc, b_aout_b}, 56, false);
+#if __has_include("../../shaders/mamba2_step.comp") && __has_include("../../shaders/mamba2_batch.comp") && __has_include("../../shaders/relu2_moe_ops.comp")
+            if (C.has_mamba2) {
+                p_mamba2_batch = make_pipe_mem(mamba2_batch_spv, mamba2_batch_spv_len,
+                                               {b_state, b_conv, b_qkv_b, b_qkv_act_b, b_misc, b_aout_b}, 72, true);
+            }
+            if (C.use_relu2) {
+                p_relu2_sh_b = make_pipe_mem(relu2_moe_ops_spv, relu2_moe_ops_spv_len,
+                                             {b_up_b, b_misc, b_h_b, b_idx_sel}, 32, false);
+            }
+#endif
             p_attn_prefill  = make_pipe_mem(attn_gqa_prefill_spv, attn_gqa_prefill_spv_len, {b_q_b, b_k_b, b_v_b, b_misc, b_qrot_b, b_kcache, b_vcache, b_aout_b, b_idx_sel, b_mrope_pos}, 104, true); // [v2.0-vision]
             if (gpu_s2_active) {
                 VkBuf& s2_xn   = s2_use_fwht ? b_xn_rot   : b_xn;
@@ -1584,7 +1632,7 @@
                 const size_t max_hits = (size_t)moe_prefill_b * (size_t)moe_tk; // [v1.2-turbo]
                 const size_t cap_hits = max_hits + (size_t)moe_prefill_b; // tail padding guarantees dyn_off + range <= buf.size
                 b_moe_xin = make_buf(cap_hits * (size_t)H * 4ULL, S, DL);
-                b_moe_g   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
+                b_moe_g   = make_buf(C.moe_non_gated ? 256ULL : (cap_hits * (size_t)moe_mi * 4ULL), S, DL);
                 b_moe_u   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
                 b_moe_h   = make_buf(cap_hits * (size_t)moe_mi * 4ULL, S, DL);
                 b_moe_out = make_buf(cap_hits * (size_t)H * 4ULL, S, DL);
@@ -1607,6 +1655,12 @@
                                                    {sb.size, sb.size, r_mi, r_xin}, 32, true);
                 }
                 p_eswiglu_m   = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_moe_g, b_moe_u, b_moe_h}, 16, false);
+#if __has_include("../../shaders/mamba2_step.comp") && __has_include("../../shaders/mamba2_batch.comp") && __has_include("../../shaders/relu2_moe_ops.comp")
+                if (C.use_relu2) {
+                    p_relu2_em = make_pipe_mem(relu2_moe_ops_spv, relu2_moe_ops_spv_len,
+                                               {b_moe_u, b_misc, b_moe_h, b_idx_sel}, 32, false);
+                }
+#endif
                 p_add_sub_dyn = make_pipe_dyn(vec_ops_spv, vec_ops_spv_len,
                                               {b_sub_b, b_sub_b, b_x_b}, {1, 0, 1},
                                               {r_h1, b_sub_b.size, r_h1}, 16, false);

@@ -3,7 +3,7 @@
         const auto& C = model.cfg;
         uint32_t swa_slots = 0u;
         for (int li = 0; li < C.num_hidden_layers && li < (int)kv_layer_max_slots.size(); ++li) {
-            if (!C.is_linear_layer(li) && C.is_sliding_layer(li)) {
+            if (C.has_kv_cache_layer(li) && C.is_sliding_layer(li)) {
                 swa_slots = (swa_slots == 0u)
                     ? kv_layer_max_slots[(size_t)li]
                     : std::min(swa_slots, kv_layer_max_slots[(size_t)li]);
@@ -59,6 +59,10 @@
 
         begin_cmd();
         if (pos == 0) {
+            if (C.has_mamba2) {
+                vkCmdFillBuffer(cmd, b_state.buf, 0, b_state.size, 0);
+                vkCmdFillBuffer(cmd, b_conv.buf,  0, b_conv.size,  0);
+            }
             if (C.has_ple) vkCmdFillBuffer(cmd, b_ple_conv.buf, 0, b_ple_conv.size, 0);
             if (C.has_sparse_indexer && b_idx_pool_acc.buf) vkCmdFillBuffer(cmd, b_idx_pool_acc.buf, 0, b_idx_pool_acc.size, 0);
             if (mtp_active && b_mtp_h_pending.buf) { // [v1.2-mtp]
@@ -135,11 +139,214 @@
         const float post_eps = (C.post_norm_eps > 0.0f) ? C.post_norm_eps : C.rms_norm_eps;
         uint32_t act_mode = C.use_gelu ? 4u : 0u;
         uint32_t lin_c = (uint32_t)(C.lin_nk * C.lin_kd * 2 + C.lin_nv * C.lin_vd);
+        struct Mamba2PC {
+            uint32_t mode, mamba_idx, n_head, head_dim, d_state, n_group, B, in_proj_stride, conv_dim, aout_stride;
+            uint32_t conv_w_off, conv_b_off, dt_bias_off, ssm_a_off, ssm_d_off, ssm_norm_off;
+            float rms_eps;
+            uint32_t flags;
+        };
+        struct Relu2PC {
+            uint32_t mode, N, top_k, bias_off, B, flags;
+            float scale, norm_eps;
+        };
+        const uint32_t nh_aout_str = (uint32_t)std::max({C.max_q_dim(), std::max(1, C.lin_nv * C.lin_vd), C.has_mamba2 ? C.mamba_d_inner : 1});
 
         bool xn_ready = false;
         bool pending_hc_moe_combine_1 = false; // [v1.2-turbo] overlap HC combine with next-layer PLE k/v projections
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             const auto& L = model.layers[li];
+
+            if (C.is_nemotron_h) {
+                // Single-sublayer Nemotron-H MoE block: pre-RMSNorm -> (Mamba-2 | NoPE GQA Attn | Non-Gated ReLU^2 MoE) -> residual
+                if (!xn_ready) {
+                    RmsFusedPC r1{0u, (uint32_t)H, 0u, L.in_ln_off, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
+                    dispatch(p_rmsnorm_f, &r1, sizeof(r1), 1);
+                    barrier();
+                }
+                xn_ready = false;
+                VecPC va{1, (uint32_t)H, 1.0f, 0};
+
+                if (C.is_mamba2_layer(li)) {
+                    emit_w(p_sl_qkv, p_s8_qkv, L.wqkv);
+                    barrier();
+                    Mamba2PC mpc{0u, (uint32_t)L.lin_idx, (uint32_t)C.mamba_n_head, (uint32_t)C.mamba_head_dim,
+                                 (uint32_t)C.mamba_d_state, (uint32_t)C.mamba_n_group, 1u,
+                                 (uint32_t)C.mamba_in_proj_dim(), (uint32_t)C.mamba_conv_dim(), nh_aout_str,
+                                 L.conv1d_off, L.in_a_off, L.dt_bias_off, L.alog_off, L.in_b_off, L.lin_norm_off,
+                                 C.rms_norm_eps, 0u};
+                    dispatch(p_mamba2_step, &mpc, sizeof(mpc), (mpc.conv_dim + 255u) / 256u);
+                    barrier();
+                    mpc.mode = 1u;
+                    dispatch(p_mamba2_step, &mpc, sizeof(mpc), mpc.n_head);
+                    barrier();
+                    mpc.mode = 2u;
+                    dispatch(p_mamba2_step, &mpc, sizeof(mpc), mpc.n_group);
+                    barrier();
+                    emit_w(p_sl_o, p_s8_o, L.wout);
+                    barrier();
+                    bool has_next_ln = (li + 1 < C.num_hidden_layers) || !skip_lm;
+                    if (has_next_ln) {
+                        uint32_t next_w = (li + 1 < C.num_hidden_layers) ? model.layers[li + 1].in_ln_off : model.final_norm_off;
+                        RmsFusedPC rn{1u, (uint32_t)H, 0u, next_w, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
+                        dispatch(p_rmsnorm_f, &rn, sizeof(rn), 1);
+                        xn_ready = true;
+                    } else {
+                        dispatch(p_add_sub, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
+                    }
+                    barrier();
+                    continue;
+                } else if (C.is_attn_only_layer(li)) {
+                    emit_w(p_sl_q, p_s8_q, L.wq);
+                    emit_w(p_sl_k, p_s8_k, L.wk);
+                    emit_w(p_sl_v, p_s8_v, L.wv);
+                    barrier();
+                    uint32_t lhd  = (uint32_t)(L.head_dim > 0 ? L.head_dim : C.head_dim);
+                    uint32_t lnkv = (uint32_t)(L.n_kv > 0 ? L.n_kv : C.num_key_value_heads);
+                    float l_asc   = (C.attn_scale_override > 0.0f) ? C.attn_scale_override : (1.0f / std::sqrt((float)lhd));
+                    uint32_t max_sp = MAX_ATTN_SPLITS;
+                    if (const char* es = std::getenv("OROCHI_ATTN_SPLITS")) max_sp = (uint32_t)std::max(1, std::min((int)MAX_ATTN_SPLITS, std::atoi(es)));
+                    uint32_t G = (uint32_t)C.num_attention_heads / std::max(1u, lnkv);
+                    uint32_t g_chunks = (lhd == 128u) ? ((G + 15u) >> 4u) : ((G + 7u) >> 3u);
+                    uint32_t base_wg = std::max(1u, lnkv * g_chunks);
+                    auto pick_splits_nh = [&](uint32_t t_len) -> uint32_t {
+                        if (t_len < 32u || max_sp <= 1u) return 1u;
+                        uint32_t sp = (t_len >= 8192u) ? 64u : ((t_len >= 2048u) ? 32u : std::max(1u, (64u + base_wg - 1u) / base_wg));
+                        sp = std::min(sp, max_sp);
+                        sp = std::min(sp, std::max(1u, t_len / 8u));
+                        uint32_t p2 = 1u; while ((p2 << 1u) <= sp) p2 <<= 1u;
+                        return p2;
+                    };
+                    uint32_t n_splits = pick_splits_nh((uint32_t)pos + 1u);
+                    AttnPC apc{0u, kv_layer_base_u32[li], (uint32_t)pos, kv_layer_max_slots[li],
+                               (uint32_t)C.num_attention_heads, lnkv, lhd, 0u, 0u,
+                               0u, 0u, 0u, 0u, 0u,
+                               C.rms_norm_eps, C.rope_theta, l_asc, n_splits, 0u,
+                               kv_wslot, kv_hlen, kv_vault.hot_limit, 0u, 0};
+                    dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads + lnkv);
+                    if (kv_vault.has_vault_pages() && kv_vault.layer_to_vault[li] >= 0) {
+                        uint32_t rlen = kv_vault_recall_for_layer(li, (uint32_t)C.num_attention_heads, lhd, kv_do_refresh);
+                        apc.recall_len = rlen;
+                        kv_step_rlen = rlen;
+                        n_splits = pick_splits_nh(apc.hot_len + rlen);
+                        apc.n_splits = n_splits;
+                    } else {
+                        barrier();
+                    }
+                    apc.ph = 1u;
+                    dispatch2d(p_attn, &apc, sizeof(apc), lnkv * g_chunks, n_splits);
+                    if (n_splits > 1u) {
+                        barrier();
+                        apc.ph = 2u;
+                        dispatch(p_attn, &apc, sizeof(apc), (uint32_t)C.num_attention_heads);
+                    }
+                    barrier();
+                    emit_w(p_sl_o, p_s8_o, L.wo);
+                    barrier();
+                    bool has_next_ln = (li + 1 < C.num_hidden_layers) || !skip_lm;
+                    if (has_next_ln) {
+                        uint32_t next_w = (li + 1 < C.num_hidden_layers) ? model.layers[li + 1].in_ln_off : model.final_norm_off;
+                        RmsFusedPC rn{1u, (uint32_t)H, 0u, next_w, C.rms_norm_eps, C.rms_norm_eps, 1.0f, opw};
+                        dispatch(p_rmsnorm_f, &rn, sizeof(rn), 1);
+                        xn_ready = true;
+                    } else {
+                        dispatch(p_add_sub, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
+                    }
+                    barrier();
+                    continue;
+                } else {
+                    // Single-sublayer Non-Gated ReLU^2 MoE block ('E')
+                    struct RouterPC { uint32_t ro, so, H, ne; } rpc{L.router_off, L.sh_gate_off, (uint32_t)H, (uint32_t)C.num_experts};
+                    dispatch(p_router, &rpc, sizeof(rpc), ((uint32_t)C.num_experts + 4u) / 4u);
+                    transfer_barrier();
+                    VkBufferCopy c_xn{0, 0, (VkDeviceSize)H * 4};
+                    vkCmdCopyBuffer(cmd, b_xn.buf, b_rb.buf, 1, &c_xn);
+                    if (L.has_shared_expert) {
+                        const uint32_t SI_u = (uint32_t)C.shared_expert_intermediate_size;
+                        emit_w(p_sl_u, p_s8_u, L.wup);
+                        barrier();
+                        Relu2PC r2s{0u, SI_u, 0u, 0xFFFFFFFFu, 1u, 0u, 1.0f, 0.0f};
+                        dispatch(p_relu2_sh, &r2s, sizeof(r2s), (SI_u + 255u) / 256u);
+                        barrier();
+                        emit_w(p_sl_d, p_s8_d, L.wdown);
+                    }
+                    submit_and_wait();
+
+                    const float* rb_moe = (const float*)b_rb.mapped;
+                    const float* rlog = rb_moe + H;
+                    const int NE = C.num_experts, TK = C.num_experts_per_tok, MI = C.moe_intermediate_size;
+                    std::vector<std::pair<float, int>> sc_e(NE);
+                    std::vector<float> sig_raw(NE);
+                    const float* rbias = L.has_router_bias ? (model.misc_f32.data() + L.router_bias_off) : nullptr;
+                    for (int e = 0; e < NE; ++e) {
+                        float s = 1.0f / (1.0f + std::exp(-rlog[e]));
+                        sig_raw[e] = s;
+                        sc_e[e] = {s + (rbias ? rbias[e] : 0.0f), e};
+                    }
+                    std::partial_sort(sc_e.begin(), sc_e.begin() + TK, sc_e.end(), [](const auto& a, const auto& b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                    });
+                    double top_sum = 0.0;
+                    for (int k = 0; k < TK; ++k) top_sum += (double)sig_raw[sc_e[k].second];
+                    const double denom = std::max(6.103515625e-5, top_sum);
+                    std::vector<std::pair<int, float>> gpu_hits, cpu_misses;
+                    for (int k = 0; k < TK; ++k) {
+                        int e = sc_e[k].second;
+                        float raw_w = sig_raw[e];
+                        float wt = (C.norm_topk_prob ? (float)((double)raw_w / denom) : raw_w) * C.routed_scaling_factor;
+                        exp_hits[li][e]++;
+                        int sl = exp_slot[li][e];
+                        if (sl >= 0) { gpu_hits.push_back({sl, wt}); moe_gpu_hits_total++; }
+                        else         { cpu_misses.push_back({-sl - 1, wt}); moe_cpu_misses_total++; }
+                    }
+                    if (!cpu_misses.empty()) std::memcpy(cpu_x.data(), rb_moe, (size_t)H * 4);
+
+                    begin_cmd();
+                    if (!gpu_hits.empty()) {
+                        const VkPipe& peu = p_sl_eu[L.gpu_exp_slab];
+                        const VkPipe& ped = p_sl_ed[L.gpu_exp_slab];
+                        for (size_t k = 0; k < gpu_hits.size(); ++k) {
+                            uint64_t eb = L.gpu_exp_off + (uint64_t)gpu_hits[k].first * model.exp_one_bytes;
+                            GemvS4PC pu{(uint32_t)((eb + model.exp_off_uq) >> 4), (uint32_t)((eb + model.exp_off_us) >> 2),
+                                        0u, (uint32_t)(k * MI), (uint32_t)MI, (uint32_t)H, 0u, 1.0f};
+                            dispatch(peu, &pu, sizeof(pu), ((uint32_t)MI + 7u) / 8u);
+                        }
+                        barrier();
+                        const uint32_t n_eh = (uint32_t)(gpu_hits.size() * (size_t)MI);
+                        Relu2PC r2e{0u, n_eh, 0u, 0xFFFFFFFFu, 1u, 0u, 1.0f, 0.0f};
+                        dispatch(p_relu2_e, &r2e, sizeof(r2e), (n_eh + 255u) / 256u);
+                        barrier();
+                        for (size_t k = 0; k < gpu_hits.size(); ++k) {
+                            uint64_t eb = L.gpu_exp_off + (uint64_t)gpu_hits[k].first * model.exp_one_bytes;
+                            GemvS4PC pd{(uint32_t)((eb + model.exp_off_dq) >> 4), (uint32_t)((eb + model.exp_off_ds) >> 2),
+                                        (uint32_t)((k * MI) >> 2), (uint32_t)(k * H), (uint32_t)H, (uint32_t)MI, 0u, gpu_hits[k].second};
+                            dispatch(ped, &pd, sizeof(pd), ((uint32_t)H + 7u) / 8u);
+                        }
+                        barrier();
+                        VecPC ver{3u, (uint32_t)H, 1.0f, (uint32_t)gpu_hits.size()};
+                        dispatch(p_ered, &ver, sizeof(ver), ((uint32_t)H + 255u) / 256u);
+                        barrier();
+                    }
+                    if (L.has_shared_expert) {
+                        VecPC vsh{1u, (uint32_t)H, 1.0f, 0u};
+                        dispatch(p_add_sub, &vsh, sizeof(vsh), ((uint32_t)H + 255u) / 256u);
+                    }
+                    if (cpu_misses.empty()) {
+                        barrier();
+                        continue;
+                    }
+                    ORO_VK_CHECK(vkEndCommandBuffer(cmd));
+                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+                    ORO_VK_CHECK(vkResetFences(dev, 1, &sync_fence));
+                    ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, sync_fence));
+                    run_cpu_moe_experts(L, cpu_x.data(), cpu_misses, cpu_sub.data());
+                    ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
+                    begin_cmd();
+                    std::memcpy(io, cpu_sub.data(), (size_t)H * 4);
+                    dispatch(p_add_io, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
+                    barrier();
+                    continue;
+                }
+            }
 
             if (C.has_ple && L.has_ple) {
                 emit_w(p_ple_k, p_s8_ple_k, L.ple_key);
