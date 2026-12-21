@@ -2182,9 +2182,22 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
     uint64_t next_job_id = 1;
 
     std::vector<std::pair<std::string, std::string>> cached_msgs;
+    std::vector<ChatMessage> cached_rich_msgs;
+    std::string cached_tools_raw;
+    std::string cached_tool_choice_raw;
     std::vector<int> cached_tok_ids;
     bool cached_think = false;
     int cached_rs = -1;
+
+    auto clear_prompt_cache = [&]() {
+        cached_msgs.clear();
+        cached_rich_msgs.clear();
+        cached_tools_raw.clear();
+        cached_tool_choice_raw.clear();
+        cached_tok_ids.clear();
+        cached_think = false;
+        cached_rs = -1;
+    };
 
     auto refresh_health_locked = [&]() {
         HealthSnapshot hs;
@@ -2281,6 +2294,34 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         return tok.encode(chat);
     };
 
+    auto build_rich_prompt_ids_locked = [&](const std::vector<ChatMessage>& rmsgs,
+                                            const std::vector<ToolDef>& tools,
+                                            const ToolChoiceSpec& tc,
+                                            const std::string& t_raw,
+                                            const std::string& tc_raw,
+                                            bool think, int rs) -> std::vector<int> {
+        DenseVulkanEngine& eng = *eng_ptr;
+        const BpeTokenizer& tok = *tok_ptr;
+        if (!cached_rich_msgs.empty() &&
+            cached_tools_raw == t_raw && cached_tool_choice_raw == tc_raw &&
+            cached_think == think && cached_rs == rs &&
+            !cached_tok_ids.empty() && cached_tok_ids.size() == eng.kv_tok_ids.size() &&
+            chat_messages_match_for_cache(rmsgs, cached_rich_msgs)) {
+            int eos_id = is_muse_template(tok) ? tok.token_to_id("<|eot|>") : tok.token_to_id("<|im_end|>");
+            bool prev_ended_eos = (eos_id >= 0 && cached_tok_ids.back() == eos_id);
+            std::string sfx;
+            if (format_chat_suffix_ex(tok, eng.model.cfg, rmsgs, cached_rich_msgs.size(),
+                                      tools, tc, think, rs, prev_ended_eos, sfx)) {
+                std::vector<int> out = cached_tok_ids;
+                std::vector<int> s_ids = tok.encode(sfx);
+                out.insert(out.end(), s_ids.begin(), s_ids.end());
+                return out;
+            }
+        }
+        std::string chat_txt = format_chat_msgs_ex(tok, eng.model.cfg, rmsgs, tools, tc, think, rs);
+        return tok.encode(chat_txt);
+    };
+
     auto load_model_pair = [&](const fs::path& target_canon, const std::vector<std::string>& next_lora_specs,
                                std::unique_ptr<DenseVulkanEngine>& out_eng,
                                std::unique_ptr<BpeTokenizer>& out_tok, std::string& out_err) -> bool {
@@ -2336,10 +2377,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         bool ok = false;
         {
             std::lock_guard<std::mutex> glk(gpu_mu);
-            cached_msgs.clear();
-            cached_tok_ids.clear();
-            cached_rs = -1;
-            cached_think = false;
+            clear_prompt_cache();
 
             if (eng_ptr) {
                 teardown_vulkan_engine(*eng_ptr);
@@ -2971,9 +3009,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             bg.cancel_req.store(true);
             if (bg_worker.joinable()) bg_worker.join();
             std::lock_guard<std::mutex> glk(gpu_mu);
-            cached_msgs.clear();
-            cached_tok_ids.clear();
-            cached_rs = -1;
+            clear_prompt_cache();
             if (eng_ptr) eng_ptr->reset();
             {
                 std::lock_guard<std::mutex> lk(bg.state_mu);
@@ -3223,7 +3259,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (do_probe && !bg.cancel_req.load()) eng.maybe_recycle_from_probe();
                 if (bg.cancel_req.load()) {
                     eng.reset();
-                    cached_msgs.clear(); cached_tok_ids.clear();
+                    clear_prompt_cache();
                     std::lock_guard<std::mutex> lk(bg.state_mu);
                     bg.phase = "stopped"; return;
                 }
@@ -3333,15 +3369,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         bg.sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
                     }
                     if (!bg.cancel_req.load() && !final_gen.empty() && !has_mm) {
+                        clear_prompt_cache();
                         cached_msgs = msgs;
                         cached_msgs.push_back({"assistant", final_gen});
                         cached_tok_ids = eng.kv_tok_ids;
                         cached_think = think;
                         cached_rs = rs;
                     } else {
-                        cached_msgs.clear();
-                        cached_tok_ids.clear();
-                        cached_rs = -1;
+                        clear_prompt_cache();
                     }
                 }
                 update_bg_engine_telemetry(eng);
@@ -3411,7 +3446,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (cfg.has_default_think &&
                     !cf_find_top_level_key(body, "think", dummy_vp) &&
                     !cf_find_top_level_key(body, "enable_thinking", dummy_vp) &&
-                    !cf_find_top_level_key(body, "reasoning_strength", dummy_vp)) {
+                    !cf_find_top_level_key(body, "reasoning_strength", dummy_vp) &&
+                    !cf_find_top_level_key(body, "reasoning_effort", dummy_vp)) {
                     think = cfg.default_think;
                 }
             }
@@ -3520,8 +3556,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             } else if (is_raw_mode) {
                 ids = tok.encode(raw_prompt);
             } else if (uses_rich_tools) {
-                std::string chat_txt = format_chat_msgs_ex(tok, eng.model.cfg, rich_msgs, parsed_tools, parsed_tool_choice, think, rs);
-                ids = tok.encode(chat_txt);
+                ids = build_rich_prompt_ids_locked(rich_msgs, parsed_tools, parsed_tool_choice,
+                                                   tools_raw, tool_choice_raw, think, rs);
             } else {
                 ids = build_prompt_ids_locked(msgs, think, rs);
             }
@@ -3551,7 +3587,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                                                           &mm_plan_oai.embd_slot[i], &mm_plan_oai.mrope[i], bs, (int)i, true);
                         i += (size_t)bs;
                     }
-                    if (cancelled) { eng.reset(); cached_msgs.clear(); cached_tok_ids.clear(); cached_rs = -1; }
+                    if (cancelled) { eng.reset(); clear_prompt_cache(); }
                     return;
                 }
                 size_t pf_new = (tok_ids.size() > start_pos + 1) ? (tok_ids.size() - 1 - start_pos) : 0;
@@ -3608,7 +3644,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     printf("[OROCHI CANCEL] Client disconnected mid-prefill — releasing GPU cleanly!\n");
                     fflush(stdout);
                     eng.reset();
-                    cached_msgs.clear(); cached_tok_ids.clear(); cached_rs = -1;
+                    clear_prompt_cache();
                     return;
                 }
                 if (do_probe) eng.maybe_recycle_from_probe();
@@ -3647,6 +3683,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 int streamed_tc_count = 0;
                 bool streamed_any_delta = false;
                 std::string final_raw;
+                ChatMessage streamed_asst{"assistant", "", "", "", "", {}};
 
                 auto make_oai_sse_tail = [&]() -> std::string {
                     double dt = std::max(1e-4, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -3660,6 +3697,11 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 auto send_split_delta = [&](const std::string& d_reason, const std::string& d_cont,
                                             const std::vector<ToolCall>& d_calls) -> bool {
                     if (d_reason.empty() && d_cont.empty() && d_calls.empty()) return true;
+                    if (uses_rich_tools) {
+                        streamed_asst.reasoning_content += d_reason;
+                        streamed_asst.content += d_cont;
+                        for (const auto& tc : d_calls) streamed_asst.tool_calls.push_back(tc);
+                    }
                     double dt = std::max(1e-4, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                     if (is_oll_chat) {
                         std::string line = "{\"model\":\"" + json_escape(resp_model) + "\",\"created_at\":\"" + created_at +
@@ -3857,11 +3899,19 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     send_all(cli, fin_s.data(), fin_s.size());
                 }
                 oro_close_sock(cli);
-                if (alive && !is_raw_mode && !uses_rich_tools && !final_raw.empty() && !has_mm_oai) { // [v2.0-vision + v2.2-agent-tools]
-                    cached_msgs = msgs; cached_msgs.push_back({"assistant", final_raw});
+                if (alive && !is_raw_mode && !hit_length && !stop_flt.hit && !final_raw.empty() && !has_mm_oai) { // [v2.0-vision + v2.2-agent-tools]
+                    clear_prompt_cache();
+                    if (uses_rich_tools) {
+                        cached_rich_msgs = rich_msgs;
+                        cached_rich_msgs.push_back(std::move(streamed_asst));
+                        cached_tools_raw = tools_raw;
+                        cached_tool_choice_raw = tool_choice_raw;
+                    } else {
+                        cached_msgs = msgs; cached_msgs.push_back({"assistant", final_raw});
+                    }
                     cached_tok_ids = eng.kv_tok_ids; cached_think = think; cached_rs = rs;
                 } else {
-                    cached_msgs.clear(); cached_tok_ids.clear(); cached_rs = -1;
+                    clear_prompt_cache();
                 }
                 update_bg_engine_telemetry(eng);
                 eng.promote_hot_experts(2);
@@ -4017,11 +4067,24 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                        ",\"finish_reason\":\"" + freason + "\"}]" + meta;
             }
             reply_http(200, resp);
-            if (!is_raw_mode && !uses_rich_tools && !raw_acc.empty() && !has_mm_oai) { // [v2.0-vision + v2.2-agent-tools]
-                cached_msgs = msgs; cached_msgs.push_back({"assistant", raw_acc});
+            if (!is_raw_mode && !hit_length && !stop_flt.hit && !raw_acc.empty() && !has_mm_oai) { // [v2.0-vision + v2.2-agent-tools]
+                clear_prompt_cache();
+                if (uses_rich_tools) {
+                    ChatMessage asst_m;
+                    asst_m.role = "assistant";
+                    asst_m.content = parsed_out.content;
+                    asst_m.reasoning_content = parsed_out.reasoning;
+                    asst_m.tool_calls = parsed_out.tool_calls;
+                    cached_rich_msgs = rich_msgs;
+                    cached_rich_msgs.push_back(std::move(asst_m));
+                    cached_tools_raw = tools_raw;
+                    cached_tool_choice_raw = tool_choice_raw;
+                } else {
+                    cached_msgs = msgs; cached_msgs.push_back({"assistant", raw_acc});
+                }
                 cached_tok_ids = eng.kv_tok_ids; cached_think = think; cached_rs = rs;
             } else {
-                cached_msgs.clear(); cached_tok_ids.clear(); cached_rs = -1;
+                clear_prompt_cache();
             }
             update_bg_engine_telemetry(eng);
             eng.promote_hot_experts(2);

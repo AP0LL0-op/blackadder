@@ -780,12 +780,102 @@ static void test_streaming_and_sse_delta_tool_calls() {
     printf("[PASS] Suite 5: Streaming ChatStreamParser (1B..full) & SSE delta.tool_calls UTF-8 reassembly\n");
 }
 
+static void test_reasoning_effort_and_tool_replay_cache() {
+    // 1. OpenAI / OMP "reasoning_effort" mapping
+    struct EffortCase { const char* json; bool exp_think; int exp_rs; };
+    const EffortCase cases[] = {
+        { R"({"reasoning_effort":"none"})",    false, 0  },
+        { R"({"reasoning_effort":"off"})",     false, 0  },
+        { R"({"reasoning_effort":"minimal"})", true,  2  },
+        { R"({"reasoning_effort":"low"})",     true,  4  },
+        { R"({"reasoning_effort":"medium"})",  true,  6  },
+        { R"({"reasoning_effort":"HIGH"})",    true,  8  },
+        { R"({"reasoning_effort":"xhigh"})",   true,  10 },
+        { R"({"reasoning_effort":"max"})",     true,  10 },
+        // Explicit reasoning_strength overrides reasoning_effort
+        { R"({"reasoning_effort":"minimal","reasoning_strength":9})", true, 9 },
+        { R"({"reasoning_effort":"high","reasoning_strength":"off"})", false, 0 },
+        // Explicit enable_thinking overrides reasoning_effort toggle
+        { R"({"reasoning_effort":"high","enable_thinking":false})", false, -1 },
+        { R"({"reasoning_effort":"none","enable_thinking":true})",  true,  -1 },
+        { R"({"reasoning_effort":"low","enable_thinking":true})",   true,  4  },
+        // Missing / unknown falls back cleanly
+        { R"({"model":"heretic-q8"})",         false, -1 },
+        { R"({"reasoning_effort":"bogus"})",   false, -1 },
+    };
+    for (const auto& c : cases) {
+        bool th = false; int rs = -1;
+        parse_reasoning_params(c.json, th, rs);
+        assert(th == c.exp_think);
+        assert(rs == c.exp_rs);
+    }
+
+    // 2. Multi-turn rich tool-call prefix cache matching (exact + stripped reasoning_content + mismatch rejection)
+    std::vector<ChatMessage> cached = {
+        {"system", "You are a defensive auditor.", "", "", "", {}},
+        {"user", "Inspect files.", "", "", "", {}},
+        {"assistant", "Auditing now.", "Need to read 2 files.", "", "", {
+            {"call_1", "read", "{\"path\":\"a.py\"}"},
+            {"call_2", "grep", "{\"pattern\":\"foo\",\"path\":\"b.py\"}"}
+        }},
+    };
+    std::vector<ChatMessage> req_same = cached;
+    req_same.push_back({"tool", "file a", "", "", "call_1", {}});
+    req_same.push_back({"tool", "match b", "", "", "call_2", {}});
+    assert(chat_messages_match_for_cache(req_same, cached));
+
+    // Client stripped reasoning_content on replay -> MUST still match cached KV prefix!
+    std::vector<ChatMessage> req_stripped_rc = req_same;
+    req_stripped_rc[2].reasoning_content.clear();
+    assert(chat_messages_match_for_cache(req_stripped_rc, cached));
+
+    // Client mutated assistant tool arguments -> MUST NOT match!
+    std::vector<ChatMessage> req_mut_args = req_same;
+    req_mut_args[2].tool_calls[0].arguments = "{\"path\":\"OTHER.py\"}";
+    assert(!chat_messages_match_for_cache(req_mut_args, cached));
+
+    // Client injected bogus reasoning_content when cached had none -> MUST NOT match!
+    std::vector<ChatMessage> cached_no_rc = cached;
+    cached_no_rc[2].reasoning_content.clear();
+    assert(!chat_messages_match_for_cache(req_same, cached_no_rc));
+
+    // 3. format_chat_suffix_ex for Muse (resolves tool_call_id -> name across cache boundary!)
+    auto tools = parse_tools_array(sample_tools_json());
+    BpeTokenizer muse = make_synth_muse_tok();
+    ModelConfig Cm; Cm.model_type = "llama";
+    std::string sfx_m;
+    assert(format_chat_suffix_ex(muse, Cm, req_same, cached.size(), tools, ToolChoiceSpec{ToolChoiceMode::Auto, ""}, true, 6, false, sfx_m));
+    assert(sfx_m.rfind("<|eot|><|start|>tool read<|message|><tool_output name=\"read\">\nfile a\n</tool_output><|eot|>", 0) == 0);
+    assert(sfx_m.find("<|start|>tool grep<|message|><tool_output name=\"grep\">\nmatch b\n</tool_output><|eot|><|start|>assistant") != std::string::npos);
+
+    // prev_ended_with_eos=true avoids duplicate <|eot|>
+    std::string sfx_m2;
+    assert(format_chat_suffix_ex(muse, Cm, req_same, cached.size(), tools, ToolChoiceSpec{ToolChoiceMode::Auto, ""}, true, 6, true, sfx_m2));
+    assert(sfx_m2.rfind("<|start|>tool read<|message|>", 0) == 0);
+
+    // 4. format_chat_suffix_ex for Qwen3 & Qwen4
+    BpeTokenizer q3 = make_synth_qwen_tok(false);
+    ModelConfig C3; C3.model_type = "qwen3"; C3.supports_thinking = true;
+    std::string sfx_q3;
+    assert(format_chat_suffix_ex(q3, C3, req_same, cached.size(), tools, ToolChoiceSpec{ToolChoiceMode::Auto, ""}, true, -1, false, sfx_q3));
+    assert(sfx_q3.rfind("<|im_end|>\n<|im_start|>user\n<tool_response>\nfile a\n</tool_response>\n<tool_response>\nmatch b\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n", 0) == 0);
+
+    BpeTokenizer q4 = make_synth_qwen_tok(true);
+    ModelConfig C4; C4.model_type = "qwen4exp"; C4.supports_thinking = true;
+    std::string sfx_q4;
+    assert(format_chat_suffix_ex(q4, C4, req_same, cached.size(), tools, ToolChoiceSpec{ToolChoiceMode::Auto, ""}, false, -1, true, sfx_q4));
+    assert(sfx_q4.rfind("\n<|im_start|>tool\nfile a\n<|im_end|>\n<|im_start|>tool\nmatch b\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", 0) == 0);
+
+    printf("[PASS] Suite 6: OpenAI reasoning_effort mapping & rich tool-call replay prefix-cache suffix\n");
+}
+
 int main() {
     test_muse_bpe_multidigit_and_regressions();
     test_request_parsing_and_tool_choice();
     test_muse_atem_formatting_and_parsing();
     test_qwen_formatting_and_parsing();
     test_streaming_and_sse_delta_tool_calls();
+    test_reasoning_effort_and_tool_replay_cache();
     printf("\nALL BLACKADDER v2.2 AGENT-TOOLS TESTS PASSED (ASan+UBSan clean)!\n");
     return 0;
 }
