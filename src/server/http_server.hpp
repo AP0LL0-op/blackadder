@@ -727,7 +727,8 @@ static inline HttpLoraItem inspect_lora_file(const fs::path& target_canon, const
         item.alpha = (float)idx.get_f("adapter.lora.alpha", (double)rep_rank);
         std::string al = to_lower_ascii(arch);
         if (al == "llama" || al == "qwen2" || al == "qwen3" || al == "qwen35" || al == "qwen35moe" ||
-            al == "qwen3moe" || al == "gemma2" || al == "gemma3" || al == "gemma4" || al == "mistral" || al == "llm") {
+            al == "qwen3moe" || al == "gemma2" || al == "gemma3" || al == "gemma4" || al == "mistral" || al == "llm" ||
+            al == "nemotron_h" || al == "nemotron_h_moe") {
             item.arch = "llm";
         } else if (!arch.empty()) {
             item.arch = al;
@@ -2211,7 +2212,9 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             hs.is_moe = eng_ptr->model.cfg.is_moe;
             hs.decision_model = eng_ptr->model.cfg.is_decision_model;
             hs.supports_muse_rs = is_muse_template(*tok_ptr);
-            hs.supports_thinking = eng_ptr->model.cfg.supports_thinking || hs.supports_muse_rs || (tok_ptr->token_to_id("<|turn>") >= 0);
+            hs.supports_thinking = eng_ptr->model.cfg.supports_thinking || hs.supports_muse_rs ||
+                                   is_nemotron_cascade_template(*tok_ptr, eng_ptr->model.cfg) ||
+                                   (tok_ptr->token_to_id("<|turn>") >= 0);
             hs.vision = eng_ptr->vision_active; // [v2.0-vision]
             hs.warm_cache = !current_canon.empty() && find_warm_cache(current_canon).warm;
             hs.vram_gib = eng_ptr->vram_used_gib;
