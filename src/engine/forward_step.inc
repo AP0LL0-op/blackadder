@@ -1,10 +1,25 @@
-// forward_step.inc — Single-token autoregressive decode step and KV prefix matching
-    size_t match_prefix(const std::vector<int>& ids) const {
-        if (!kv_tok_ids.empty() && ids.size() > kv_tok_ids.size() &&
-            std::equal(kv_tok_ids.begin(), kv_tok_ids.end(), ids.begin())) {
-            return kv_tok_ids.size();
+// forward_step.inc — Single-token autoregressive decode step and SWA-safe LCP KV prefix matching
+    size_t match_prefix(const std::vector<int>& ids) {
+        const auto& C = model.cfg;
+        uint32_t swa_slots = 0u;
+        for (int li = 0; li < C.num_hidden_layers && li < (int)kv_layer_max_slots.size(); ++li) {
+            if (!C.is_linear_layer(li) && C.is_sliding_layer(li)) {
+                swa_slots = (swa_slots == 0u)
+                    ? kv_layer_max_slots[(size_t)li]
+                    : std::min(swa_slots, kv_layer_max_slots[(size_t)li]);
+            }
         }
-        return 0;
+        const size_t old_len = kv_tok_ids.size();
+        const size_t lcp = KvVault::compute_safe_prefix_reuse(
+            C, kv_tok_ids, ids, swa_slots, kv_vault.active, mtp_active);
+        if (lcp > 0u && lcp < old_len) {
+            kv_tok_ids.resize(lcp);
+            recent_toks.clear();
+            ngram_cooldown = 0;
+            ngram_zero_streak = 0;
+            mrope_pos_delta = 0;
+        }
+        return lcp;
     }
 
     int step(int tok_id, int pos, bool skip_lm = false) {

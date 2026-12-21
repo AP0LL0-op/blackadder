@@ -102,10 +102,10 @@ Computed by `KvVault::plan_context_vram(...)` and `KvVault::estimate_moe_hot_exp
 - **QSA / KV-Vault Safety**: QSA sparse pools index absolute KV positions (`p * 4`). `plan_context_vram` strictly forbids activating `kv_vault` on QSA models (even if `OROCHI_KV_VAULT=1` is set); at `>= 512K` or on 8 GiB GPUs, KV cleanly offloads to contiguous Zero-Copy host memory (`kv_on_host=true`) while preserving exact QSA pool indexing and Vulkan `maxStorageBufferRange` (`<= 3800 MiB`) / `uint32_t` bounds.
 - **64K Zero-Regression Guarantee**: `weight_budget` at 64K matches the baseline `14,848 MiB` (`14,656 MiB` at `15.30 GiB`) so existing `.cache` blobs hit with zero rebuild and zero throughput regression.
 
-### Muse-Glimmer-1.5-30B (Dense Hybrid: 39 SWA `win=2048` + 13 Global, `D=128`, `n_kv=2`, 4-bit S4)
+### Muse-Glimmer-1.5-30B (Dense Hybrid: 39 SWA `win=2048` / `4096`-slot rollback ring + 13 Global, `D=128`, `n_kv=2`, 4-bit S4)
 
 | Context (`max_ctx`) | SWA KV (39L) | Global KV (13L) | Total 4-bit S4 KV | 4-bit Weights + GPU LM | Est. Peak VRAM | Residency |
 |---:|---:|---:|---:|---:|---:|---|
-| **65,536 (64K)** | `22.6 MiB` | `234.0 MiB` | `256.6 MiB` (`0.25 GiB`) | `12.73 GiB` | `~13.02 GiB` | **52 / 52 layers 100% GPU** |
-| **131,072 (128K)** | `22.6 MiB` | `468.0 MiB` | `490.6 MiB` (`0.48 GiB`) | `12.73 GiB` | `~13.25 GiB` | **52 / 52 layers 100% GPU** |
-| **262,144 (256K)** | `22.6 MiB` | `936.0 MiB` | `958.6 MiB` (`0.94 GiB`) | `12.73 GiB` | `~13.72 GiB` | **52 / 52 layers 100% GPU** (`1.80 GiB` headroom) |
+| **65,536 (64K)** | `43.9 MiB` | `234.0 MiB` | `277.9 MiB` (`0.27 GiB`) | `12.73 GiB` | `~13.04 GiB` | **52 / 52 layers 100% GPU** |
+| **131,072 (128K)** | `43.9 MiB` | `468.0 MiB` | `511.9 MiB` (`0.50 GiB`) | `12.73 GiB` | `~13.27 GiB` | **52 / 52 layers 100% GPU** |
+| **262,144 (256K)** | `43.9 MiB` | `936.0 MiB` | `979.9 MiB` (`0.96 GiB`) | `12.73 GiB` | `~13.74 GiB` | **52 / 52 layers 100% GPU** (`1.78 GiB` headroom) |

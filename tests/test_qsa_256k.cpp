@@ -170,23 +170,25 @@ static void test_kv_layouts_and_overflow() {
         CHECK(expected_base == l256.total_u32);
     }
 
-    // 2. Muse-Glimmer-1.5-30B (39 SWA win=2048+64=2112 + 13 Global, D=128 -> s4_stride=18 u32)
+    // 2. Muse-Glimmer-1.5-30B (39 SWA win=2048+2048=4096 rollback ring + 13 Global, D=128 -> s4_stride=18 u32)
     {
         auto m64  = KvVault::build_kv_layer_layout(mg, 65536u, false, MAX_SSBO);
         auto m128 = KvVault::build_kv_layer_layout(mg, 131072u, false, MAX_SSBO);
         auto m256 = KvVault::build_kv_layer_layout(mg, 262144u, false, MAX_SSBO);
         CHECK(!m256.u32_overflow && !m256.ssbo_overflow);
 
-        const uint64_t swa_u32  = 39ULL * 2ULL * (2048ULL + KvVault::SWA_RING_PAD) * 18ULL;
+        const uint32_t swa_slots = KvVault::swa_ring_slots(2048u, 262144u);
+        CHECK(swa_slots == 4096u);
+        const uint64_t swa_u32  = 39ULL * 2ULL * (uint64_t)swa_slots * 18ULL;
         const uint64_t glob_64  = 13ULL * 2ULL * 65536ULL * 18ULL;
         const uint64_t glob_128 = 13ULL * 2ULL * 131072ULL * 18ULL;
         const uint64_t glob_256 = 13ULL * 2ULL * 262144ULL * 18ULL;
         CHECK(m64.total_u32  == swa_u32 + glob_64);
         CHECK(m128.total_u32 == swa_u32 + glob_128);
         CHECK(m256.total_u32 == swa_u32 + glob_256);
-        CHECK(m256.total_kv_bytes < 960ULL * 1048576ULL); // ~958.6 MiB (< 0.94 GiB!)
+        CHECK(m256.total_kv_bytes < 982ULL * 1048576ULL); // ~979.9 MiB (< 0.96 GiB!)
         for (int li = 0; li < mg.num_hidden_layers; ++li) {
-            uint32_t want = mg.is_sliding_layer(li) ? (2048u + KvVault::SWA_RING_PAD) : 262144u;
+            uint32_t want = mg.is_sliding_layer(li) ? swa_slots : 262144u;
             CHECK(m256.max_slots[(size_t)li] == want);
         }
     }
@@ -815,11 +817,157 @@ static void test_bouncer_compat() {
     std::printf("[PASS] Suite 4: Phoenix Bouncer drop-in compatibility shim\n");
 }
 
+// ---------------------------------------------------------------------------
+// Suite 5: SWA-Safe LCP KV Prefix Reuse & Ring-Buffer Rollback Boundary Proof
+// ---------------------------------------------------------------------------
+static void test_swa_safe_lcp_prefix_reuse() {
+    const ModelConfig mg = make_muse_glimmer_30b_cfg(); // 39 SWA (win=2048) + 13 Global
+    const ModelConfig q4 = make_qwen4_35b_cfg();        // DeltaNet + QSA + MTP (non-rewindable)
+    ModelConfig dense;
+    dense.model_type = "qwen3";
+    dense.hidden_size = 2560;
+    dense.num_hidden_layers = 36;
+    dense.num_attention_heads = 32;
+    dense.num_key_value_heads = 8;
+    dense.head_dim = 128;
+    dense.sliding_window = 0;
+
+    // 1. swa_ring_slots edge cases
+    CHECK(KvVault::swa_ring_slots(2048u, 65536u) == 4096u);
+    CHECK(KvVault::swa_ring_slots(2048u, 2048u)  == 2048u);
+    CHECK(KvVault::swa_ring_slots(2048u, 2080u)  == 2112u); // >= win + SWA_RING_PAD for B=64 prefill
+    CHECK(KvVault::swa_ring_slots(1024u, 65536u) == 3072u);
+    CHECK(KvVault::swa_ring_slots(0u,    65536u) == 65536u);
+
+    auto make_seq = [](size_t n, int salt = 1000) {
+        std::vector<int> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = salt + (int)i;
+        return v;
+    };
+
+    // 2. Exact full-prefix extension (lcp == old_len) works on ALL architectures
+    {
+        auto cached = make_seq(5000);
+        auto ext    = cached;
+        ext.push_back(99999);
+        CHECK(KvVault::compute_safe_prefix_reuse(mg,    cached, ext, 4096u, false, false) == 5000u);
+        CHECK(KvVault::compute_safe_prefix_reuse(q4,    cached, ext, 0u,    false, true)  == 5000u);
+        CHECK(KvVault::compute_safe_prefix_reuse(dense, cached, ext, 0u,    true,  false) == 5000u);
+    }
+
+    // 3. Pure global-attention model allows arbitrary partial LCP rollback
+    {
+        auto cached = make_seq(20000);
+        auto next   = cached;
+        next[5000]  = 777777;
+        CHECK(KvVault::compute_safe_prefix_reuse(dense, cached, next, 0u, false, false) == 5000u);
+        // Must NEVER allow partial rollback when KV-Vault is active
+        CHECK(KvVault::compute_safe_prefix_reuse(dense, cached, next, 0u, true,  false) == 0u);
+    }
+
+    // 4. Non-rewindable models (DeltaNet / PLE / QSA / MTP) forbid partial LCP rollback
+    {
+        auto cached = make_seq(6000);
+        auto next   = cached;
+        next[5990]  = 888888;
+        CHECK(KvVault::compute_safe_prefix_reuse(q4, cached, next, 0u, false, false) == 0u);
+        CHECK(KvVault::compute_safe_prefix_reuse(q4, cached, next, 0u, false, true)  == 0u);
+
+        ModelConfig ple_only = dense;
+        ple_only.has_ple = true;
+        CHECK(KvVault::compute_safe_prefix_reuse(ple_only, cached, next, 0u, false, false) == 0u);
+
+        ModelConfig qsa_only = dense;
+        qsa_only.has_sparse_indexer = true;
+        CHECK(KvVault::compute_safe_prefix_reuse(qsa_only, cached, next, 0u, false, false) == 0u);
+
+        CHECK(KvVault::compute_safe_prefix_reuse(dense, cached, next, 0u, false, true) == 0u);
+    }
+
+    // 5. Muse-Glimmer SWA (win=2048, swa_buf_slots=4096): unwrapped ring allows any rollback
+    {
+        auto cached = make_seq(4096);
+        auto next   = cached;
+        next[500]   = 123456;
+        CHECK(KvVault::compute_safe_prefix_reuse(mg, cached, next, 4096u, false, false) == 500u);
+    }
+
+    // 6. Muse-Glimmer SWA wrapped ring (old_len=20973, simulating live OMP Workload B!)
+    //    Prove exact boundary with a real physical ring-buffer simulation [0..4095]!
+    {
+        constexpr size_t OLD_LEN = 20973u;
+        constexpr uint32_t BUF   = 4096u;
+        constexpr uint32_t WIN   = 2048u;
+        auto cached = make_seq(OLD_LEN);
+
+        // Simulate physical SWA ring buffer after processing cached[0..OLD_LEN-1]
+        std::vector<int> ring(BUF, -1);
+        for (size_t pos = 0; pos < OLD_LEN; ++pos) ring[pos % BUF] = (int)pos;
+
+        // 6a. Exact boundary: rollback = 2048 == BUF - WIN -> MUST hit (lcp = 18925)
+        {
+            const size_t lcp = OLD_LEN - (BUF - WIN); // 18925
+            auto next = cached;
+            next[lcp] = 999001;
+            next.resize(lcp + 120u, 999002);
+            CHECK(KvVault::compute_safe_prefix_reuse(mg, cached, next, BUF, false, false) == lcp);
+
+            // Simulate batched prefill B=64 starting at lcp: Phase 0 writes [lcp..lcp+63],
+            // then Phase 1 attends for EVERY b in 0..63 over [pos_b + 1 - WIN .. pos_b].
+            // Every cached slot in [lcp + 1 - WIN .. lcp - 1] MUST still hold its exact original pos!
+            std::vector<int> ring_sim = ring;
+            for (size_t b = 0; b < 64u; ++b) ring_sim[(lcp + b) % BUF] = (int)(lcp + b);
+            for (size_t b = 0; b < 64u; ++b) {
+                size_t pos_b = lcp + b;
+                size_t t0 = pos_b + 1u - WIN;
+                for (size_t t = t0; t <= pos_b; ++t) {
+                    CHECK(ring_sim[t % BUF] == (int)t);
+                }
+            }
+        }
+
+        // 6b. 1 token past boundary: rollback = 2049 > BUF - WIN -> MUST safely return 0!
+        {
+            const size_t lcp = OLD_LEN - (BUF - WIN) - 1u; // 18924
+            auto next = cached;
+            next[lcp] = 999003;
+            CHECK(KvVault::compute_safe_prefix_reuse(mg, cached, next, BUF, false, false) == 0u);
+        }
+
+        // 6c. 2 tokens past boundary (rollback = 2050): prove slot (lcp+1-WIN)%BUF WAS overwritten!
+        {
+            const size_t lcp = OLD_LEN - (BUF - WIN) - 2u; // 18923
+            size_t oldest_needed = lcp + 1u - WIN;          // 16876
+            CHECK(ring[oldest_needed % BUF] == (int)(OLD_LEN - 1u)); // 20972 clobbered 16876!
+            auto next = cached;
+            next[lcp] = 999004;
+            CHECK(KvVault::compute_safe_prefix_reuse(mg, cached, next, BUF, false, false) == 0u);
+        }
+
+        // 6d. Small multi-turn tool-replay delta (e.g. 42 tokens at end of 20K prompt) -> exact hit!
+        {
+            const size_t lcp = OLD_LEN - 42u;
+            auto next = cached;
+            next[lcp] = 999005;
+            next.resize(OLD_LEN + 200u, 999006);
+            CHECK(KvVault::compute_safe_prefix_reuse(mg, cached, next, BUF, false, false) == lcp);
+        }
+
+        // 6e. Exact identical prompt (new_ids == cached): caps at old_len - 1 so final token is evaluated
+        {
+            CHECK(KvVault::compute_safe_prefix_reuse(mg, cached, cached, BUF, false, false) == OLD_LEN - 1u);
+        }
+    }
+
+    std::printf("[PASS] Suite 5: SWA-safe LCP KV prefix reuse & ring-buffer rollback boundary proof\n");
+}
+
 int main() {
     test_kv_layouts_and_overflow();
     test_qsa_256k_pools_and_radix();
     test_vram_budget_planner();
     test_bouncer_compat();
+    test_swa_safe_lcp_prefix_reuse();
     std::printf("[ALL PASS] test_qsa_256k: %d/%d assertions succeeded (ASan+UBSan clean)\n", g_checks, g_checks);
     return 0;
 }

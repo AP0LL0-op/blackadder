@@ -126,8 +126,69 @@ public:
         }
     }
 
-    static constexpr uint32_t SWA_RING_PAD = 64u; // matches DenseVulkanEngine::MAX_PREFILL_B (prevents B>1 prefill/spec overwrite)
+    static constexpr uint32_t SWA_RING_PAD = 64u;        // matches DenseVulkanEngine::MAX_PREFILL_B (prevents B>1 prefill/spec overwrite)
+    static constexpr uint32_t SWA_ROLLBACK_SLACK = 2048u; // extra ring capacity enabling bit-exact multi-turn LCP rollback on SWA models
     static constexpr uint32_t MAX_QSA_DISPATCH_X = 65535u; // Vulkan 1.2 guaranteed maxComputeWorkGroupCount[0]
+
+    // Separates physical SWA ring capacity (`max_slots`) from attention span (`sliding_window`):
+    // allocates `min(full_slots, sliding_window + SWA_ROLLBACK_SLACK)` (guaranteeing >= sliding_window + SWA_RING_PAD
+    // whenever full_slots > sliding_window so batched prefill B<=64 never overwrites live history).
+    static inline uint32_t swa_ring_slots(uint32_t sliding_window, uint32_t full_slots) {
+        if (sliding_window == 0u) return full_slots;
+        const uint32_t want = sliding_window + SWA_ROLLBACK_SLACK;
+        if (full_slots > 0u && full_slots < want) {
+            return (full_slots <= sliding_window)
+                ? full_slots
+                : std::max<uint32_t>(full_slots, sliding_window + SWA_RING_PAD);
+        }
+        return want;
+    }
+
+    // Computes bit-exact KV prefix reuse length (LCP) across both full-attention and SWA ring models.
+    // Returns reuse_len in [0, new_ids.size() - 1]:
+    //   - Exact full-prefix extension (`lcp == old_len`): always safe on every architecture.
+    //   - Partial LCP rollback (`0 < lcp < old_len`): allowed ONLY when:
+    //       1. No non-rewindable state exists (!has_deltanet && n_lin_layers==0 && !has_ple &&
+    //          !has_sparse_indexer && !kv_vault_active && !mtp_active), AND
+    //       2. For any SWA ring layer (`sliding_window > 0`), no ring slot in `[max(0, lcp+1-win) .. lcp-1]`
+    //          was overwritten by the discarded suffix `[lcp .. old_len-1]`:
+    //            `old_len <= swa_buf_slots || (swa_buf_slots > win && (old_len - lcp) <= (swa_buf_slots - win))`.
+    static inline size_t compute_safe_prefix_reuse(const ModelConfig& C,
+                                                   const std::vector<int>& cached_ids,
+                                                   const std::vector<int>& new_ids,
+                                                   uint32_t swa_buf_slots,
+                                                   bool kv_vault_active,
+                                                   bool mtp_active) {
+        if (cached_ids.empty() || new_ids.size() <= 1u) return 0u;
+        const size_t old_len = cached_ids.size();
+        const size_t max_lcp = std::min(old_len, new_ids.size() - 1u);
+        size_t lcp = 0u;
+        while (lcp < max_lcp && cached_ids[lcp] == new_ids[lcp]) ++lcp;
+        if (lcp == 0u) return 0u;
+
+        if (lcp == old_len) return old_len;
+
+        if (C.has_deltanet || C.n_lin_layers > 0 || C.has_ple ||
+            C.has_sparse_indexer || kv_vault_active || mtp_active) {
+            return 0u;
+        }
+
+        bool has_swa = false;
+        if (C.sliding_window > 0) {
+            for (int li = 0; li < C.num_hidden_layers; ++li) {
+                if (!C.is_linear_layer(li) && C.is_sliding_layer(li)) { has_swa = true; break; }
+            }
+        }
+        if (has_swa) {
+            const size_t win = (size_t)C.sliding_window;
+            const size_t buf = (size_t)swa_buf_slots;
+            if (buf == 0u) return 0u;
+            if (old_len > buf) {
+                if (buf <= win || (old_len - lcp) > (buf - win)) return 0u;
+            }
+        }
+        return lcp;
+    }
 
     struct KvLayerLayout {
         std::vector<uint32_t> base_u32;
@@ -154,7 +215,7 @@ public:
             uint32_t d = (uint32_t)std::max(64, C.layer_head_dim(li));
             uint32_t nkv = (uint32_t)std::max(1, C.layer_n_kv(li));
             uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
-                           ? ((uint32_t)C.sliding_window + SWA_RING_PAD)
+                           ? swa_ring_slots((uint32_t)C.sliding_window, full_slots)
                            : full_slots;
             uint64_t hs = (uint64_t)s4_head_stride(d);
             uint64_t layer_u32 = (uint64_t)nkv * (uint64_t)slots * hs;
@@ -400,7 +461,7 @@ public:
             uint32_t d = (uint32_t)C.layer_head_dim(li);
             uint32_t nkv = (uint32_t)C.layer_n_kv(li);
             uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
-                           ? ((uint32_t)C.sliding_window + SWA_RING_PAD)
+                           ? swa_ring_slots((uint32_t)C.sliding_window, hot_cap_slots)
                            : hot_cap_slots;
             tot_u32 += (uint64_t)nkv * (uint64_t)slots * (uint64_t)s4_head_stride(d);
         }
