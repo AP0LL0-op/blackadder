@@ -1,0 +1,121 @@
+#version 450
+
+// BLACKADDER v2.2 — Native Zero-ROCm Vulkan 1.2 Flux2 / MOSS VAE Asymmetric-Pad Stride-2 Conv2D Shader
+// Forced Wave32 (local_size_x = 128, % 32 == 0), <= 6 KiB LDS, ultra-low VGPRs, 0 spills.
+// Matches PyTorch AutoencoderKL Downsample: F.pad(x, (0, 1, 0, 1), mode="constant", value=0) + Conv2d(k=3, stride=2, pad=0).
+// Exact same 5-binding SSBO layout & VaePC push-constant layout as shaders/vae_conv2d.comp.
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer BufIn  { float in_f[];  };
+layout(std430, binding = 1) readonly buffer BufW   { float w_f[];   };
+layout(std430, binding = 2) readonly buffer BufB   { float b_f[];   };
+layout(std430, binding = 3) writeonly buffer BufOut { float out_f[]; };
+layout(std430, binding = 4) readonly buffer BufAux { float aux_f[]; };
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  C_in;
+    uint  C_out;
+    uint  H;       // input H
+    uint  W;       // input W
+    uint  w_off;   // float offset in w_f
+    uint  b_off;   // float offset in b_f
+    uint  aux_off; // unused (reserved for ABI parity with vae_conv2d.comp)
+    uint  flags;   // unused
+    float eps;     // unused
+    uint  H_out;   // output H = H / 2
+    uint  W_out;   // output W = W / 2
+} pc;
+
+// 4 input channels x 17x17 spatial tile (4,624 B) + 8x4x9 weights (1,152 B) = 5,776 B LDS
+shared float s_in[4][17][17];
+shared float s_wt[8][4][9];
+
+void main() {
+    if (pc.mode != 0u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint tx  = tid & 7u;         // 0..7 output x within 8x8 tile
+    uint ty  = (tid >> 3u) & 7u; // 0..7 output y within 8x8 tile
+    uint tz  = tid >> 6u;        // 0..1 -> 4 output channels each (total 8 OC/WG)
+
+    uint ox0     = gl_WorkGroupID.x * 8u;
+    uint oy0     = gl_WorkGroupID.y * 8u;
+    uint oc_wg   = gl_WorkGroupID.z * 8u;
+    uint oc_base = oc_wg + tz * 4u;
+
+    uint ix0     = ox0 * 2u;
+    uint iy0     = oy0 * 2u;
+    uint hw_in   = pc.H * pc.W;
+    uint hw_out  = pc.H_out * pc.W_out;
+    uint w_c_str = pc.C_in * 9u;
+
+    float acc[4];
+    for (uint o = 0u; o < 4u; ++o) {
+        uint oc = oc_base + o;
+        acc[o] = (oc < pc.C_out) ? b_f[pc.b_off + oc] : 0.0;
+    }
+
+    uint ic_tiles = (pc.C_in + 3u) >> 2u;
+    for (uint ict = 0u; ict < ic_tiles; ++ict) {
+        uint ic0 = ict << 2u;
+
+        // Cooperatively load 4 x 17 x 17 = 1156 input elements with asymmetric right/bottom zero-padding
+        for (uint idx = tid; idx < 1156u; idx += 128u) {
+            uint ic_l = idx / 289u;
+            uint rem  = idx - ic_l * 289u;
+            uint sy   = rem / 17u;
+            uint sx   = rem - sy * 17u;
+            uint iy   = iy0 + sy;
+            uint ix   = ix0 + sx;
+            uint ic   = ic0 + ic_l;
+            float val = 0.0;
+            if (ic < pc.C_in && iy < pc.H && ix < pc.W) {
+                val = in_f[ic * hw_in + iy * pc.W + ix];
+            }
+            s_in[ic_l][sy][sx] = val;
+        }
+
+        // Cooperatively load 8 x 4 x 9 = 288 weight elements
+        for (uint idx = tid; idx < 288u; idx += 128u) {
+            uint o_l  = idx / 36u;
+            uint rem  = idx - o_l * 36u;
+            uint ic_l = rem / 9u;
+            uint k    = rem - ic_l * 9u;
+            uint oc   = oc_wg + o_l;
+            uint ic   = ic0 + ic_l;
+            s_wt[o_l][ic_l][k] = (oc < pc.C_out && ic < pc.C_in)
+                ? w_f[pc.w_off + oc * w_c_str + ic * 9u + k] : 0.0;
+        }
+        barrier();
+
+        uint py = ty * 2u;
+        uint px = tx * 2u;
+        uint o0 = tz * 4u;
+        for (uint ic_l = 0u; ic_l < 4u; ++ic_l) {
+            for (uint ky = 0u; ky < 3u; ++ky) {
+                for (uint kx = 0u; kx < 3u; ++kx) {
+                    float iv = s_in[ic_l][py + ky][px + kx];
+                    uint k   = ky * 3u + kx;
+                    acc[0] = fma(iv, s_wt[o0 + 0u][ic_l][k], acc[0]);
+                    acc[1] = fma(iv, s_wt[o0 + 1u][ic_l][k], acc[1]);
+                    acc[2] = fma(iv, s_wt[o0 + 2u][ic_l][k], acc[2]);
+                    acc[3] = fma(iv, s_wt[o0 + 3u][ic_l][k], acc[3]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    uint ox = ox0 + tx;
+    uint oy = oy0 + ty;
+    if (oy < pc.H_out && ox < pc.W_out) {
+        uint op = oy * pc.W_out + ox;
+        for (uint o = 0u; o < 4u; ++o) {
+            uint oc = oc_base + o;
+            if (oc < pc.C_out) {
+                out_f[oc * hw_out + op] = acc[o];
+            }
+        }
+    }
+}

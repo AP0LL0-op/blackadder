@@ -10,7 +10,8 @@ SPVS := $(BUILD)/gemv_s4_off.spv $(BUILD)/gemv_s4_gu_act.spv $(BUILD)/gemv_s2_of
         $(BUILD)/deltanet_off.spv $(BUILD)/deltanet_batch.spv $(BUILD)/conv1d_batch.spv $(BUILD)/conv1d_silu.spv $(BUILD)/simhash_1b_gate.spv \
         $(BUILD)/hc_ops.spv $(BUILD)/ple_fuse.spv $(BUILD)/indexer_qsa.spv $(BUILD)/gemv_s8_off.spv $(BUILD)/gemm_s8_batch.spv $(BUILD)/gemm_s8_idp.spv $(BUILD)/mtp_ops.spv $(BUILD)/mtp_moe_allgpu.spv \
         $(BUILD)/audio_dit_ops.spv $(BUILD)/vae_conv1d.spv $(BUILD)/dit_ops.spv $(BUILD)/vae_conv2d.spv $(BUILD)/vit_ops.spv \
-        $(BUILD)/vae_qwen21.spv $(BUILD)/qwen21_dit_ops.spv # [v2.1-qwen-image]
+        $(BUILD)/vae_qwen21.spv $(BUILD)/qwen21_dit_ops.spv \
+        $(BUILD)/vae_flux2_down.spv $(BUILD)/flux3_dit_ops.spv # [v2.2-flux3]
 
 all: $(BUILD)/orochi
 
@@ -29,7 +30,7 @@ $(BUILD)/embedded_spv.hpp: $(SPVS)
 
 ENGINE_HDRS := $(wildcard src/engine/*.hpp src/engine/*.inc)
 SERVER_HDRS := $(wildcard src/server/*.hpp)
-CORE_HDRS   := src/chat_ui.hpp src/model_config.hpp src/lora_jit.hpp src/safetensors_jit.hpp src/gguf_jit.hpp src/gguf_iq_dequant.hpp src/bpe_tokenizer.hpp src/decision.hpp src/gemma4_draft.hpp src/vq4_lut.hpp src/vision_encoder.hpp src/third_party/stb_image.h src/vk_dense_engine.hpp src/vae_oobleck_1d.hpp src/dit_audio_engine.hpp src/vae_flux_2d.hpp src/dit_image_engine.hpp src/vae_qwen21.hpp src/dit_qwen21_engine.hpp $(ENGINE_HDRS) $(SERVER_HDRS) # [v2.1-qwen-image]
+CORE_HDRS   := src/chat_ui.hpp src/model_config.hpp src/lora_jit.hpp src/safetensors_jit.hpp src/gguf_jit.hpp src/gguf_iq_dequant.hpp src/bpe_tokenizer.hpp src/decision.hpp src/gemma4_draft.hpp src/vq4_lut.hpp src/vision_encoder.hpp src/third_party/stb_image.h src/vk_dense_engine.hpp src/vae_oobleck_1d.hpp src/dit_audio_engine.hpp src/vae_flux_2d.hpp src/dit_image_engine.hpp src/vae_qwen21.hpp src/dit_qwen21_engine.hpp src/vae_flux2_2d.hpp src/dit_flux3_engine.hpp $(ENGINE_HDRS) $(SERVER_HDRS) # [v2.2-flux3]
 
 $(BUILD)/orochi: src/main.cpp $(CORE_HDRS) $(BUILD)/embedded_spv.hpp
 	$(CXX) $(CXXFLAGS) -I$(BUILD) -Isrc src/main.cpp -o $@ $(LDFLAGS)
@@ -54,7 +55,15 @@ windows: $(BUILD)/orochi.exe
 verify:
 	python3 -u scripts/regression_gate.py http://127.0.0.1:8080
 
+test_flux3_dit: $(BUILD)/embedded_spv.hpp src/dit_flux3_engine.hpp src/vae_flux2_2d.hpp tests/test_flux3_dit.cpp
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -I$(BUILD) -Isrc tests/test_flux3_dit.cpp -o $(BUILD)/test_flux3_dit $(LDFLAGS)
+	./$(BUILD)/test_flux3_dit
+
+test_vae_flux2: $(BUILD)/embedded_spv.hpp src/vae_flux2_2d.hpp tests/test_vae_flux2.cpp
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -I$(BUILD) -Isrc tests/test_vae_flux2.cpp -o $(BUILD)/test_vae_flux2 $(LDFLAGS)
+	./$(BUILD)/test_vae_flux2
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify clean
+.PHONY: all windows verify test_flux3_dit test_vae_flux2 clean

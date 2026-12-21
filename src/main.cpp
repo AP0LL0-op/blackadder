@@ -21,6 +21,7 @@
 
 #include "server/http_server.hpp"
 #include "dit_audio_engine.hpp" // [v2.0-audio]
+#include "dit_flux3_engine.hpp" // [v2.2-flux3]
 
 #include <chrono>
 #include <cstdio>
@@ -174,6 +175,7 @@ int main(int argc, char** argv) {
     if (is_imagine_cmd) { // [v2.0-image]
         ZImageRequest ireq;
         std::string out_path = "out.png";
+        bool strength_explicit = false; // [v2.2-flux3]
         ireq.gpu_idx = cli_gpu_idx;
         ireq.threads = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
         for (int i = 2; i < argc; ++i) {
@@ -190,7 +192,7 @@ int main(int argc, char** argv) {
             else if (a == "--cfg" && i + 1 < argc) ireq.cfg = std::strtof(argv[++i], nullptr); // [v2.1-qwen-image]
             else if (a == "--neg-prompt" && i + 1 < argc) ireq.neg_prompt = argv[++i]; // [v2.1-qwen-image]
             else if (a == "--ref" && i + 1 < argc) ireq.ref_paths.push_back(argv[++i]); // [v2.1-qwen-image]
-            else if (a == "--strength" && i + 1 < argc) ireq.strength = std::strtof(argv[++i], nullptr); // [v2.1-qwen-image]
+            else if (a == "--strength" && i + 1 < argc) { ireq.strength = std::strtof(argv[++i], nullptr); strength_explicit = true; } // [v2.1-qwen-image] [v2.2-flux3]
             else if (a == "--mmproj" && i + 1 < argc) ireq.mmproj_path = argv[++i]; // [v2.1-qwen-image]
             else if (a == "--rgba") ireq.rgba = true; // [v2.1-qwen-image]
             else if (a == "--no-prefix-cache") ireq.use_prefix_cache = false; // [v2.1-qwen-image]
@@ -201,7 +203,9 @@ int main(int argc, char** argv) {
             else if ((a == "-o" || a == "--output") && i + 1 < argc) out_path = argv[++i];
         }
         if (ireq.prompt.empty()) ireq.prompt = "A photorealistic cybernetic black viper coiled around an AMD graphics card on a dark workbench, neon emerald accents, dramatic studio lighting";
-        ZImageResult ires = run_z_image_pipeline(ireq);
+        ZImageResult ires = is_flux3_dit_gguf(ireq.dit_path)
+            ? run_flux3_pipeline_impl<ZImageRequest, ZImageResult>(ireq, strength_explicit, teardown_vulkan_engine)
+            : run_z_image_pipeline(ireq);
         if (!ires.ok) {
             fprintf(stderr, "[IMAGINE ERR] %s\n", ires.error.c_str());
             return 1;
@@ -213,10 +217,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::fclose(f);
-        int eff_steps = ireq.steps_explicit ? ireq.steps : (ires.arch == "qwen-image-2.1" ? 20 : 8);
+        bool is_f3 = (ires.arch.rfind("flux3", 0) == 0);
+        int eff_steps = ireq.steps_explicit ? ireq.steps
+            : (ires.arch == "qwen-image-2.1" ? 20 : (ires.arch == "flux3-klein-sd" ? 16 : (ires.arch == "flux3-klein" ? 20 : 8)));
+        float eff_shift = ireq.shift_explicit ? ireq.shift : (is_f3 ? FLUX3_DEFAULT_SHIFT : ireq.shift);
         printf("[IMAGINE:%s] %dx%d steps=%d cfg=%.2f seed=%llu shift=%.2f pfx_cache=%s | TE=%.1fms (%d/%d tok) | DiT=%.1fms (%.1f ms/step) | VAE=%.1fms | Total=%.2fs | PeakVRAM=%.2f GiB | Leak=%.4f GiB | PNG=%zu B -> %s\n",
                ires.arch.c_str(), ireq.width, ireq.height, eff_steps, ires.cfg_used,
-               (unsigned long long)ireq.seed, ireq.shift, ires.prefix_cache_used ? "FP16" : "OFF",
+               (unsigned long long)ireq.seed, eff_shift, ires.prefix_cache_used ? (is_f3 ? "COND" : "FP16") : "OFF",
                ires.te_ms, ires.n_txt, ires.n_uncond_txt, ires.dit_ms, ires.dit_ms / std::max(1, eff_steps),
                ires.vae_ms, ires.total_s, ires.peak_vram_gib, ires.leak_gib, ires.png_bytes.size(), out_path.c_str());
         return 0;
@@ -241,7 +248,7 @@ int main(int argc, char** argv) {
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
         printf("  %s compose --dit <acestep.gguf> --vae <vae.gguf> --te <qwen3-emb.gguf> --caption \"...\" [--lyrics \"...\"] [--duration 15] [--steps 8] [--seed 42] [--lora <path[:scale]>] [--gpu <idx>] -o out.wav\n", argv[0]); // [v2.0-audio]
-        printf("  %s imagine --dit <z_image|qwen21.gguf> --vae <ae|qwen21_vae.safetensors> --te <qwen3.gguf> --prompt \"...\" [--neg-prompt \"...\"] [--cfg F] [--ref img.png] [--strength 0.75] [--rgba] [--no-prefix-cache] [--width 1024] [--height 1024] [--steps N] [--seed 42] [--shift F] [--lora <p[:s]>] [--gpu <idx>] -o out.png\n", argv[0]); // [v2.0-image] [v2.1-qwen-image]
+        printf("  %s imagine --dit <z_image|qwen21|flux3.gguf> --vae <ae|qwen21|flux2_vae.safetensors> --te <qwen3.gguf> --prompt \"...\" [--neg-prompt \"...\"] [--cfg F] [--ref img.png] [--strength 0.75] [--rgba] [--no-prefix-cache] [--width 1024] [--height 1024] [--steps N] [--seed 42] [--shift F] [--lora <p[:s]>] [--gpu <idx>] -o out.png\n", argv[0]); // [v2.0-image] [v2.1-qwen-image] [v2.2-flux3]
         return 0;
     }
 
