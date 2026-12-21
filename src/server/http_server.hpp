@@ -8,6 +8,7 @@
 #include "../dit_image_engine.hpp" // [v2.0-image]
 #include "../dit_qwen21_engine.hpp" // [v2.1-qwen-image]
 #include "../vk_dense_engine.hpp"
+#include "../dit_flux3_engine.hpp" // [v2.2-flux3]
 
 #ifdef _WIN32
 using oro_sock_t = SOCKET;
@@ -85,6 +86,7 @@ struct HttpServerConfig {
     std::string display_name;
     std::string initial_model_spec;
     std::string models_dir; // optional explicit --models-dir / OROCHI_MODELS_DIR override
+    std::string loras_dir;  // [v2.2-lora-api] optional explicit --loras-dir / OROCHI_LORAS_DIR override
     int ctx = 0;
     int threads = 8;
     bool use_cache = true;
@@ -516,6 +518,686 @@ static std::string make_display_name(const std::string& spec, const fs::path& mo
     return disp;
 }
 
+// =========================================================================
+// [v2.2-lora-api] Universal LoRA Catalog, Safe Resolution & Request Parsing
+// =========================================================================
+
+static constexpr size_t ORO_MAX_SCAN_LORAS    = 256ULL;
+static constexpr size_t ORO_MAX_REQUEST_LORAS = 16ULL;
+
+struct ActiveLoraInfo {
+    std::string name;
+    float scale = 1.0f;
+};
+
+struct LoraRequestSpec {
+    std::string name;
+    float scale = 1.0f;
+};
+
+struct HttpLoraItem {
+    std::string name;
+    std::string format = "unknown";
+    std::string arch   = "unknown";
+    std::string algo   = "unknown";
+    int         rank   = 0;
+    float       alpha  = 0.0f;
+    uint64_t    bytes  = 0;
+    size_t      n_tensors = 0;
+    bool        valid  = false;
+};
+
+static inline std::string format_lora_scale_compact(float scale) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.4f", (double)scale);
+    std::string s = buf;
+    if (s.find('.') != std::string::npos) {
+        while (!s.empty() && s.back() == '0') s.pop_back();
+        if (!s.empty() && s.back() == '.') s.pop_back();
+    }
+    if (s == "-0") s = "0";
+    return s;
+}
+
+static inline ActiveLoraInfo sanitize_lora_spec_info(const std::string& raw_spec, const fs::path& loras_root) {
+    lora::LoraSpec sp;
+    if (!lora::parse_lora_spec(raw_spec, sp)) {
+        return ActiveLoraInfo{"", 1.0f};
+    }
+    std::string disp;
+    std::error_code ec;
+    fs::path p(sp.path);
+    fs::path canon = fs::canonical(p, ec);
+    if (!ec && !loras_root.empty() && is_path_within_root(canon, loras_root) && canon != loras_root) {
+        disp = path_to_posix_rel(canon, loras_root);
+    } else {
+        fs::path fn = p.filename();
+        if (fn.empty() && p.has_parent_path()) fn = p.parent_path().filename();
+        disp = fn.string();
+    }
+    return ActiveLoraInfo{disp, sp.scale};
+}
+
+static inline std::string format_active_lora_display(const ActiveLoraInfo& info) {
+    if (std::fabs(info.scale - 1.0f) <= 1e-5f) return info.name;
+    return info.name + ":" + format_lora_scale_compact(info.scale);
+}
+
+static inline std::string format_active_loras_json_array(const std::vector<ActiveLoraInfo>& loras) {
+    std::ostringstream os;
+    os << '[';
+    for (size_t i = 0; i < loras.size(); ++i) {
+        if (i > 0) os << ',';
+        os << "{\"name\":\"" << json_escape(loras[i].name)
+           << "\",\"scale\":" << format_lora_scale_compact(loras[i].scale) << '}';
+    }
+    os << ']';
+    return os.str();
+}
+
+static inline fs::path resolve_loras_root_dir(const std::string& explicit_dir) {
+    if (explicit_dir.empty()) return {};
+    std::error_code ec;
+    fs::path c = fs::canonical(fs::path(explicit_dir), ec);
+    if (!ec && fs::is_directory(c, ec) && !ec) return c;
+    fprintf(stderr, "[OROCHI WARN] --loras-dir '%s' is invalid or unavailable; LoRA catalog disabled.\n",
+            explicit_dir.c_str());
+    return {};
+}
+
+static inline bool is_valid_lora_filename_ext(const std::string& fname) {
+    std::string low = to_lower_ascii(fname);
+    return ends_with_ascii(low, ".safetensors") || ends_with_ascii(low, ".gguf");
+}
+
+static inline bool check_lora_name_syntax_strict(const std::string& name, std::string& out_err, bool& out_forbidden) {
+    out_forbidden = false;
+    if (name.empty()) {
+        out_err = "LoRA name cannot be empty";
+        return false;
+    }
+    if (name.size() > 512 || has_ctrl_chars(name) || name.find('\0') != std::string::npos ||
+        name[0] == '.' || name[0] == '/' || name[0] == '~' ||
+        name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
+        name.find(':') != std::string::npos || has_dotdot_segment(name)) {
+        out_err = "Rejected invalid or unsafe LoRA name";
+        out_forbidden = true;
+        return false;
+    }
+    return true;
+}
+
+#ifndef OROCHI_LORA_META_API
+namespace http_lora_fallback {
+
+static inline bool parse_shape_first_two(const std::string& obj, int64_t& d0, int64_t& d1) {
+    d0 = 0; d1 = 0;
+    size_t vp = 0;
+    if (!cf_find_top_level_key(obj, "shape", vp)) return false;
+    cf_skip_ws(obj, vp);
+    if (vp >= obj.size() || obj[vp] != '[') return false;
+    ++vp;
+    auto read_i64 = [&](int64_t& out) -> bool {
+        cf_skip_ws(obj, vp);
+        if (vp >= obj.size() || !std::isdigit((unsigned char)obj[vp])) return false;
+        char* ep = nullptr;
+        long long v = std::strtoll(obj.c_str() + vp, &ep, 10);
+        if (ep == obj.c_str() + vp || v < 0) return false;
+        out = (int64_t)v;
+        vp = (size_t)(ep - obj.c_str());
+        return true;
+    };
+    if (!read_i64(d0)) return false;
+    cf_skip_ws(obj, vp);
+    if (vp < obj.size() && obj[vp] == ',') {
+        ++vp;
+        read_i64(d1);
+    }
+    return true;
+}
+
+static inline std::string detect_arch_from_key(const std::string& k) {
+    if (k.find("content_mode_blocks.") != std::string::npos || k.find("single_stream_modulations.") != std::string::npos ||
+        k.find("image_blocks.") != std::string::npos || k.find("txt_blocks.") != std::string::npos ||
+        k.find("image_cond") != std::string::npos || k.find("ref_time_in") != std::string::npos ||
+        k.find("early_stream") != std::string::npos) return "flux3";
+    if (k.find("transformer_blocks.") != std::string::npos &&
+        (k.find("img_mlp") != std::string::npos || k.find("txt_mlp") != std::string::npos ||
+         k.find("img_mod") != std::string::npos || k.find("add_k_proj") != std::string::npos)) return "qwen21";
+    if (k.find("context_refiner") != std::string::npos || k.find("noise_refiner") != std::string::npos ||
+        (k.find("layers.") != std::string::npos && k.find("adaLN_modulation") != std::string::npos)) return "z_image";
+    if (k.find("decoder.layers.") != std::string::npos || k.find("acestep") != std::string::npos) return "acestep";
+    if (k.find("double_blocks.") != std::string::npos || k.find("single_blocks.") != std::string::npos) return "flux3";
+    if (k.find("model.layers.") != std::string::npos || k.find("base_model.model.") != std::string::npos ||
+        starts_with_ascii(k, "blk.")) return "llm";
+    return "";
+}
+
+static inline HttpLoraItem inspect_lora_file(const fs::path& target_canon, const std::string& disp_name) {
+    HttpLoraItem item;
+    item.name = disp_name;
+    std::error_code ec;
+    fs::path st_path = target_canon;
+    fs::path cfg_path;
+    bool is_peft_dir = false;
+    if (fs::is_directory(target_canon, ec) && !ec) {
+        st_path = target_canon / "adapter_model.safetensors";
+        if (!fs::is_regular_file(st_path, ec) || ec) return item;
+        is_peft_dir = true;
+        fs::path cp = target_canon / "adapter_config.json";
+        if (fs::is_regular_file(cp, ec) && !ec) cfg_path = cp;
+    }
+    if (!fs::is_regular_file(st_path, ec) || ec) return item;
+    item.bytes = fs::file_size(st_path, ec);
+    if (ec) item.bytes = 0;
+
+    std::string fn_low = to_lower_ascii(st_path.filename().string());
+    if (ends_with_ascii(fn_low, ".gguf")) {
+        item.format = "gguf";
+        gguf::GgufIndex idx;
+        if (!gguf::parse_single_gguf_header(st_path.string(), 0, false, idx)) return item;
+        item.n_tensors = idx.tensors.size();
+        bool has_adapter = (idx.get_s("general.type") == "adapter");
+        bool has_dora = false;
+        int rep_rank = 0;
+        std::string arch = idx.get_s("general.architecture");
+        for (const auto& kv : idx.tensors) {
+            const std::string& tn = kv.first;
+            const auto& ti = kv.second;
+            if (ends_with_ascii(tn, ".lora_a")) {
+                has_adapter = true;
+                if (rep_rank == 0 && ti.ndims >= 2) rep_rank = (int)ti.dims[1];
+            } else if (ends_with_ascii(tn, ".lora_b")) {
+                has_adapter = true;
+                if (rep_rank == 0 && ti.ndims >= 2) rep_rank = (int)ti.dims[0];
+            } else if (ends_with_ascii(tn, ".lora_A.weight") || ends_with_ascii(tn, ".lora_B.weight")) {
+                has_adapter = true;
+                if (rep_rank == 0 && ti.ndims >= 2) rep_rank = (int)std::min(ti.dims[0], ti.dims[1]);
+            } else if (tn.find("dora") != std::string::npos || tn.find("lora_magnitude") != std::string::npos) {
+                has_dora = true;
+            }
+            if (arch.empty()) {
+                std::string da = detect_arch_from_key(tn);
+                if (!da.empty()) arch = da;
+            }
+        }
+        if (!has_adapter || item.n_tensors == 0) return item;
+        item.algo  = has_dora ? "dora" : "lora";
+        item.rank  = rep_rank;
+        item.alpha = (float)idx.get_f("adapter.lora.alpha", (double)rep_rank);
+        std::string al = to_lower_ascii(arch);
+        if (al == "llama" || al == "qwen2" || al == "qwen3" || al == "qwen35" || al == "qwen35moe" ||
+            al == "qwen3moe" || al == "gemma2" || al == "gemma3" || al == "gemma4" || al == "mistral" || al == "llm") {
+            item.arch = "llm";
+        } else if (!arch.empty()) {
+            item.arch = al;
+        } else {
+            item.arch = "llm";
+        }
+        item.valid = true;
+        return item;
+    }
+
+    if (ends_with_ascii(fn_low, ".safetensors")) {
+        item.format = is_peft_dir ? "peft-dir" : "safetensors";
+        FILE* f = std::fopen(st_path.string().c_str(), "rb");
+        if (!f) return item;
+        uint8_t lb[8]{};
+        if (std::fread(lb, 1, 8, f) != 8) { std::fclose(f); return item; }
+        uint64_t hlen = 0;
+        for (int i = 0; i < 8; ++i) hlen |= (uint64_t)lb[i] << (8 * i);
+        if (hlen < 2 || hlen > (16ULL << 20)) { std::fclose(f); return item; }
+        std::string hdr((size_t)hlen, '\0');
+        if (std::fread(hdr.data(), 1, (size_t)hlen, f) != (size_t)hlen) { std::fclose(f); return item; }
+        std::fclose(f);
+
+        size_t p = 0;
+        cf_skip_ws(hdr, p);
+        if (p >= hdr.size() || hdr[p] != '{') return item;
+        ++p;
+        bool has_lora = false, has_dora = false, has_loha = false, has_lokr = false, has_diff = false;
+        int rep_rank = 0;
+        float rep_alpha = 0.0f;
+        std::string arch;
+        while (p < hdr.size()) {
+            cf_skip_ws(hdr, p);
+            if (p >= hdr.size() || hdr[p] == '}') break;
+            std::string key;
+            if (!BpeTokenizer::parse_json_str(hdr, p, key)) break;
+            cf_skip_ws(hdr, p);
+            if (p >= hdr.size() || hdr[p] != ':') break;
+            ++p;
+            cf_skip_ws(hdr, p);
+            size_t vs = p;
+            if (!cf_skip_json_value(hdr, p)) break;
+            size_t ve = p;
+            if (key == "__metadata__") {
+                std::string meta_obj = hdr.substr(vs, ve - vs);
+                double ma = 0.0;
+                if (parse_json_double_field(meta_obj, "ss_network_alpha", ma) && std::isfinite(ma) && ma > 0.0)
+                    rep_alpha = (float)ma;
+                double mr = 0.0;
+                if (rep_rank == 0 && parse_json_double_field(meta_obj, "ss_network_dim", mr) && std::isfinite(mr) && mr > 0.0)
+                    rep_rank = (int)std::llround(mr);
+                std::string ml = to_lower_ascii(meta_obj);
+                if (arch.empty()) {
+                    if (ml.find("flux3") != std::string::npos || ml.find("klein") != std::string::npos) arch = "flux3";
+                    else if (ml.find("qwen-image") != std::string::npos || ml.find("qwen21") != std::string::npos) arch = "qwen21";
+                    else if (ml.find("z-image") != std::string::npos || ml.find("z_image") != std::string::npos) arch = "z_image";
+                }
+            } else {
+                item.n_tensors++;
+                if (key.find(".hada_w1_a") != std::string::npos || key.find(".hada_w2_a") != std::string::npos) {
+                    has_loha = true;
+                    if (rep_rank == 0) {
+                        int64_t d0 = 0, d1 = 0;
+                        if (parse_shape_first_two(hdr.substr(vs, ve - vs), d0, d1) && d0 > 0 && d1 > 0)
+                            rep_rank = (int)std::min(d0, d1);
+                    }
+                } else if (key.find(".lokr_w1") != std::string::npos || key.find(".lokr_w2") != std::string::npos) {
+                    has_lokr = true;
+                    if (rep_rank == 0 && (key.find(".lokr_w2_b") != std::string::npos || key.find(".lokr_w1_b") != std::string::npos)) {
+                        int64_t d0 = 0, d1 = 0;
+                        if (parse_shape_first_two(hdr.substr(vs, ve - vs), d0, d1) && d0 > 0 && d1 > 0)
+                            rep_rank = (int)std::min(d0, d1);
+                    }
+                } else if (key.find(".dora_scale") != std::string::npos || key.find(".lora_magnitude_vector") != std::string::npos) {
+                    has_dora = true;
+                } else if (key.find(".lora_A") != std::string::npos || key.find(".lora_down") != std::string::npos ||
+                           key.find(".lora.down") != std::string::npos || key.find(".lora_B") != std::string::npos ||
+                           key.find(".lora_up") != std::string::npos || key.find(".lora.up") != std::string::npos) {
+                    has_lora = true;
+                    if (rep_rank == 0) {
+                        int64_t d0 = 0, d1 = 0;
+                        if (parse_shape_first_two(hdr.substr(vs, ve - vs), d0, d1)) {
+                            if (key.find(".lora_A") != std::string::npos || key.find(".lora_down") != std::string::npos ||
+                                key.find(".lora.down") != std::string::npos) {
+                                if (d0 > 0) rep_rank = (int)d0;
+                            } else if (d1 > 0) {
+                                rep_rank = (int)d1;
+                            }
+                        }
+                    }
+                } else if (ends_with_ascii(key, ".diff") || ends_with_ascii(key, ".diff_b")) {
+                    has_diff = true;
+                }
+                if (arch.empty()) {
+                    std::string da = detect_arch_from_key(key);
+                    if (!da.empty()) arch = da;
+                }
+            }
+            cf_skip_ws(hdr, p);
+            if (p < hdr.size() && hdr[p] == ',') ++p;
+        }
+        if (!cfg_path.empty()) {
+            std::string cfg_js = lora::detail::read_text_file(cfg_path.string());
+            if (!cfg_js.empty()) {
+                double cr = 0.0, ca = 0.0;
+                if (rep_rank == 0 && parse_json_double_field(cfg_js, "r", cr) && cr > 0.0) rep_rank = (int)std::llround(cr);
+                if (rep_alpha <= 0.0f && parse_json_double_field(cfg_js, "lora_alpha", ca) && ca > 0.0) rep_alpha = (float)ca;
+            }
+        }
+        bool any_adapter = has_lora || has_dora || has_loha || has_lokr || has_diff;
+        if (!any_adapter || item.n_tensors == 0) return item;
+        int algo_kinds = (has_loha ? 1 : 0) + (has_lokr ? 1 : 0) + (has_diff ? 1 : 0) + ((has_lora || has_dora) ? 1 : 0);
+        if (algo_kinds > 1) item.algo = "mixed";
+        else if (has_loha) item.algo = "loha";
+        else if (has_lokr) item.algo = "lokr";
+        else if (has_dora) item.algo = "dora";
+        else if (has_lora) item.algo = "lora";
+        else item.algo = "diff";
+        item.rank  = rep_rank;
+        item.alpha = (rep_alpha > 0.0f) ? rep_alpha : (float)rep_rank;
+        item.arch  = arch.empty() ? "unknown" : arch;
+        item.valid = true;
+        return item;
+    }
+    return item;
+}
+
+static inline std::vector<HttpLoraItem> scan_loras_dir(const fs::path& root_canon) {
+    std::vector<HttpLoraItem> out;
+    if (root_canon.empty()) return out;
+    std::error_code ec;
+    std::set<std::string> seen;
+    for (const auto& entry : fs::directory_iterator(root_canon, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec || out.size() >= ORO_MAX_SCAN_LORAS) break;
+        std::error_code e2;
+        fs::file_status lst = entry.symlink_status(e2);
+        if (e2) continue;
+        std::string fn = entry.path().filename().string();
+        if (fn.empty() || fn[0] == '.') continue;
+        fs::path canon = fs::canonical(entry.path(), e2);
+        if (e2 || !is_path_within_root(canon, root_canon) || canon == root_canon) continue;
+
+        if (fs::is_directory(canon, e2) && !e2) {
+            if (fs::is_symlink(lst)) continue; // never traverse symlinked dirs
+            fs::path st = canon / "adapter_model.safetensors";
+            fs::path st_canon = fs::canonical(st, e2);
+            if (e2 || !fs::is_regular_file(st_canon, e2) || e2 || !is_path_within_root(st_canon, root_canon)) continue;
+            if (!seen.insert(canon.string()).second) continue;
+            HttpLoraItem it = inspect_lora_file(canon, fn);
+            if (it.valid) out.push_back(std::move(it));
+        } else if (fs::is_regular_file(canon, e2) && !e2) {
+            if (!is_valid_lora_filename_ext(fn) || !is_valid_lora_filename_ext(canon.filename().string())) continue;
+            if (!seen.insert(canon.string()).second) continue;
+            HttpLoraItem it = inspect_lora_file(canon, fn);
+            if (it.valid) out.push_back(std::move(it));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const HttpLoraItem& a, const HttpLoraItem& b) { return a.name < b.name; });
+    return out;
+}
+
+static inline bool resolve_lora_in_dir(const fs::path& root_canon, const std::string& name, float scale,
+                                       std::string& out_resolved_spec, std::string& out_err, bool& out_forbidden) {
+    out_resolved_spec.clear();
+    out_forbidden = false;
+    if (root_canon.empty()) {
+        out_err = "Per-request LoRAs disabled (start server with --loras-dir <dir>)";
+        return false;
+    }
+    if (!check_lora_name_syntax_strict(name, out_err, out_forbidden)) return false;
+    if (!std::isfinite(scale) || scale < -4.0f || scale > 4.0f) {
+        out_err = "LoRA scale must be finite in [-4.0, 4.0]";
+        return false;
+    }
+    fs::path candidate = root_canon / fs::path(name);
+    std::error_code ec;
+    fs::file_status lst = fs::symlink_status(candidate, ec);
+    if (ec || !fs::exists(lst)) {
+        out_err = "LoRA not found: " + name;
+        return false;
+    }
+    fs::path canon = fs::canonical(candidate, ec);
+    if (ec || !is_path_within_root(canon, root_canon) || canon == root_canon) {
+        out_err = "LoRA path escapes --loras-dir";
+        out_forbidden = true;
+        return false;
+    }
+    if (fs::is_directory(canon, ec) && !ec) {
+        if (fs::is_symlink(lst)) {
+            out_err = "Symlinked LoRA directory rejected";
+            out_forbidden = true;
+            return false;
+        }
+        fs::path st = canon / "adapter_model.safetensors";
+        fs::path st_canon = fs::canonical(st, ec);
+        if (ec || !fs::is_regular_file(st_canon, ec) || ec) {
+            out_err = "Directory is not a valid PEFT LoRA adapter";
+            out_forbidden = true;
+            return false;
+        }
+        if (!is_path_within_root(st_canon, root_canon)) {
+            out_err = "PEFT adapter_model.safetensors escapes --loras-dir";
+            out_forbidden = true;
+            return false;
+        }
+    } else if (fs::is_regular_file(canon, ec) && !ec) {
+        if (!is_valid_lora_filename_ext(name) || !is_valid_lora_filename_ext(canon.filename().string())) {
+            out_err = "LoRA file must have .safetensors or .gguf extension";
+            out_forbidden = true;
+            return false;
+        }
+    } else {
+        out_err = "Unsupported LoRA filesystem entry";
+        out_forbidden = true;
+        return false;
+    }
+    out_resolved_spec = (std::fabs(scale - 1.0f) <= 1e-6f)
+        ? canon.string()
+        : (canon.string() + ":" + format_lora_scale_compact(scale));
+    return true;
+}
+
+} // namespace http_lora_fallback
+#endif // !OROCHI_LORA_META_API
+
+static inline std::vector<HttpLoraItem> scan_loras_catalog(const fs::path& loras_root) {
+    if (loras_root.empty()) return {};
+#ifdef OROCHI_LORA_META_API
+    std::vector<HttpLoraItem> out;
+    auto metas = lora::scan_loras_dir(loras_root.string());
+    out.reserve(metas.size());
+    for (const auto& m : metas) {
+        if (!m.valid) continue;
+        HttpLoraItem it;
+        it.name      = m.name;
+        it.format    = m.format;
+        it.arch      = m.arch;
+        it.algo      = m.algo;
+        it.rank      = m.rank;
+        it.alpha     = m.alpha;
+        it.bytes     = m.bytes;
+        it.n_tensors = m.n_tensors;
+        it.valid     = true;
+        out.push_back(std::move(it));
+        if (out.size() >= ORO_MAX_SCAN_LORAS) break;
+    }
+    return out;
+#else
+    return http_lora_fallback::scan_loras_dir(loras_root);
+#endif
+}
+
+static inline bool resolve_lora_name_in_dir(const fs::path& loras_root, const std::string& name, float scale,
+                                            std::string& out_resolved_spec, std::string& out_err, bool& out_forbidden) {
+    out_resolved_spec.clear();
+    out_forbidden = false;
+    if (loras_root.empty()) {
+        out_err = "Per-request LoRAs disabled (start server with --loras-dir <dir>)";
+        return false;
+    }
+    if (!check_lora_name_syntax_strict(name, out_err, out_forbidden)) return false;
+    if (!std::isfinite(scale) || scale < -4.0f || scale > 4.0f) {
+        out_err = "LoRA scale must be finite in [-4.0, 4.0]";
+        return false;
+    }
+#ifdef OROCHI_LORA_META_API
+    std::string spec = (std::fabs(scale - 1.0f) <= 1e-6f)
+        ? name
+        : (name + ":" + format_lora_scale_compact(scale));
+    if (lora::resolve_lora_in_dir(loras_root.string(), spec, out_resolved_spec, out_err)) {
+        return true;
+    }
+    std::error_code ec;
+    fs::file_status lst = fs::symlink_status(loras_root / fs::path(name), ec);
+    std::string elow = to_lower_ascii(out_err);
+    if ((!ec && fs::is_symlink(lst)) ||
+        elow.find("escape") != std::string::npos || elow.find("outside") != std::string::npos ||
+        elow.find("traversal") != std::string::npos || elow.find("symlink") != std::string::npos ||
+        elow.find("invalid") != std::string::npos || elow.find("reject") != std::string::npos ||
+        elow.find("forbidden") != std::string::npos || elow.find("extension") != std::string::npos ||
+        elow.find("non-lora") != std::string::npos) {
+        out_forbidden = true;
+    }
+    return false;
+#else
+    return http_lora_fallback::resolve_lora_in_dir(loras_root, name, scale, out_resolved_spec, out_err, out_forbidden);
+#endif
+}
+
+static inline std::string format_loras_list_json(const std::vector<HttpLoraItem>& items, bool loras_dir_configured) {
+    std::ostringstream os;
+    os.setf(std::ios::fixed);
+    os.precision(2);
+    os << "{\"object\":\"list\",\"loras_dir_configured\":" << (loras_dir_configured ? "true" : "false")
+       << ",\"data\":[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (i > 0) os << ',';
+        os << "{\"name\":\"" << json_escape(it.name) << "\""
+           << ",\"format\":\"" << json_escape(it.format) << "\""
+           << ",\"arch\":\"" << json_escape(it.arch) << "\""
+           << ",\"algo\":\"" << json_escape(it.algo) << "\""
+           << ",\"rank\":" << it.rank
+           << ",\"alpha\":" << it.alpha
+           << ",\"bytes\":" << (unsigned long long)it.bytes << "}";
+    }
+    os << "]}";
+    return os.str();
+}
+
+static inline bool parse_loras_request_field(const std::string& body,
+                                             std::vector<LoraRequestSpec>& out_specs,
+                                             bool& out_has_field,
+                                             std::string& out_err,
+                                             size_t max_items = ORO_MAX_REQUEST_LORAS) {
+    out_specs.clear();
+    out_has_field = false;
+    out_err.clear();
+
+    size_t vp = 0;
+    if (!cf_find_top_level_key(body, "loras", vp)) {
+        return true; // omitted
+    }
+    out_has_field = true;
+    cf_skip_ws(body, vp);
+    if (vp >= body.size()) {
+        out_err = "Malformed JSON for 'loras'";
+        return false;
+    }
+    if (body.compare(vp, 4, "null") == 0) {
+        return true; // treat null as empty stack
+    }
+    if (body[vp] != '[') {
+        out_err = "Field 'loras' must be an array";
+        return false;
+    }
+    ++vp;
+    cf_skip_ws(body, vp);
+    if (vp < body.size() && body[vp] == ']') {
+        return true; // explicit empty stack []
+    }
+
+    while (vp < body.size()) {
+        cf_skip_ws(body, vp);
+        if (vp >= body.size()) { out_err = "Unterminated 'loras' array"; return false; }
+        if (out_specs.size() >= max_items) {
+            out_err = "Too many LoRAs in request (max " + std::to_string(max_items) + ")";
+            return false;
+        }
+        LoraRequestSpec spec;
+        if (body[vp] == '"') {
+            std::string raw;
+            if (!BpeTokenizer::parse_json_str(body, vp, raw)) {
+                out_err = "Malformed string entry in 'loras'";
+                return false;
+            }
+            if (raw.empty()) {
+                out_err = "Empty string entry in 'loras'";
+                return false;
+            }
+            size_t colon = raw.rfind(':');
+            size_t slash = raw.find_last_of("/\\");
+            if (colon != std::string::npos && colon > 0 &&
+                (slash == std::string::npos || colon > slash) &&
+                !(colon == 1 && std::isalpha((unsigned char)raw[0]))) {
+                std::string s_name = raw.substr(0, colon);
+                std::string s_num  = raw.substr(colon + 1);
+                if (s_num.empty()) {
+                    out_err = "Missing scale after ':' in LoRA spec";
+                    return false;
+                }
+                char* ep = nullptr;
+                double sv = std::strtod(s_num.c_str(), &ep);
+                if (ep != s_num.c_str() + s_num.size() || !std::isfinite(sv)) {
+                    out_err = "Invalid numeric scale in LoRA spec";
+                    return false;
+                }
+                if (sv < -4.0 || sv > 4.0) {
+                    out_err = "LoRA scale out of range [-4.0, 4.0]";
+                    return false;
+                }
+                spec.name  = std::move(s_name);
+                spec.scale = (float)sv;
+            } else {
+                spec.name  = std::move(raw);
+                spec.scale = 1.0f;
+            }
+        } else if (body[vp] == '{') {
+            size_t os_pos = vp;
+            if (!cf_skip_json_value(body, vp)) {
+                out_err = "Malformed object entry in 'loras'";
+                return false;
+            }
+            std::string obj = body.substr(os_pos, vp - os_pos);
+            if (!parse_json_string_field(obj, "name", spec.name) || spec.name.empty()) {
+                if (!parse_json_string_field(obj, "id", spec.name) || spec.name.empty()) {
+                    out_err = "Each object in 'loras' must have a non-empty 'name' string";
+                    return false;
+                }
+            }
+            const char* scale_keys[3] = { "scale", "strength", "weight" };
+            for (const char* sk : scale_keys) {
+                size_t sp_pos = 0;
+                if (cf_find_top_level_key(obj, sk, sp_pos)) {
+                    double sv = 1.0;
+                    if (!parse_json_double_field(obj, sk, sv) || !std::isfinite(sv)) {
+                        out_err = std::string("Invalid numeric '") + sk + "' in LoRA object";
+                        return false;
+                    }
+                    if (sv < -4.0 || sv > 4.0) {
+                        out_err = "LoRA scale out of range [-4.0, 4.0]";
+                        return false;
+                    }
+                    spec.scale = (float)sv;
+                    break;
+                }
+            }
+        } else {
+            out_err = "Entries in 'loras' must be strings or objects";
+            return false;
+        }
+        out_specs.push_back(std::move(spec));
+        cf_skip_ws(body, vp);
+        if (vp < body.size() && body[vp] == ',') { ++vp; continue; }
+        if (vp < body.size() && body[vp] == ']') return true;
+        out_err = "Malformed 'loras' array (expected ',' or ']')";
+        return false;
+    }
+    out_err = "Unterminated 'loras' array";
+    return false;
+}
+
+static inline bool resolve_lora_request_stack(const fs::path& loras_root,
+                                              const std::vector<LoraRequestSpec>& req_specs,
+                                              std::vector<std::string>& out_resolved_specs,
+                                              std::vector<ActiveLoraInfo>& out_display_loras,
+                                              std::string& out_err,
+                                              int& out_http_code) {
+    out_resolved_specs.clear();
+    out_display_loras.clear();
+    out_err.clear();
+    out_http_code = 200;
+    if (req_specs.empty()) return true;
+    if (loras_root.empty()) {
+        for (const auto& sp : req_specs) {
+            bool forb = false;
+            std::string serr;
+            if (!check_lora_name_syntax_strict(sp.name, serr, forb) && forb) {
+                out_http_code = 403;
+                out_err = serr;
+                return false;
+            }
+        }
+        out_http_code = 400;
+        out_err = "Per-request LoRAs disabled (start server with --loras-dir <dir>)";
+        return false;
+    }
+    for (const auto& sp : req_specs) {
+        std::string resolved;
+        bool forbidden = false;
+        if (!resolve_lora_name_in_dir(loras_root, sp.name, sp.scale, resolved, out_err, forbidden)) {
+            out_http_code = forbidden ? 403 : 400;
+            return false;
+        }
+        out_resolved_specs.push_back(resolved);
+        out_display_loras.push_back(ActiveLoraInfo{sp.name, sp.scale});
+    }
+    return true;
+}
+
 // Exhaustive Vulkan + draft teardown before destroying unique_ptr<DenseVulkanEngine> (zero VRAM/FD leak on hot switch).
 // Note: intentionally skips shallow alias copies (p_s0_*, p_s1_*, p_b0_*, p_b1_*, p_s0_eg/eu/ed, p_s1_eg/eu/ed).
 static void teardown_vulkan_engine(DenseVulkanEngine& eng) {
@@ -707,7 +1389,11 @@ struct HealthSnapshot {
     double vram_total_gib = 0.0;
     int max_ctx = 0;
     std::string kv_mode = "gpu_vram_4bit";
-    std::vector<std::string> loras; // [v1.2-platform]
+    std::vector<std::string> loras;          // [v1.2-platform] sanitized display specs
+    std::vector<ActiveLoraInfo> active_loras; // [v2.2-lora-api] structured sanitized active LoRAs
+    bool loras_enabled = false;               // [v2.2-lora-api] --loras-dir configured
+    bool image_gen_enabled = false;           // [v2.2-lora-api] --dit/--vae/--te configured
+    std::string image_arch;                   // [v2.2-lora-api] flux3 | qwen-image-2.1 | z-image-turbo
     float default_temp = 0.0f;
     float default_top_p = 0.95f;
     int default_top_k = 20;
@@ -734,6 +1420,7 @@ struct ZImageRequest {
     float strength = 0.75f;     // latent img2img strength when --ref is used without --mmproj
     bool steps_explicit = false;
     bool shift_explicit = false;
+    bool strength_explicit = false; // [v2.2-flux3]
     bool rgba = false;
     bool use_prefix_cache = true;
 };
@@ -971,6 +1658,9 @@ static inline ZImageResult run_qwen21_pipeline(const ZImageRequest& req) {
 }
 
 static inline ZImageResult run_z_image_pipeline(const ZImageRequest& req) {
+    if (is_flux3_dit_gguf(req.dit_path)) { // [v2.2-flux3] auto-detect FLUX.3-Image-Klein
+        return run_flux3_pipeline_impl<ZImageRequest, ZImageResult>(req, req.strength_explicit, teardown_vulkan_engine);
+    }
     if (is_qwen21_dit_gguf(req.dit_path)) { // [v2.1-qwen-image] auto-detect Qwen-Image-2.1
         return run_qwen21_pipeline(req);
     }
@@ -1091,6 +1781,169 @@ static inline ZImageResult run_z_image_pipeline(const ZImageRequest& req) {
     res.total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
     res.ok = true;
     return res;
+}
+
+// [v2.2-lora-api] Shared, unit-testable HTTP parsers for POST /v1/images/generations & POST /v1/models/load
+static inline bool parse_image_generation_request(const std::string& body_str,
+                                                  const HttpServerConfig& cfg,
+                                                  const fs::path& loras_root,
+                                                  ZImageRequest& ireq,
+                                                  std::vector<ActiveLoraInfo>& out_active_loras,
+                                                  std::string& out_err,
+                                                  int& out_http_code) {
+    out_active_loras.clear();
+    out_err.clear();
+    out_http_code = 200;
+    if (cfg.dit_path.empty() || cfg.vae_path.empty() || cfg.te_path.empty()) {
+        out_http_code = 503;
+        out_err = "Image generation not configured (pass --dit, --vae, --te)";
+        return false;
+    }
+    ireq = ZImageRequest{};
+    ireq.dit_path   = cfg.dit_path;
+    ireq.vae_path   = cfg.vae_path;
+    ireq.te_path    = cfg.te_path;
+    ireq.threads    = cfg.threads;
+    ireq.gpu_idx    = cfg.gpu_idx;
+    ireq.use_cache  = cfg.use_cache;
+    ireq.lora_specs = cfg.lora_specs;
+
+    if (!parse_json_string_field(body_str, "prompt", ireq.prompt) || ireq.prompt.empty()) {
+        out_http_code = 400;
+        out_err = "Missing required field 'prompt'";
+        return false;
+    }
+    std::string sz_str;
+    if (parse_json_string_field(body_str, "size", sz_str)) {
+        int w = 0, h = 0;
+        if (std::sscanf(sz_str.c_str(), "%dx%d", &w, &h) == 2 || std::sscanf(sz_str.c_str(), "%dX%d", &w, &h) == 2) {
+            ireq.width = w; ireq.height = h;
+        }
+    } else {
+        int w = 0, h = 0;
+        if (parse_json_int_field(body_str, "width", w) && w > 0) ireq.width = w;
+        if (parse_json_int_field(body_str, "height", h) && h > 0) ireq.height = h;
+    }
+    if (parse_json_int_field(body_str, "steps", ireq.steps)) ireq.steps_explicit = true;
+    double sh_d = 3.0;
+    if (parse_json_double_field(body_str, "shift", sh_d)) { ireq.shift = (float)sh_d; ireq.shift_explicit = true; }
+    double sd_d = 42.0;
+    if (parse_json_double_field(body_str, "seed", sd_d)) ireq.seed = (uint64_t)(sd_d >= 0.0 ? sd_d : 42.0);
+    parse_json_string_field(body_str, "negative_prompt", ireq.neg_prompt);
+    if (ireq.neg_prompt.empty()) parse_json_string_field(body_str, "neg_prompt", ireq.neg_prompt);
+    double cfg_d = -1.0;
+    if (parse_json_double_field(body_str, "cfg_scale", cfg_d) || parse_json_double_field(body_str, "cfg", cfg_d))
+        ireq.cfg = (float)cfg_d;
+    double st_d = 0.75;
+    if (parse_json_double_field(body_str, "strength", st_d)) {
+        ireq.strength = (float)st_d;
+        ireq.strength_explicit = true;
+    }
+    parse_json_bool_field(body_str, "rgba", ireq.rgba);
+    bool no_pc = false;
+    if (parse_json_bool_field(body_str, "no_prefix_cache", no_pc) && no_pc) ireq.use_prefix_cache = false;
+    bool pc_en = true;
+    if (parse_json_bool_field(body_str, "prefix_cache", pc_en)) ireq.use_prefix_cache = pc_en;
+    ireq.mmproj_path = cfg.mmproj_path; // never accept server filesystem paths from HTTP JSON
+
+    std::vector<LoraRequestSpec> req_loras;
+    bool has_loras_field = false;
+    std::string lerr;
+    if (!parse_loras_request_field(body_str, req_loras, has_loras_field, lerr)) {
+        out_http_code = 400;
+        out_err = lerr;
+        return false;
+    }
+    if (has_loras_field) {
+        std::vector<std::string> resolved_specs;
+        if (!resolve_lora_request_stack(loras_root, req_loras, resolved_specs, out_active_loras, out_err, out_http_code)) {
+            return false;
+        }
+        ireq.lora_specs = std::move(resolved_specs);
+    } else {
+        for (const auto& s : cfg.lora_specs) {
+            ActiveLoraInfo ai = sanitize_lora_spec_info(s, loras_root);
+            if (!ai.name.empty()) out_active_loras.push_back(std::move(ai));
+        }
+    }
+
+    std::vector<std::string> raw_refs;
+    parse_json_string_array_field(body_str, "ref_images", raw_refs, 4);
+    if (raw_refs.empty()) {
+        std::string single_ref;
+        if (parse_json_string_field(body_str, "ref", single_ref) && !single_ref.empty())
+            raw_refs.push_back(single_ref);
+    }
+    if (raw_refs.empty()) {
+        std::string single_img;
+        if (parse_json_string_field(body_str, "image", single_img) && !single_img.empty()) {
+            raw_refs.push_back(single_img);
+        } else {
+            parse_json_string_array_field(body_str, "image", raw_refs, 4);
+        }
+    }
+    for (const auto& uri : raw_refs) {
+        std::vector<uint8_t> img_bytes;
+        std::string mime, rerr;
+        if (!vision::parse_data_image_uri(uri, img_bytes, mime, rerr)) {
+            out_http_code = 400;
+            out_err = rerr;
+            return false;
+        }
+        if (mime != "image/png" && mime != "image/jpeg" && mime != "image/jpg" &&
+            mime != "image/webp" && mime != "image/gif") {
+            out_http_code = 400;
+            out_err = "Unsupported ref image MIME type (allowed: png, jpeg, webp, gif)";
+            return false;
+        }
+        ireq.ref_encoded_mem.push_back(std::move(img_bytes));
+    }
+    return true;
+}
+
+struct ModelLoadParsedRequest {
+    std::string model_id;
+    std::string model_path;
+    bool has_model = false;
+    bool has_loras = false;
+    std::vector<LoraRequestSpec> lora_reqs;
+    std::vector<std::string> resolved_lora_specs;
+    std::vector<ActiveLoraInfo> display_loras;
+};
+
+static inline bool parse_model_load_request(const std::string& body_str,
+                                            const fs::path& loras_root,
+                                            ModelLoadParsedRequest& out,
+                                            std::string& out_err,
+                                            int& out_http_code) {
+    out = ModelLoadParsedRequest{};
+    out_err.clear();
+    out_http_code = 200;
+
+    parse_json_string_field(body_str, "id", out.model_id);
+    if (out.model_id.empty()) parse_json_string_field(body_str, "model", out.model_id);
+    parse_json_string_field(body_str, "path", out.model_path);
+    out.has_model = (!out.model_id.empty() || !out.model_path.empty());
+
+    std::string lerr;
+    if (!parse_loras_request_field(body_str, out.lora_reqs, out.has_loras, lerr)) {
+        out_http_code = 400;
+        out_err = lerr;
+        return false;
+    }
+    if (!out.has_model && !out.has_loras) {
+        out_http_code = 400;
+        out_err = "Request must specify 'model'/'id'/'path' and/or 'loras'";
+        return false;
+    }
+    if (out.has_loras) {
+        if (!resolve_lora_request_stack(loras_root, out.lora_reqs,
+                                        out.resolved_lora_specs, out.display_loras,
+                                        out_err, out_http_code)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static std::string execute_decision_json(DenseVulkanEngine& eng, const BpeTokenizer& tok,
@@ -1237,7 +2090,11 @@ static std::string format_health_json(const HealthSnapshot& hs, bool switching, 
        << ",\"spec_enabled\":" << (hs.spec_enabled ? "true" : "false")
        << ",\"spec_mode\":\"" << json_escape(hs.spec_mode) << "\""
        << ",\"spec_acc\":" << hs.spec_acc
-       << ",\"spec_draft\":" << hs.spec_draft;
+       << ",\"spec_draft\":" << hs.spec_draft
+       << ",\"loras_enabled\":" << (hs.loras_enabled ? "true" : "false")
+       << ",\"loras\":" << format_active_loras_json_array(hs.active_loras)
+       << ",\"image_gen_enabled\":" << (hs.image_gen_enabled ? "true" : "false")
+       << ",\"image_arch\":\"" << json_escape(hs.image_arch) << "\"";
     os.precision(1);
     if (hs.spec_draft > 0) os << ",\"spec_pct\":" << (100.0 * (double)hs.spec_acc / (double)hs.spec_draft);
     else os << ",\"spec_pct\":null";
@@ -1286,6 +2143,16 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
     const char* env_models_dir = std::getenv("OROCHI_MODELS_DIR");
     std::string explicit_models_dir = !cfg.models_dir.empty() ? cfg.models_dir : (env_models_dir ? env_models_dir : "");
     fs::path models_root = derive_models_root(cfg.initial_model_spec, explicit_models_dir);
+    const char* env_loras_dir = std::getenv("OROCHI_LORAS_DIR");
+    std::string explicit_loras_dir = !cfg.loras_dir.empty() ? cfg.loras_dir : (env_loras_dir ? env_loras_dir : "");
+    fs::path loras_root = resolve_loras_root_dir(explicit_loras_dir); // [v2.2-lora-api]
+    const bool image_gen_enabled = (!cfg.dit_path.empty() && !cfg.vae_path.empty() && !cfg.te_path.empty());
+    std::string image_arch_label;
+    if (image_gen_enabled) {
+        if (is_flux3_dit_gguf(cfg.dit_path)) image_arch_label = "flux3";
+        else if (is_qwen21_dit_gguf(cfg.dit_path)) image_arch_label = "qwen-image-2.1";
+        else image_arch_label = "z-image-turbo";
+    }
     std::error_code ec0;
     fs::path current_canon = fs::canonical(fs::path(cfg.initial_model_spec), ec0);
     if (ec0) current_canon.clear();
@@ -1295,12 +2162,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                                ? path_to_posix_rel(current_canon, models_root) : model_name;
     bool can_hot_switch = !models_root.empty() && fs::is_directory(models_root, ec0) && !ec0;
     const bool auth_enabled = !cfg.api_key.empty();
+    std::vector<std::string> active_lora_specs = cfg.lora_specs; // [v2.2-lora-api]
 
-    printf("[BLACKADDER HTTP] Live on http://%s:%d | model=%s | alias=%s | auth=%s | root=%s | 0%% Python · 0%% CUDA\n",
+    printf("[BLACKADDER HTTP] Live on http://%s:%d | model=%s | alias=%s | auth=%s | root=%s | loras=%s | 0%% Python · 0%% CUDA\n",
            cfg.host.c_str(), cfg.port, model_name.c_str(),
            cfg.alias.empty() ? "-" : cfg.alias.c_str(),
            auth_enabled ? "ON" : "OFF",
-           can_hot_switch ? models_root.string().c_str() : "(disabled)");
+           can_hot_switch ? models_root.string().c_str() : "(disabled)",
+           !loras_root.empty() ? loras_root.string().c_str() : "(disabled)");
     fflush(stdout);
 
     std::mutex gpu_mu;
@@ -1335,7 +2204,18 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             hs.vram_total_gib = (double)eng_ptr->total_vram_bytes / 1073741824.0;
             hs.max_ctx = eng_ptr->max_ctx;
             hs.kv_mode = read_kv_mode(*eng_ptr);
-            hs.loras = eng_ptr->lora_specs; // [v1.2-platform]
+            hs.loras.clear();
+            hs.active_loras.clear();
+            for (const auto& sp : eng_ptr->lora_specs) { // [v2.2-lora-api] sanitized (never leak host paths)
+                ActiveLoraInfo ai = sanitize_lora_spec_info(sp, loras_root);
+                if (!ai.name.empty()) {
+                    hs.loras.push_back(format_active_lora_display(ai));
+                    hs.active_loras.push_back(std::move(ai));
+                }
+            }
+            hs.loras_enabled = !loras_root.empty();
+            hs.image_gen_enabled = image_gen_enabled;
+            hs.image_arch = image_arch_label;
             hs.default_temp = eng_ptr->model.cfg.default_temp > 0.0f ? eng_ptr->model.cfg.default_temp : 0.6f;
             hs.default_top_p = eng_ptr->model.cfg.default_top_p > 0.0f ? eng_ptr->model.cfg.default_top_p : 0.95f;
             hs.default_top_k = eng_ptr->model.cfg.default_top_k > 0 ? eng_ptr->model.cfg.default_top_k : 20;
@@ -1400,24 +2280,28 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         return tok.encode(chat);
     };
 
-    auto load_model_pair = [&](const fs::path& target_canon, std::unique_ptr<DenseVulkanEngine>& out_eng,
+    auto load_model_pair = [&](const fs::path& target_canon, const std::vector<std::string>& next_lora_specs,
+                               std::unique_ptr<DenseVulkanEngine>& out_eng,
                                std::unique_ptr<BpeTokenizer>& out_tok, std::string& out_err) -> bool {
         std::string spec = target_canon.string();
         auto nt = std::make_unique<BpeTokenizer>();
-        if (!gguf::load_tokenizer_from_gguf(spec, *nt)) {
-            out_err = "Failed to load GGUF tokenizer";
+        bool tok_ok = gguf::is_gguf_spec(spec)
+            ? gguf::load_tokenizer_from_gguf(spec, *nt)
+            : nt->load(spec);
+        if (!tok_ok) {
+            out_err = "Failed to load model tokenizer";
             return false;
         }
         auto ne = std::make_unique<DenseVulkanEngine>();
         ne->requested_gpu_idx = cfg.gpu_idx;
         ne->ngram_spec_enabled = cfg.ngram_spec;
-        ne->lora_specs = cfg.lora_specs;       // [v1.2-platform]
+        ne->lora_specs = next_lora_specs;      // [v2.2-lora-api] per-load multi-LoRA stack
         ne->mmproj_path = cfg.mmproj_path;     // [v2.0-vision]
         ne->mtp_draft_max = cfg.mtp_draft_max; // [v1.2-mtp]
         ne->mtp_disabled = cfg.no_mtp;         // [v1.2-mtp]
         if (!ne->load_model(spec, "", cfg.ctx, cfg.threads, cfg.use_cache)) {
             teardown_vulkan_engine(*ne);
-            out_err = "Engine load_model failed (check VRAM / GGUF compatibility)";
+            out_err = "Engine load_model failed (check VRAM / GGUF / LoRA compatibility)";
             return false;
         }
         register_eos_tokens(*nt, ne->model.cfg);
@@ -1427,7 +2311,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         return true;
     };
 
-    auto perform_model_switch = [&](const fs::path& target_canon, std::string& out_err, bool& out_restored,
+    auto perform_model_switch = [&](const fs::path& target_canon, const std::vector<std::string>& next_lora_specs,
+                                    std::string& out_err, bool& out_restored,
                                     double& out_sw_sec, std::string& out_prev_name) -> bool {
         // Cancel and join any running generation thread BEFORE locking gpu_mu (zero UAF / deadlock!)
         bg.cancel_req.store(true);
@@ -1444,6 +2329,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         fs::path prev_canon = current_canon;
         out_prev_name = model_name;
         std::string prev_rel = current_rel_id;
+        std::vector<std::string> prev_loras = active_lora_specs;
         out_err.clear();
         out_restored = false;
         bool ok = false;
@@ -1460,17 +2346,20 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             }
             tok_ptr.reset();
 
-            printf("[BLACKADDER SWITCH] Unloaded '%s' -> loading '%s' ...\n",
-                   out_prev_name.c_str(), target_canon.string().c_str());
+            printf("[BLACKADDER SWITCH] Unloaded '%s' -> loading '%s' (loras=%zu) ...\n",
+                   out_prev_name.c_str(), target_canon.string().c_str(), next_lora_specs.size());
             fflush(stdout);
 
             std::unique_ptr<DenseVulkanEngine> next_eng;
             std::unique_ptr<BpeTokenizer> next_tok;
-            if (load_model_pair(target_canon, next_eng, next_tok, out_err)) {
+            if (load_model_pair(target_canon, next_lora_specs, next_eng, next_tok, out_err)) {
                 eng_ptr = std::move(next_eng);
                 tok_ptr = std::move(next_tok);
                 current_canon = target_canon;
-                current_rel_id = path_to_posix_rel(current_canon, models_root);
+                active_lora_specs = next_lora_specs;
+                current_rel_id = (!models_root.empty() && is_path_within_root(current_canon, models_root))
+                               ? path_to_posix_rel(current_canon, models_root)
+                               : make_display_name(current_canon.string(), models_root);
                 model_name = (!cfg.alias.empty() && !initial_canon.empty() && current_canon == initial_canon) ? cfg.alias : current_rel_id;
                 ok = true;
             } else {
@@ -1480,12 +2369,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     std::string rb_err;
                     std::unique_ptr<DenseVulkanEngine> rb_eng;
                     std::unique_ptr<BpeTokenizer> rb_tok;
-                    if (load_model_pair(prev_canon, rb_eng, rb_tok, rb_err)) {
+                    if (load_model_pair(prev_canon, prev_loras, rb_eng, rb_tok, rb_err)) {
                         eng_ptr = std::move(rb_eng);
                         tok_ptr = std::move(rb_tok);
                         current_canon = prev_canon;
                         current_rel_id = prev_rel;
                         model_name = out_prev_name;
+                        active_lora_specs = prev_loras;
                         out_restored = true;
                     }
                 }
@@ -1543,7 +2433,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             return false;
         }
         std::string sw_err, prev_name; bool restored = false; double sw_sec = 0.0;
-        if (!perform_model_switch(target_canon, sw_err, restored, sw_sec, prev_name)) {
+        if (!perform_model_switch(target_canon, cfg.lora_specs, sw_err, restored, sw_sec, prev_name)) {
             out_err_code = 500;
             out_err_json = "{\"error\":{\"message\":\"Auto-switch failed: " + json_escape(sw_err) + "\",\"type\":\"server_error\"}}";
             return false;
@@ -1710,7 +2600,9 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (li > 0) os << ',';
                 os << '"' << json_escape(hs.loras[li]) << '"';
             }
-            os << "],\"build_info\":\"BLACKADDER v2.2 (Vulkan 1.2)\"}";
+            os << "],\"active_loras\":" << format_active_loras_json_array(hs.active_loras)
+               << ",\"loras_dir_configured\":" << (hs.loras_enabled ? "true" : "false")
+               << ",\"build_info\":\"BLACKADDER v2.2 (Vulkan 1.2)\"}";
             reply_http(200, os.str());
             continue;
         }
@@ -1746,7 +2638,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 first = false;
                 os << "{\"id\":\"" << json_escape(id) << "\",\"object\":\"model\",\"owned_by\":\"blackadder\"";
                 if (is_active) {
-                    os << ",\"meta\":{\"n_ctx_train\":" << hs.max_ctx << "}";
+                    os << ",\"meta\":{\"n_ctx_train\":" << hs.max_ctx << "}"
+                       << ",\"loras\":" << format_active_loras_json_array(hs.active_loras);
                 }
                 os << "}";
             };
@@ -1760,6 +2653,101 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             }
             os << "]}";
             reply_http(200, os.str(), is_head);
+            continue;
+        }
+        if ((method == "GET" || is_head) && req_path == "/v1/loras") { // [v2.2-lora-api]
+            auto items = scan_loras_catalog(loras_root);
+            reply_http(200, format_loras_list_json(items, !loras_root.empty()), is_head);
+            continue;
+        }
+        if (method == "POST" && req_path == "/v1/models/load") { // [v2.2-lora-api] Hot-swap LLM + Multi-LoRA stack
+            if (is_switching.load()) {
+                reply_http(409, "{\"ok\":false,\"error\":\"Model switch already in progress\"}");
+                continue;
+            }
+            ModelLoadParsedRequest lreq;
+            std::string perr;
+            int pcode = 200;
+            if (!parse_model_load_request(body_str, loras_root, lreq, perr, pcode)) {
+                reply_http(pcode, "{\"ok\":false,\"error\":\"" + json_escape(perr) + "\"}");
+                continue;
+            }
+            fs::path target_canon;
+            if (!lreq.has_model) {
+                if (current_canon.empty()) {
+                    reply_http(503, "{\"ok\":false,\"error\":\"No active model available to reload\"}");
+                    continue;
+                }
+                target_canon = current_canon;
+            } else {
+                bool matches_current = (!current_canon.empty() && lreq.model_path.empty() &&
+                    (lreq.model_id == model_name || lreq.model_id == current_rel_id ||
+                     (!cfg.alias.empty() && lreq.model_id == cfg.alias) ||
+                     lreq.model_id == current_canon.filename().string()));
+                if (matches_current) {
+                    target_canon = current_canon;
+                } else if (!can_hot_switch) {
+                    reply_http(403, "{\"ok\":false,\"error\":\"Hot model switching disabled (no models root)\"}");
+                    continue;
+                } else {
+                    std::string val_err;
+                    if (!validate_switch_target(models_root, lreq.model_id, lreq.model_path, target_canon, val_err)) {
+                        bool resolved_cat = false;
+                        if (!lreq.model_id.empty() && lreq.model_path.empty()) {
+                            ScannedModel hit; bool is_trav = false;
+                            auto cat = scan_models_dir(models_root, current_canon);
+                            if (match_model_in_catalog(cat, lreq.model_id, hit, is_trav) && !is_trav) {
+                                resolved_cat = validate_switch_target(models_root, hit.id, "", target_canon, val_err);
+                            }
+                        }
+                        if (!resolved_cat) {
+                            reply_http(403, "{\"ok\":false,\"error\":\"" + json_escape(val_err) + "\"}");
+                            continue;
+                        }
+                    }
+                }
+            }
+            std::vector<std::string> next_loras = lreq.has_loras
+                ? lreq.resolved_lora_specs
+                : ((!current_canon.empty() && target_canon == current_canon) ? active_lora_specs : cfg.lora_specs);
+
+            if (!current_canon.empty() && target_canon == current_canon && next_loras == active_lora_specs && eng_ptr && tok_ptr) {
+                HealthSnapshot hs;
+                { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
+                std::ostringstream os;
+                os << "{\"ok\":true,\"already_active\":true,\"switch_sec\":0"
+                   << ",\"model\":\"" << json_escape(hs.model) << "\""
+                   << ",\"id\":\"" << json_escape(hs.id) << "\""
+                   << ",\"loras\":" << format_active_loras_json_array(hs.active_loras)
+                   << ",\"health\":" << format_health_json(hs, false, cfg.alias, auth_enabled) << "}";
+                reply_http(200, os.str());
+                continue;
+            }
+            std::string load_err, prev_name;
+            bool restored = false;
+            double sw_sec = 0.0;
+            bool ok = perform_model_switch(target_canon, next_loras, load_err, restored, sw_sec, prev_name);
+            if (ok) {
+                HealthSnapshot hs;
+                { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
+                std::ostringstream os;
+                os.setf(std::ios::fixed);
+                os.precision(2);
+                os << "{\"ok\":true,\"switch_sec\":" << sw_sec
+                   << ",\"model\":\"" << json_escape(hs.model) << "\""
+                   << ",\"id\":\"" << json_escape(hs.id) << "\""
+                   << ",\"warm_cache\":" << (hs.warm_cache ? "true" : "false")
+                   << ",\"loras\":" << format_active_loras_json_array(hs.active_loras)
+                   << ",\"health\":" << format_health_json(hs, false, cfg.alias, auth_enabled) << "}";
+                printf("[BLACKADDER LOAD] Ready '%s' (loras=%zu) in %.2fs (VRAM %.2f GiB)\n",
+                       hs.model.c_str(), hs.active_loras.size(), sw_sec, hs.vram_gib);
+                fflush(stdout);
+                reply_http(200, os.str());
+            } else {
+                reply_http(500, "{\"ok\":false,\"error\":\"" + json_escape(load_err) +
+                           "\",\"restored\":" + (restored ? "true" : "false") +
+                           ",\"model\":\"" + json_escape(restored ? prev_name : "") + "\"}");
+            }
             continue;
         }
         // Ollama Drop-In REST Compatibility (zero collision with /api/start|poll|stop|models|switch|reset_cache)
@@ -1876,29 +2864,48 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 reply_http(403, "{\"ok\":false,\"error\":\"Hot model switching disabled (no models root)\"}");
                 continue;
             }
-            std::string req_id, req_path_arg;
-            parse_json_string_field(body_str, "id", req_id);
-            if (req_id.empty()) parse_json_string_field(body_str, "model", req_id);
-            parse_json_string_field(body_str, "path", req_path_arg);
-
-            fs::path target_canon;
-            std::string val_err;
-            if (!validate_switch_target(models_root, req_id, req_path_arg, target_canon, val_err)) {
-                reply_http(403, "{\"ok\":false,\"error\":\"" + json_escape(val_err) + "\"}");
+            if (is_switching.load()) {
+                reply_http(409, "{\"ok\":false,\"error\":\"Model switch already in progress\"}");
                 continue;
             }
-            if (!current_canon.empty() && target_canon == current_canon && eng_ptr && tok_ptr) {
+            ModelLoadParsedRequest lreq;
+            std::string perr;
+            int pcode = 200;
+            if (!parse_model_load_request(body_str, loras_root, lreq, perr, pcode)) {
+                reply_http(pcode, "{\"ok\":false,\"error\":\"" + json_escape(perr) + "\"}");
+                continue;
+            }
+            fs::path target_canon;
+            if (!lreq.has_model) {
+                if (current_canon.empty()) {
+                    reply_http(403, "{\"ok\":false,\"error\":\"Missing 'id' or 'path' field\"}");
+                    continue;
+                }
+                target_canon = current_canon;
+            } else {
+                std::string val_err;
+                if (!validate_switch_target(models_root, lreq.model_id, lreq.model_path, target_canon, val_err)) {
+                    reply_http(403, "{\"ok\":false,\"error\":\"" + json_escape(val_err) + "\"}");
+                    continue;
+                }
+            }
+            std::vector<std::string> next_loras = lreq.has_loras
+                ? lreq.resolved_lora_specs
+                : ((!current_canon.empty() && target_canon == current_canon) ? active_lora_specs : cfg.lora_specs);
+
+            if (!current_canon.empty() && target_canon == current_canon && next_loras == active_lora_specs && eng_ptr && tok_ptr) {
                 HealthSnapshot hs;
                 { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
                 reply_http(200, "{\"ok\":true,\"already_active\":true,\"switch_sec\":0,\"model\":\"" +
-                           json_escape(hs.model) + "\",\"id\":\"" + json_escape(hs.id) + "\"}");
+                           json_escape(hs.model) + "\",\"id\":\"" + json_escape(hs.id) +
+                           "\",\"loras\":" + format_active_loras_json_array(hs.active_loras) + "}");
                 continue;
             }
 
             std::string load_err, prev_name;
             bool restored = false;
             double sw_sec = 0.0;
-            bool ok = perform_model_switch(target_canon, load_err, restored, sw_sec, prev_name);
+            bool ok = perform_model_switch(target_canon, next_loras, load_err, restored, sw_sec, prev_name);
             if (ok) {
                 HealthSnapshot hs;
                 { std::lock_guard<std::mutex> mlk(meta_mu); hs = health; }
@@ -1909,9 +2916,10 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                    << ",\"model\":\"" << json_escape(hs.model) << "\""
                    << ",\"id\":\"" << json_escape(hs.id) << "\""
                    << ",\"warm_cache\":" << (hs.warm_cache ? "true" : "false")
+                   << ",\"loras\":" << format_active_loras_json_array(hs.active_loras)
                    << ",\"health\":" << format_health_json(hs, false, cfg.alias, auth_enabled) << "}";
-                printf("[BLACKADDER SWITCH] Ready '%s' in %.2fs (VRAM %.2f GiB)\n",
-                       hs.model.c_str(), sw_sec, hs.vram_gib);
+                printf("[BLACKADDER SWITCH] Ready '%s' (loras=%zu) in %.2fs (VRAM %.2f GiB)\n",
+                       hs.model.c_str(), hs.active_loras.size(), sw_sec, hs.vram_gib);
                 fflush(stdout);
                 reply_http(200, os.str());
             } else {
@@ -1929,75 +2937,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             reply_http(code, resp);
             continue;
         }
-        if (method == "POST" && req_path == "/v1/images/generations") { // [v2.0-image]
-            if (cfg.dit_path.empty() || cfg.vae_path.empty() || cfg.te_path.empty()) {
-                reply_http(503, "{\"error\":{\"message\":\"Image generation not configured (pass --dit, --vae, --te)\",\"type\":\"server_error\"}}");
-                continue;
-            }
+        if (method == "POST" && req_path == "/v1/images/generations") { // [v2.0-image] [v2.2-flux3] [v2.2-lora-api]
             ZImageRequest ireq;
-            ireq.dit_path = cfg.dit_path;
-            ireq.vae_path = cfg.vae_path;
-            ireq.te_path  = cfg.te_path;
-            ireq.threads  = cfg.threads;
-            ireq.gpu_idx  = cfg.gpu_idx;
-            ireq.use_cache = cfg.use_cache;
-            ireq.lora_specs = cfg.lora_specs;
-            if (!parse_json_string_field(body_str, "prompt", ireq.prompt) || ireq.prompt.empty()) {
-                reply_http(400, "{\"error\":{\"message\":\"Missing required field 'prompt'\",\"type\":\"invalid_request_error\"}}");
-                continue;
-            }
-            std::string sz_str;
-            if (parse_json_string_field(body_str, "size", sz_str)) {
-                int w = 0, h = 0;
-                if (std::sscanf(sz_str.c_str(), "%dx%d", &w, &h) == 2 || std::sscanf(sz_str.c_str(), "%dX%d", &w, &h) == 2) {
-                    ireq.width = w; ireq.height = h;
-                }
-            }
-            if (parse_json_int_field(body_str, "steps", ireq.steps)) ireq.steps_explicit = true;
-            double sh_d = 3.0;
-            if (parse_json_double_field(body_str, "shift", sh_d)) { ireq.shift = (float)sh_d; ireq.shift_explicit = true; }
-            double sd_d = 42.0;
-            if (parse_json_double_field(body_str, "seed", sd_d)) ireq.seed = (uint64_t)(sd_d >= 0.0 ? sd_d : 42.0);
-            // [v2.1-qwen-image] Optional Qwen-Image-2.1 request parameters
-            parse_json_string_field(body_str, "negative_prompt", ireq.neg_prompt);
-            if (ireq.neg_prompt.empty()) parse_json_string_field(body_str, "neg_prompt", ireq.neg_prompt);
-            double cfg_d = -1.0;
-            if (parse_json_double_field(body_str, "cfg_scale", cfg_d) || parse_json_double_field(body_str, "cfg", cfg_d))
-                ireq.cfg = (float)cfg_d;
-            double st_d = 0.75;
-            if (parse_json_double_field(body_str, "strength", st_d)) ireq.strength = (float)st_d;
-            parse_json_bool_field(body_str, "rgba", ireq.rgba);
-            bool no_pc = false;
-            if (parse_json_bool_field(body_str, "no_prefix_cache", no_pc) && no_pc) ireq.use_prefix_cache = false;
-            bool pc_en = true;
-            if (parse_json_bool_field(body_str, "prefix_cache", pc_en)) ireq.use_prefix_cache = pc_en;
-            ireq.mmproj_path = cfg.mmproj_path; // never accept server filesystem paths from HTTP JSON
-            std::vector<std::string> raw_refs;
-            parse_json_string_array_field(body_str, "ref_images", raw_refs, 4);
-            if (raw_refs.empty()) {
-                std::string single_ref;
-                if (parse_json_string_field(body_str, "ref", single_ref) && !single_ref.empty())
-                    raw_refs.push_back(single_ref);
-            }
-            bool bad_ref = false;
-            std::string ref_err;
-            for (const auto& uri : raw_refs) {
-                std::vector<uint8_t> img_bytes;
-                std::string mime;
-                if (!vision::parse_data_image_uri(uri, img_bytes, mime, ref_err)) {
-                    bad_ref = true;
-                    break;
-                }
-                if (mime != "image/png" && mime != "image/jpeg" && mime != "image/jpg" &&
-                    mime != "image/webp" && mime != "image/gif") {
-                    ref_err = "Unsupported ref image MIME type (allowed: png, jpeg, webp, gif)";
-                    bad_ref = true;
-                    break;
-                }
-                ireq.ref_encoded_mem.push_back(std::move(img_bytes));
-            }
-            if (bad_ref) {
-                reply_http(400, "{\"error\":{\"message\":\"" + json_escape(ref_err) + "\",\"type\":\"invalid_request_error\"}}");
+            std::vector<ActiveLoraInfo> used_loras;
+            std::string perr;
+            int pcode = 200;
+            if (!parse_image_generation_request(body_str, cfg, loras_root, ireq, used_loras, perr, pcode)) {
+                const char* etype = (pcode == 503) ? "server_error" : "invalid_request_error";
+                reply_http(pcode, "{\"error\":{\"message\":\"" + json_escape(perr) + "\",\"type\":\"" + etype + "\"}}");
                 continue;
             }
             std::lock_guard<std::mutex> lk(gpu_mu);
@@ -2009,6 +2956,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             std::string b64 = base64_encode_bytes(ires.png_bytes.data(), ires.png_bytes.size());
             std::ostringstream os;
             os << "{\"created\":" << (long long)std::time(nullptr)
+               << ",\"arch\":\"" << json_escape(ires.arch) << "\""
+               << ",\"loras\":" << format_active_loras_json_array(used_loras)
                << ",\"data\":[{\"b64_json\":\"" << b64 << "\"}]}";
             reply_http(200, os.str());
             continue;

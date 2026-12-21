@@ -178,7 +178,6 @@ int main(int argc, char** argv) {
     if (is_imagine_cmd) { // [v2.0-image]
         ZImageRequest ireq;
         std::string out_path = "out.png";
-        bool strength_explicit = false; // [v2.2-flux3]
         ireq.gpu_idx = cli_gpu_idx;
         ireq.threads = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
         for (int i = 2; i < argc; ++i) {
@@ -195,7 +194,7 @@ int main(int argc, char** argv) {
             else if (a == "--cfg" && i + 1 < argc) ireq.cfg = std::strtof(argv[++i], nullptr); // [v2.1-qwen-image]
             else if (a == "--neg-prompt" && i + 1 < argc) ireq.neg_prompt = argv[++i]; // [v2.1-qwen-image]
             else if (a == "--ref" && i + 1 < argc) ireq.ref_paths.push_back(argv[++i]); // [v2.1-qwen-image]
-            else if (a == "--strength" && i + 1 < argc) { ireq.strength = std::strtof(argv[++i], nullptr); strength_explicit = true; } // [v2.1-qwen-image] [v2.2-flux3]
+            else if (a == "--strength" && i + 1 < argc) { ireq.strength = std::strtof(argv[++i], nullptr); ireq.strength_explicit = true; } // [v2.1-qwen-image] [v2.2-flux3]
             else if (a == "--mmproj" && i + 1 < argc) ireq.mmproj_path = argv[++i]; // [v2.1-qwen-image]
             else if (a == "--rgba") ireq.rgba = true; // [v2.1-qwen-image]
             else if (a == "--no-prefix-cache") ireq.use_prefix_cache = false; // [v2.1-qwen-image]
@@ -206,9 +205,7 @@ int main(int argc, char** argv) {
             else if ((a == "-o" || a == "--output") && i + 1 < argc) out_path = argv[++i];
         }
         if (ireq.prompt.empty()) ireq.prompt = "A photorealistic cybernetic black viper coiled around an AMD graphics card on a dark workbench, neon emerald accents, dramatic studio lighting";
-        ZImageResult ires = is_flux3_dit_gguf(ireq.dit_path)
-            ? run_flux3_pipeline_impl<ZImageRequest, ZImageResult>(ireq, strength_explicit, teardown_vulkan_engine)
-            : run_z_image_pipeline(ireq);
+        ZImageResult ires = run_z_image_pipeline(ireq);
         if (!ires.ok) {
             fprintf(stderr, "[IMAGINE ERR] %s\n", ires.error.c_str());
             return 1;
@@ -249,7 +246,7 @@ int main(int argc, char** argv) {
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--mmproj <mmproj.gguf> --image <img.jpg>] [--lora <path[:scale]>] [--gpu <idx>] [--mtp-draft N] [--no-mtp]\n", argv[0]); // [v2.0-vision]
-        printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144]\n", argv[0]);
+        printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144] [--models-dir <dir>] [--loras-dir <dir>]\n", argv[0]);
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
         printf("  %s compose --dit <acestep.gguf> --vae <vae.gguf> --te <qwen3-emb.gguf> --caption \"...\" [--lyrics \"...\"] [--duration 15] [--steps 8] [--seed 42] [--lora <path[:scale]>] [--gpu <idx>] -o out.wav\n", argv[0]); // [v2.0-audio]
@@ -257,8 +254,9 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::string prompt, dec_req, models_dir, host = "0.0.0.0", alias, api_key;
+    std::string prompt, dec_req, models_dir, loras_dir, host = "0.0.0.0", alias, api_key;
     if (const char* ek = std::getenv("OROCHI_API_KEY")) api_key = ek;
+    if (const char* el = std::getenv("OROCHI_LORAS_DIR")) loras_dir = el;
     int port = 0, ctx = 0, max_tok = 32768, dec_repeat = 1;
     int threads = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
     float temp = 0.0f;
@@ -295,6 +293,8 @@ int main(int argc, char** argv) {
         else if (a == "--temp" && i + 1 < argc) { temp = std::strtof(argv[++i], nullptr); has_cli_temp = true; }
         else if (a == "--gpu" && i + 1 < argc) cli_gpu_idx = std::atoi(argv[++i]);
         else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
+        else if (a == "--loras-dir" && i + 1 < argc) loras_dir = argv[++i]; // [v2.2-lora-api]
+        else if (a.rfind("--loras-dir=", 0) == 0) loras_dir = a.substr(12); // [v2.2-lora-api]
         else if (a == "--lora" && i + 1 < argc) lora_specs.push_back(argv[++i]); // [v1.2-platform]
         else if (a == "--dit" && i + 1 < argc) dit_path = argv[++i]; // [v2.0-image]
         else if (a == "--vae" && i + 1 < argc) vae_path = argv[++i]; // [v2.0-image]
@@ -439,6 +439,7 @@ int main(int argc, char** argv) {
         scfg.default_think = default_think;
         scfg.initial_model_spec = spec;
         scfg.models_dir = models_dir;
+        scfg.loras_dir = loras_dir;     // [v2.2-lora-api]
         scfg.ctx = ctx;
         scfg.threads = threads;
         scfg.use_cache = use_cache;

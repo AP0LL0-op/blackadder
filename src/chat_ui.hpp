@@ -1,5 +1,5 @@
 #pragma once
-// chat_ui.hpp — BLACKADDER v1.1 Tactical Dark Web Chat UI (Embedded · Zero-Dep · XSS-Safe · Safari-Proof)
+// chat_ui.hpp — BLACKADDER v2.2 Tactical Dark Web Chat UI (Embedded · Zero-Dep · XSS-Safe · Safari-Proof)
 // Based on 1picassoai/orochi (AGPL-3.0). 100% single-binary C++17 + Vulkan 1.2 (0% Python · 0% Node · 0% CDN).
 namespace orochi {
 
@@ -10,7 +10,7 @@ static const char* OROCHI_CHAT_UI_HTML = R"HTML(<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#070a0e">
-<title>BLACKADDER v2.1 — Vulkan 1.2 Tactical Desk</title>
+<title>BLACKADDER v2.2 — Vulkan 1.2 Tactical Desk</title>
 <style>
 :root{
   --bg:#070a0e;
@@ -38,7 +38,7 @@ static const char* OROCHI_CHAT_UI_HTML = R"HTML(<!doctype html>
   --sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
   --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
   --sidebar-w:282px;
-  --drawer-w:324px;
+  --drawer-w:352px;
 }
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;width:100%;height:100dvh;overflow:hidden;background:var(--bg);color:var(--fg);font-family:var(--sans);-webkit-font-smoothing:antialiased}
@@ -326,6 +326,25 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
 .preset-row button.on,.preset-row button:hover{border-color:var(--acc-bd);color:var(--acc);background:var(--acc-bg)}
 .dr-acts{display:flex;flex-direction:column;gap:6px}
 
+/* LoRA Stack Picker & Image Studio [v2.2-lora-api] */
+.lora-list{display:flex;flex-direction:column;gap:6px;max-height:210px;overflow-y:auto;padding-right:2px}
+.lora-item{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:7px 8px;display:flex;flex-direction:column;gap:5px}
+.lora-item.on{border-color:var(--acc-bd);background:rgba(78,242,176,.06)}
+.lora-top{display:flex;align-items:center;gap:6px;min-width:0}
+.lora-top input[type=checkbox]{accent-color:var(--acc);width:14px;height:14px;margin:0;flex-shrink:0;cursor:pointer}
+.lora-name{font-family:var(--mono);font-size:10.8px;font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+.lora-meta{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-family:var(--mono);font-size:9px;color:var(--dim)}
+.lora-sl-row{display:flex;align-items:center;gap:7px}
+.lora-sl-row input[type=range]{flex:1}
+.lora-sc-val{font-family:var(--mono);font-size:10px;font-weight:700;color:var(--acc);min-width:34px;text-align:right}
+.lora-acts{display:grid;grid-template-columns:1fr auto;gap:6px}
+.img-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.img-ref-row{display:flex;align-items:center;gap:6px;min-width:0}
+.img-ref-lbl{font-family:var(--mono);font-size:9.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+.img-preview{display:none;flex-direction:column;gap:6px;margin-top:2px}
+.img-preview.show{display:flex}
+.img-preview img{width:100%;height:auto;border-radius:7px;border:1px solid var(--line2);background:#05070b}
+
 /* Toast */
 .toast{
   position:fixed;bottom:76px;left:50%;transform:translateX(-50%) translateY(10px);
@@ -367,7 +386,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
         </div>
         <div class="logo-txt">
           <span class="logo-title">BLACKADDER</span>
-          <span class="logo-sub">v1.1 · VULKAN 1.2</span>
+          <span class="logo-sub">v2.2 · VULKAN 1.2</span>
         </div>
       </div>
       <button class="icon-btn acc" id="newChatBtn" type="button" title="New Chat">+ New</button>
@@ -415,6 +434,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
             <span class="mc-name" id="mname">Connecting...</span>
             <span class="mc-q" id="mquant"></span>
             <span class="badge warm" id="mcache" style="display:none">WARM</span>
+            <span class="badge info" id="mlora" style="display:none"></span>
           </div>
         </div>
         <div class="top-right">
@@ -499,6 +519,51 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
         <button class="icon-btn" id="resetDefBtn" type="button">Reset to Model Defaults</button>
       </div>
 
+      <div class="ctl-grp" id="loraGrp">
+        <div class="ctl-lbl">
+          <span>LoRA Stack</span>
+          <span style="display:inline-flex;align-items:center;gap:6px">
+            <span class="ctl-val" id="loraCnt">0 selected</span>
+            <button class="icon-btn" id="refreshLorasBtn" type="button" title="Rescan /v1/loras" style="padding:2px 6px">↻</button>
+          </span>
+        </div>
+        <div class="lora-list" id="loraList"><div class="seg-note">Scanning /v1/loras...</div></div>
+        <div class="lora-acts">
+          <button class="icon-btn acc" id="applyLorasBtn" type="button">Apply to LLM</button>
+          <button class="icon-btn" id="clearLorasBtn" type="button">Clear</button>
+        </div>
+        <div class="seg-note" id="loraActiveNote">Active LLM LoRAs: none</div>
+      </div>
+
+      <div class="ctl-grp" id="imgGenGrp">
+        <div class="ctl-lbl">
+          <span>Image Studio</span>
+          <span class="badge mut" id="imgArchBadge">OFF</span>
+        </div>
+        <textarea class="sys-in" id="imgPrompt" style="min-height:62px" placeholder="Image prompt (applies selected LoRA stack above)..."></textarea>
+        <div class="img-grid">
+          <select class="sel-in" id="imgSizeSel" title="Image size">
+            <option value="512x512">512×512</option>
+            <option value="768x768">768×768</option>
+            <option value="1024x1024" selected>1024×1024</option>
+            <option value="1024x576">1024×576</option>
+            <option value="576x1024">576×1024</option>
+            <option value="768x512">768×512</option>
+          </select>
+          <input type="number" class="num-in" id="imgStepsIn" min="1" max="100" placeholder="Steps (auto)">
+          <input type="number" class="num-in" id="imgSeedIn" min="0" value="42" placeholder="Seed">
+          <input type="number" class="num-in" id="imgStrengthIn" min="0.05" max="1" step="0.05" value="0.75" placeholder="I2I str">
+        </div>
+        <div class="img-ref-row">
+          <input type="file" id="imgRefIn" accept="image/*" style="display:none">
+          <button class="icon-btn" id="imgRefBtn" type="button">Ref Image</button>
+          <span class="img-ref-lbl" id="imgRefLbl">No I2I ref</span>
+          <button class="icon-btn" id="imgRefClr" type="button" style="display:none;padding:3px 6px">✕</button>
+        </div>
+        <button class="icon-btn acc" id="imgGenBtn" type="button" disabled>Generate Image</button>
+        <div class="img-preview" id="imgPreviewWrap"></div>
+      </div>
+
       <div class="ctl-grp">
         <div class="ctl-lbl"><span>System Prompt Preset</span></div>
         <div class="preset-row" id="presetRow">
@@ -578,18 +643,31 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   const sVram = $('s_vram'), sVramTot = $('s_vram_tot'), vramBar = $('vramBar');
   const sCtx = $('s_ctx'), sKv = $('s_kv'), sSpec = $('s_spec'), sSpecS = $('s_spec_s');
   const cCache = $('c_cache'), sCache = $('s_cache'), sSt = $('s_st');
-  const mname = $('mname'), mquant = $('mquant'), mcache = $('mcache'), gpuLbl = $('gpuLbl');
+  const mname = $('mname'), mquant = $('mquant'), mcache = $('mcache'), mlora = $('mlora'), gpuLbl = $('gpuLbl');
   const modelListEl = $('modelList'), switchBar = $('switchBar'), switchTxt = $('switchTxt');
   const chatListEl = $('chatList'), chatCountEl = $('chatCount'), ctlSummary = $('ctlSummary');
+  const loraListEl = $('loraList'), loraCntEl = $('loraCnt'), loraActiveNote = $('loraActiveNote');
+  const applyLorasBtn = $('applyLorasBtn'), clearLorasBtn = $('clearLorasBtn');
+  const imgArchBadge = $('imgArchBadge'), imgPromptEl = $('imgPrompt'), imgSizeSel = $('imgSizeSel');
+  const imgStepsIn = $('imgStepsIn'), imgSeedIn = $('imgSeedIn'), imgStrengthIn = $('imgStrengthIn');
+  const imgRefIn = $('imgRefIn'), imgRefLbl = $('imgRefLbl'), imgRefClr = $('imgRefClr');
+  const imgGenBtn = $('imgGenBtn'), imgPreviewWrap = $('imgPreviewWrap');
 
   let state = {
     chats: [],
     activeId: '',
     cfg: { rs: 'high', temp: 0.2, top_p: 0.95, max_tokens: 8192, preset: 'default', sys: '' },
-    health: { max_ctx: 32768, default_temp: 0.6, default_top_p: 0.95, supports_muse_rs: false, supports_thinking: true, vram_total_gib: 16 },
+    health: { max_ctx: 32768, default_temp: 0.6, default_top_p: 0.95, supports_muse_rs: false, supports_thinking: true, vram_total_gib: 16, loras: [], loras_enabled: false, image_gen_enabled: false, image_arch: '' },
     attachments: [],
     images: [], /* [v2.0-vision] */
     visionEnabled: false,
+    lorasCatalog: [], /* [v2.2-lora-api] */
+    lorasConfigured: false,
+    loraSel: new Map(), /* name -> { enabled, scale } */
+    loraSelTouched: false,
+    imgGenRunning: false,
+    imgRefDataUrl: '',
+    imgRefName: '',
     activeJob: 0,
     activeMsgId: '',
     activeThinkStarted: false,
@@ -1256,6 +1334,34 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     state.visionEnabled = !!h.vision; /* [v2.0-vision] */
     const vh = $('visHint'); if (vh) vh.style.display = state.visionEnabled ? 'inline' : 'none';
     if (fileIn) fileIn.accept = state.visionEnabled ? 'image/*,*/*' : '';
+    /* [v2.2-lora-api] Active LoRA badges & Image Studio status */
+    const activeLoras = Array.isArray(h.loras) ? h.loras : [];
+    if (mlora) {
+      mlora.style.display = activeLoras.length ? 'inline-flex' : 'none';
+      mlora.textContent = activeLoras.length + ' LoRA';
+    }
+    if (loraActiveNote) {
+      loraActiveNote.textContent = activeLoras.length
+        ? ('Active LLM LoRAs: ' + activeLoras.map(x => String(x.name || '') + ':' + Number(x.scale != null ? x.scale : 1).toFixed(2)).join(', '))
+        : 'Active LLM LoRAs: none';
+    }
+    if (!state.loraSelTouched && activeLoras.length) {
+      for (const al of activeLoras) {
+        if (al && al.name) {
+          const sc = Number.isFinite(Number(al.scale)) ? Math.max(0, Math.min(2, Number(al.scale))) : 1.0;
+          state.loraSel.set(String(al.name), { enabled: true, scale: sc });
+        }
+      }
+      renderLoras();
+    } else if (applyLorasBtn) {
+      updateLoraActionButtons();
+    }
+    if (imgArchBadge) {
+      const en = !!h.image_gen_enabled;
+      imgArchBadge.textContent = en ? String(h.image_arch || 'READY').toUpperCase() : 'OFF';
+      imgArchBadge.className = 'badge ' + (en ? 'warm' : 'mut');
+      if (imgGenBtn) imgGenBtn.disabled = !en || state.imgGenRunning || state.switching;
+    }
     syncControlsUI();
   }
 
@@ -1405,8 +1511,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   function renderHero() {
     const hero = document.createElement('div'); hero.className = 'hero';
     hero.innerHTML = '<div class="hero-badge"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#4ef2b0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v10l9 5 9-5V7z"/><path d="M8 12l4-4 4 4-4 4z"/></svg></div>' +
-      '<h1>BLACKADDER v2.1</h1>' +
-      '<p>Tactical pure Vulkan 1.2 inference desk — hot model switching, multi-channel reasoning drawers, and zero-dependency XSS-safe Markdown.</p>';
+      '<h1>BLACKADDER v2.2</h1>' +
+      '<p>Tactical pure Vulkan 1.2 inference desk — hot model &amp; multi-LoRA switching, native tool calling, multi-channel reasoning drawers, and zero-dependency XSS-safe Markdown.</p>';
     const chips = document.createElement('div'); chips.className = 'hero-chips';
     const starters = [
       ['Security Audit', 'Audit a C++ integer overflow / bounds check pattern and give a minimal remediation diff.'],
@@ -1723,6 +1829,232 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   }
 
   /* =====================================================================
+   * [v2.2-lora-api] Universal LoRA Stack Picker & Image Studio (100% XSS-safe)
+   * ===================================================================== */
+  function getSelectedLorasPayload() {
+    const out = [];
+    for (const item of state.lorasCatalog) {
+      const sel = state.loraSel.get(item.name);
+      if (sel && sel.enabled) {
+        const sc = Number.isFinite(sel.scale) ? Math.max(0, Math.min(2, sel.scale)) : 1.0;
+        out.push({ name: item.name, scale: Number(sc.toFixed(2)) });
+      }
+    }
+    return out;
+  }
+
+  function updateLoraActionButtons() {
+    const selList = getSelectedLorasPayload();
+    const activeCount = Array.isArray(state.health.loras) ? state.health.loras.length : 0;
+    if (loraCntEl) loraCntEl.textContent = selList.length + ' selected';
+    if (applyLorasBtn) {
+      applyLorasBtn.disabled = state.switching || (!state.lorasConfigured && activeCount === 0);
+      if (selList.length > 0) applyLorasBtn.textContent = 'Apply to LLM (' + selList.length + ')';
+      else if (activeCount > 0) applyLorasBtn.textContent = 'Unload LLM LoRAs';
+      else applyLorasBtn.textContent = 'Apply to LLM';
+    }
+    if (clearLorasBtn) clearLorasBtn.disabled = state.switching || selList.length === 0;
+  }
+
+  async function loadLoras() {
+    if (!loraListEl) return;
+    try {
+      const r = await apiFetch('/v1/loras', { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const d = await r.json();
+      state.lorasConfigured = !!(d && d.loras_dir_configured);
+      state.lorasCatalog = (d && Array.isArray(d.data)) ? d.data : [];
+      renderLoras();
+    } catch (err) {
+      loraListEl.innerHTML = '';
+      const msg = document.createElement('div'); msg.className = 'seg-note';
+      msg.textContent = 'LoRA scan failed: ' + (err.message || err);
+      loraListEl.appendChild(msg);
+      updateLoraActionButtons();
+    }
+  }
+
+  function renderLoras() {
+    if (!loraListEl) return;
+    loraListEl.innerHTML = '';
+    if (!state.lorasConfigured) {
+      const note = document.createElement('div'); note.className = 'seg-note';
+      note.textContent = 'Pass --loras-dir <dir> to discover & hot-swap LoRAs.';
+      loraListEl.appendChild(note);
+      updateLoraActionButtons();
+      return;
+    }
+    if (!state.lorasCatalog.length) {
+      const note = document.createElement('div'); note.className = 'seg-note';
+      note.textContent = 'No .safetensors / .gguf LoRAs found in --loras-dir.';
+      loraListEl.appendChild(note);
+      updateLoraActionButtons();
+      return;
+    }
+    for (const item of state.lorasCatalog) {
+      const name = String(item.name || '');
+      let sel = state.loraSel.get(name);
+      if (!sel) {
+        sel = { enabled: false, scale: 1.0 };
+        state.loraSel.set(name, sel);
+      }
+      const card = document.createElement('div');
+      card.className = 'lora-item' + (sel.enabled ? ' on' : '');
+
+      const top = document.createElement('div'); top.className = 'lora-top';
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!sel.enabled;
+      const nm = document.createElement('span'); nm.className = 'lora-name'; nm.textContent = name; nm.title = name;
+      top.appendChild(cb); top.appendChild(nm);
+
+      const meta = document.createElement('div'); meta.className = 'lora-meta';
+      const bArch = document.createElement('span'); bArch.className = 'badge info'; bArch.textContent = String(item.arch || 'unknown');
+      const bAlgo = document.createElement('span'); bAlgo.className = 'badge mut'; bAlgo.textContent = String(item.algo || 'lora');
+      meta.appendChild(bArch); meta.appendChild(bAlgo);
+      if (Number(item.rank) > 0) {
+        const bRank = document.createElement('span'); bRank.className = 'badge warm'; bRank.textContent = 'r' + String(item.rank);
+        meta.appendChild(bRank);
+      }
+      if (Number(item.bytes) > 0) {
+        const bSz = document.createElement('span'); bSz.textContent = fmtBytes(Number(item.bytes));
+        meta.appendChild(bSz);
+      }
+
+      const slRow = document.createElement('div'); slRow.className = 'lora-sl-row';
+      const rng = document.createElement('input');
+      rng.type = 'range'; rng.min = '0'; rng.max = '2'; rng.step = '0.05';
+      rng.value = Number(sel.scale).toFixed(2);
+      rng.disabled = !sel.enabled;
+      const scVal = document.createElement('span'); scVal.className = 'lora-sc-val';
+      scVal.textContent = Number(sel.scale).toFixed(2);
+      slRow.appendChild(rng); slRow.appendChild(scVal);
+
+      cb.addEventListener('change', () => {
+        state.loraSelTouched = true;
+        sel.enabled = cb.checked;
+        rng.disabled = !sel.enabled;
+        card.classList.toggle('on', sel.enabled);
+        updateLoraActionButtons();
+      });
+      rng.addEventListener('input', () => {
+        state.loraSelTouched = true;
+        sel.scale = Math.max(0, Math.min(2, Number(rng.value)));
+        scVal.textContent = sel.scale.toFixed(2);
+      });
+
+      card.appendChild(top);
+      card.appendChild(meta);
+      card.appendChild(slRow);
+      loraListEl.appendChild(card);
+    }
+    updateLoraActionButtons();
+  }
+
+  async function applyLorasToLlm() {
+    if (state.switching) return;
+    if (state.activeJob) await stopJob();
+    const stack = getSelectedLorasPayload();
+    state.switching = true;
+    const t0 = Date.now();
+    switchBar.classList.add('show');
+    switchTxt.textContent = 'Reloading LLM with ' + stack.length + ' LoRA(s)... (0.0s)';
+    sSt.textContent = 'LORA';
+    btn.disabled = true;
+    updateLoraActionButtons();
+    if (state.switchTimer) clearInterval(state.switchTimer);
+    state.switchTimer = setInterval(() => {
+      switchTxt.textContent = 'Reloading LLM with ' + stack.length + ' LoRA(s)... (' + ((Date.now() - t0) / 1000).toFixed(1) + 's)';
+    }, 100);
+    try {
+      const r = await apiFetch('/v1/models/load', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ loras: stack })
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+      if (d.health) updateHudFromHealth(d.health);
+      sCache.textContent = 'IDLE'; sCache.className = 'v dim'; cCache.classList.remove('hit');
+      sSt.textContent = 'READY';
+      toast(d.already_active
+        ? 'LoRA stack already active'
+        : ('Applied ' + stack.length + ' LoRA(s) in ' + (d.switch_sec || 0).toFixed(2) + 's'));
+    } catch (err) {
+      toast('LoRA reload failed: ' + (err.message || err), true);
+      sSt.textContent = 'READY';
+    } finally {
+      if (state.switchTimer) { clearInterval(state.switchTimer); state.switchTimer = null; }
+      state.switching = false;
+      switchBar.classList.remove('show');
+      btn.disabled = false;
+      await fetchHealth();
+      await loadModels();
+      updateLoraActionButtons();
+    }
+  }
+
+  async function generateImageFromUI() {
+    if (state.imgGenRunning || state.switching || !state.health.image_gen_enabled) return;
+    const promptTxt = (imgPromptEl ? imgPromptEl.value.trim() : '');
+    if (!promptTxt) { toast('Enter an image prompt first', true); return; }
+    state.imgGenRunning = true;
+    if (imgGenBtn) { imgGenBtn.disabled = true; imgGenBtn.textContent = 'Generating...'; }
+    try {
+      const payload = {
+        prompt: promptTxt,
+        size: imgSizeSel ? imgSizeSel.value : '1024x1024',
+        seed: Number(imgSeedIn && imgSeedIn.value !== '' ? imgSeedIn.value : 42)
+      };
+      if (imgStepsIn && imgStepsIn.value.trim() !== '') {
+        const st = Number(imgStepsIn.value);
+        if (Number.isFinite(st) && st >= 1) payload.steps = Math.round(st);
+      }
+      const stack = getSelectedLorasPayload();
+      if (state.lorasConfigured) payload.loras = stack;
+      if (state.imgRefDataUrl && isSafeDataImageUri(state.imgRefDataUrl)) {
+        payload.image = state.imgRefDataUrl;
+        const strVal = Number(imgStrengthIn ? imgStrengthIn.value : 0.75);
+        if (Number.isFinite(strVal)) payload.strength = Math.max(0.05, Math.min(1, strVal));
+      }
+      const r = await apiFetch('/v1/images/generations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const d = await r.json();
+      if (!r.ok || !d || !Array.isArray(d.data) || !d.data[0] || typeof d.data[0].b64_json !== 'string') {
+        throw new Error((d && d.error && d.error.message) || (d && d.error) || ('HTTP ' + r.status));
+      }
+      const b64 = d.data[0].b64_json;
+      if (!/^[A-Za-z0-9+/=\s]+$/.test(b64)) throw new Error('Invalid image payload');
+      const dataUri = 'data:image/png;base64,' + b64;
+      if (imgPreviewWrap) {
+        imgPreviewWrap.innerHTML = '';
+        const img = document.createElement('img');
+        img.src = dataUri;
+        img.alt = 'Generated image';
+        const dl = document.createElement('a');
+        dl.className = 'icon-btn';
+        dl.href = dataUri;
+        dl.download = 'blackadder-' + Date.now() + '.png';
+        dl.textContent = 'Download PNG (' + String(d.arch || 'image') + ')';
+        dl.style.textDecoration = 'none';
+        imgPreviewWrap.appendChild(img);
+        imgPreviewWrap.appendChild(dl);
+        imgPreviewWrap.classList.add('show');
+      }
+      toast('Generated image (' + String(d.arch || 'ok') + ')');
+    } catch (err) {
+      toast('Image generation failed: ' + (err.message || err), true);
+    } finally {
+      state.imgGenRunning = false;
+      if (imgGenBtn) {
+        imgGenBtn.textContent = 'Generate Image';
+        imgGenBtn.disabled = !state.health.image_gen_enabled || state.switching;
+      }
+    }
+  }
+
+  /* =====================================================================
    * File Attachments (Drag & Drop + Picker)
    * ===================================================================== */
   function isSafeDataImageUri(u) { /* [v2.0-vision] strict XSS-safe allowlist */
@@ -1820,7 +2152,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   }
   function exportMarkdown() {
     const c = getActiveChat();
-    const lines = ['# ' + (c.title || 'BLACKADDER Chat'), '', '_Exported from BLACKADDER v2.1 (' + (state.health.model || 'unknown') + ')_', ''];
+    const lines = ['# ' + (c.title || 'BLACKADDER Chat'), '', '_Exported from BLACKADDER v2.2 (' + (state.health.model || 'unknown') + ')_', ''];
     if (state.cfg.sys) lines.push('> System: ' + state.cfg.sys.replace(/\n/g, '\n> '), '');
     for (const m of c.messages) {
       if (m.role === 'user') lines.push('## Operator', '', m.content || '', '');
@@ -1836,7 +2168,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   }
   function exportJson() {
     const c = getActiveChat();
-    const payload = { app: 'BLACKADDER v2.1', model: state.health.model || '', config: state.cfg, chat: c };
+    const payload = { app: 'BLACKADDER v2.2', model: state.health.model || '', config: state.cfg, chat: c };
     const slug = (c.title || 'chat').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'chat';
     downloadBlob('blackadder-' + slug + '.json', 'application/json;charset=utf-8', JSON.stringify(payload, null, 2));
   }
@@ -1920,6 +2252,37 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     saveChats(); renderChatList(); renderMessages(true); closeMobileOverlays(); inp.focus();
   };
   $('refreshModelsBtn').onclick = () => { loadModels(); toast('Models rescanned'); };
+  if ($('refreshLorasBtn')) $('refreshLorasBtn').onclick = () => { loadLoras(); toast('LoRAs rescanned'); };
+  if (applyLorasBtn) applyLorasBtn.onclick = () => applyLorasToLlm();
+  if (clearLorasBtn) clearLorasBtn.onclick = () => {
+    state.loraSelTouched = true;
+    for (const [, v] of state.loraSel) v.enabled = false;
+    renderLoras();
+  };
+  if ($('imgRefBtn') && imgRefIn) $('imgRefBtn').onclick = () => imgRefIn.click();
+  if (imgRefIn) imgRefIn.onchange = () => {
+    const f = imgRefIn.files && imgRefIn.files[0];
+    imgRefIn.value = '';
+    if (!f) return;
+    if (f.size > 10 * 1024 * 1024) { toast('Ref image exceeds 10 MB cap', true); return; }
+    const rd = new FileReader();
+    rd.onload = () => {
+      const u = String(rd.result || '');
+      if (!isSafeDataImageUri(u)) { toast('Unsupported ref image format', true); return; }
+      state.imgRefDataUrl = u;
+      state.imgRefName = f.name || 'ref.png';
+      if (imgRefLbl) imgRefLbl.textContent = state.imgRefName;
+      if (imgRefClr) imgRefClr.style.display = 'inline-flex';
+    };
+    rd.onerror = () => toast('Failed reading ref image', true);
+    rd.readAsDataURL(f);
+  };
+  if (imgRefClr) imgRefClr.onclick = () => {
+    state.imgRefDataUrl = ''; state.imgRefName = '';
+    if (imgRefLbl) imgRefLbl.textContent = 'No I2I ref';
+    imgRefClr.style.display = 'none';
+  };
+  if (imgGenBtn) imgGenBtn.onclick = () => generateImageFromUI();
   $('expMdBtn').onclick = exportMarkdown;
   $('drExpMd').onclick = exportMarkdown;
   $('expJsonBtn').onclick = exportJson;
@@ -2009,6 +2372,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     renderMessages(true);
     await fetchHealth();
     await loadModels();
+    await loadLoras();
 
     const saved = lsGet(LS_JOB, null);
     if (saved && saved.job_id) {
