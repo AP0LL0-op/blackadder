@@ -319,9 +319,9 @@
         ngram_zero_streak = 0;
         mrope_pos_delta = 0; // [v2.0-vision]
         for (auto& v : stp_trace) std::fill(v.begin(), v.end(), 0.0f);
-        if (model.cfg.has_deltanet || model.cfg.has_ple || model.cfg.has_sparse_indexer) {
+        if (model.cfg.has_deltanet || model.cfg.has_mamba2 || model.cfg.has_ple || model.cfg.has_sparse_indexer) {
             begin_cmd();
-            if (model.cfg.has_deltanet) {
+            if (model.cfg.has_deltanet || model.cfg.has_mamba2) {
                 vkCmdFillBuffer(cmd, b_state.buf, 0, b_state.size, 0);
                 vkCmdFillBuffer(cmd, b_conv.buf,  0, b_conv.size,  0);
             }

@@ -1262,7 +1262,6 @@
         p_conv1d      = make_pipe_mem(conv1d_silu_spv, conv1d_silu_spv_len, {b_qkv, b_misc, b_conv, b_qkv_act}, 12, false);
         p_deltanet    = make_pipe_mem(deltanet_off_spv, deltanet_off_spv_len, {b_state, b_qkv_act, b_z, b_xn, b_misc, b_aout}, 44, false);
         if (C.has_mamba2 || C.use_relu2) {
-#if __has_include("../../shaders/mamba2_step.comp") && __has_include("../../shaders/mamba2_batch.comp") && __has_include("../../shaders/relu2_moe_ops.comp")
             if (C.has_mamba2) {
                 p_mamba2_step = make_pipe_mem(mamba2_step_spv, mamba2_step_spv_len,
                                               {b_state, b_conv, b_qkv, b_qkv_act, b_misc, b_aout}, 72, true);
@@ -1275,10 +1274,6 @@
                                               {b_eup, b_misc, b_eh, b_idx_sel}, 32, false);
                 }
             }
-#else
-            fprintf(stderr, "[OROCHI ERR] Nemotron-H Mamba-2/ReLU2 shaders not yet linked in this build!\n");
-            return false;
-#endif
         }
         p_swiglu      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_gate, b_up, b_h}, 16, false);
         p_add_sub     = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_sub, b_sub, b_x}, 16, false);
@@ -1376,7 +1371,6 @@
             p_scale_xb      = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_x_b, b_x_b, b_x_b}, 16, false);
             p_conv1d_b      = make_pipe_mem(conv1d_batch_spv, conv1d_batch_spv_len, {b_qkv_b, b_misc, b_conv, b_qkv_act_b}, 16, false);
             p_deltanet_b    = make_pipe_mem(deltanet_batch_spv, deltanet_batch_spv_len, {b_state, b_qkv_act_b, b_z_b, b_xn_b, b_misc, b_aout_b}, 56, false);
-#if __has_include("../../shaders/mamba2_step.comp") && __has_include("../../shaders/mamba2_batch.comp") && __has_include("../../shaders/relu2_moe_ops.comp")
             if (C.has_mamba2) {
                 p_mamba2_batch = make_pipe_mem(mamba2_batch_spv, mamba2_batch_spv_len,
                                                {b_state, b_conv, b_qkv_b, b_qkv_act_b, b_misc, b_aout_b}, 72, true);
@@ -1385,7 +1379,6 @@
                 p_relu2_sh_b = make_pipe_mem(relu2_moe_ops_spv, relu2_moe_ops_spv_len,
                                              {b_up_b, b_misc, b_h_b, b_idx_sel}, 32, false);
             }
-#endif
             p_attn_prefill  = make_pipe_mem(attn_gqa_prefill_spv, attn_gqa_prefill_spv_len, {b_q_b, b_k_b, b_v_b, b_misc, b_qrot_b, b_kcache, b_vcache, b_aout_b, b_idx_sel, b_mrope_pos}, 104, true); // [v2.0-vision]
             if (gpu_s2_active) {
                 VkBuf& s2_xn   = s2_use_fwht ? b_xn_rot   : b_xn;
@@ -1655,12 +1648,10 @@
                                                    {sb.size, sb.size, r_mi, r_xin}, 32, true);
                 }
                 p_eswiglu_m   = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_moe_g, b_moe_u, b_moe_h}, 16, false);
-#if __has_include("../../shaders/mamba2_step.comp") && __has_include("../../shaders/mamba2_batch.comp") && __has_include("../../shaders/relu2_moe_ops.comp")
                 if (C.use_relu2) {
                     p_relu2_em = make_pipe_mem(relu2_moe_ops_spv, relu2_moe_ops_spv_len,
                                                {b_moe_u, b_misc, b_moe_h, b_idx_sel}, 32, false);
                 }
-#endif
                 p_add_sub_dyn = make_pipe_dyn(vec_ops_spv, vec_ops_spv_len,
                                               {b_sub_b, b_sub_b, b_x_b}, {1, 0, 1},
                                               {r_h1, b_sub_b.size, r_h1}, 16, false);
