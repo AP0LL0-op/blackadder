@@ -115,15 +115,283 @@ public:
         if (const char* e = std::getenv("OROCHI_KV_VAULT_PROF"))
             prof_recall = (std::atoi(e) != 0);
 
-        flush_chunk = std::max<uint32_t>(page_size * 16u, std::min<uint32_t>(1024u, (hot_limit - sink_len) / 3u));
-        flush_chunk = (flush_chunk / page_size) * page_size;
-        hot_cap = hot_limit + recall_top_k * page_size + 16u;
+        uint32_t max_safe_fc = ((hot_limit > sink_len ? (hot_limit - sink_len) : page_size) / 2u / page_size) * page_size;
+        if (max_safe_fc < page_size) max_safe_fc = page_size;
+        uint32_t want_fc = std::max<uint32_t>(page_size * 16u, std::min<uint32_t>(1024u, (hot_limit - sink_len) / 3u));
+        want_fc = (want_fc / page_size) * page_size;
+        flush_chunk = std::max<uint32_t>(page_size, std::min<uint32_t>(want_fc, max_safe_fc));
+        hot_cap = hot_limit + recall_top_k * page_size + SWA_RING_PAD;
         if (max_ctx > 0 && (uint32_t)max_ctx <= hot_limit) {
             hot_cap = (uint32_t)max_ctx;
         }
     }
 
     static constexpr uint32_t SWA_RING_PAD = 64u; // matches DenseVulkanEngine::MAX_PREFILL_B (prevents B>1 prefill/spec overwrite)
+    static constexpr uint32_t MAX_QSA_DISPATCH_X = 65535u; // Vulkan 1.2 guaranteed maxComputeWorkGroupCount[0]
+
+    struct KvLayerLayout {
+        std::vector<uint32_t> base_u32;
+        std::vector<uint32_t> max_slots;
+        uint64_t total_u32       = 0ULL;
+        uint64_t per_buf_bytes   = 256ULL;
+        uint64_t total_kv_bytes  = 512ULL; // K + V
+        bool     u32_overflow    = false;
+        bool     ssbo_overflow   = false;
+    };
+
+    // Exact 64-bit 4-bit S4 KV cache layout builder + overflow / Vulkan SSBO limit verifier.
+    // Includes optional extra FullAttn slot (blk.<L>) when include_mtp is true.
+    static KvLayerLayout build_kv_layer_layout(const ModelConfig& C, uint32_t full_slots,
+                                               bool include_mtp, uint64_t max_ssbo_bytes,
+                                               int mtp_head_dim_override = 0, int mtp_n_kv_override = 0) {
+        KvLayerLayout out;
+        const int n_slots_vec = C.num_hidden_layers + (include_mtp ? 1 : 0);
+        out.base_u32.assign((size_t)std::max(0, n_slots_vec), 0u);
+        out.max_slots.assign((size_t)std::max(0, n_slots_vec), full_slots);
+        uint64_t tot_u32 = 0ULL;
+        for (int li = 0; li < C.num_hidden_layers; ++li) {
+            if (C.is_linear_layer(li)) continue;
+            uint32_t d = (uint32_t)std::max(64, C.layer_head_dim(li));
+            uint32_t nkv = (uint32_t)std::max(1, C.layer_n_kv(li));
+            uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
+                           ? ((uint32_t)C.sliding_window + SWA_RING_PAD)
+                           : full_slots;
+            uint64_t hs = (uint64_t)s4_head_stride(d);
+            uint64_t layer_u32 = (uint64_t)nkv * (uint64_t)slots * hs;
+            if (tot_u32 > (uint64_t)UINT32_MAX || tot_u32 + layer_u32 > (uint64_t)UINT32_MAX) {
+                out.u32_overflow = true;
+            }
+            out.base_u32[(size_t)li]  = (uint32_t)tot_u32;
+            out.max_slots[(size_t)li] = slots;
+            tot_u32 += layer_u32;
+        }
+        if (include_mtp) {
+            uint32_t d   = (uint32_t)std::max(64, mtp_head_dim_override > 0 ? mtp_head_dim_override : C.layer_head_dim(C.num_hidden_layers));
+            uint32_t nkv = (uint32_t)std::max(1, mtp_n_kv_override > 0 ? mtp_n_kv_override : C.layer_n_kv(C.num_hidden_layers));
+            uint64_t hs  = (uint64_t)s4_head_stride(d);
+            uint64_t layer_u32 = (uint64_t)nkv * (uint64_t)full_slots * hs;
+            if (tot_u32 > (uint64_t)UINT32_MAX || tot_u32 + layer_u32 > (uint64_t)UINT32_MAX) {
+                out.u32_overflow = true;
+            }
+            out.base_u32[(size_t)C.num_hidden_layers]  = (uint32_t)tot_u32;
+            out.max_slots[(size_t)C.num_hidden_layers] = full_slots;
+            tot_u32 += layer_u32;
+        }
+        out.total_u32      = tot_u32;
+        out.per_buf_bytes  = std::max<uint64_t>(256ULL, tot_u32 * 4ULL);
+        out.total_kv_bytes = out.per_buf_bytes * 2ULL;
+        out.ssbo_overflow  = (max_ssbo_bytes > 0ULL) && (out.per_buf_bytes > max_ssbo_bytes);
+        return out;
+    }
+
+    struct ContextVramInputs {
+        uint64_t total_vram_bytes = 0ULL;
+        uint64_t max_slab_bytes   = 3800ULL * 1048576ULL;
+        int      requested_ctx    = 65536;
+        uint32_t moe_batch_cap    = 128u;
+        bool     mtp_cfg_ok       = false;
+        bool     has_mmproj       = false;
+        bool     allow_vault      = true;
+        bool     force_vault      = false;
+        bool     kvh_env_set      = false;
+        bool     kv_on_host_req   = false;
+        uint32_t vault_hot_limit  = 4096u;
+        uint32_t vault_hot_cap    = 4672u;
+    };
+
+    struct ContextVramPlan {
+        int      max_ctx              = 65536;
+        bool     kv_vault_active      = false;
+        bool     kv_on_host           = false;
+        bool     mtp_want             = false;
+        bool     qsa_blocked_vault    = false;
+        bool     ctx_clamped_for_ssbo = false;
+        uint32_t idx_max_pools        = 0u;
+        uint32_t idx_top_pools        = 0u;
+        uint64_t kv_bytes_raw         = 0ULL;
+        uint64_t kv_bytes_vram        = 0ULL;
+        uint64_t st_bytes             = 0ULL;
+        uint64_t qsa_pool_k_bytes     = 0ULL;
+        uint64_t qsa_scratch_bytes    = 0ULL;
+        uint64_t q4_extra_vram        = 0ULL;
+        uint64_t reserve_bytes        = 0ULL;
+        uint64_t weight_budget        = 0ULL;
+    };
+
+    // Pure, deterministic 256K+ context / QSA / KV-Vault / MoE VRAM budget planner.
+    // Shared identically between engine_loader.inc and tests/test_qsa_256k.cpp.
+    static ContextVramPlan plan_context_vram(const ModelConfig& C, const ContextVramInputs& in) {
+        ContextVramPlan p;
+        const uint64_t max_ssbo = std::min<uint64_t>(in.max_slab_bytes, 3800ULL * 1048576ULL);
+        p.max_ctx = std::min(1048576, std::max(256, in.requested_ctx));
+
+        bool allow_vault = in.allow_vault;
+        bool force_vault = in.force_vault;
+        p.kv_on_host = in.kv_on_host_req;
+        if (in.kvh_env_set && p.kv_on_host) { allow_vault = false; force_vault = false; }
+
+        // QSA sparse indexer stores absolute pool IDs (p = pos / kpool) and indexes physical KV at p*kpool.
+        // KV-Vault compacts/shifts physical slots, which is fundamentally incompatible with QSA -> never enable together!
+        if (C.has_sparse_indexer && C.indexer_compress_ratio > 0) {
+            if (force_vault) p.qsa_blocked_vault = true;
+            allow_vault = false;
+            force_vault = false;
+        }
+
+        const uint64_t est_mlp_s4 = (uint64_t)C.num_hidden_layers * (uint64_t)C.intermediate_size *
+                                    (uint64_t)C.hidden_size * 3ULL * 17ULL / 32ULL;
+
+        auto qsa_pool_bytes_fn = [&](int mctx, bool with_mtp) -> uint64_t {
+            if (!C.has_sparse_indexer || C.indexer_compress_ratio <= 0) return 0ULL;
+            uint32_t kpl = (uint32_t)std::max(1, C.indexer_compress_ratio);
+            uint32_t idim = (uint32_t)std::max(2, C.indexer_key_length);
+            uint64_t mp = (uint64_t)std::max<uint32_t>(1u, (uint32_t)mctx / kpl);
+            uint64_t nf = (uint64_t)(std::max(1, C.n_full_layers) + (with_mtp ? 1 : 0));
+            return nf * mp * (uint64_t)(idim / 2u) * 4ULL;
+        };
+
+        auto qsa_fits_ssbo = [&](int mctx, bool with_mtp) -> bool {
+            if (!C.has_sparse_indexer || C.indexer_compress_ratio <= 0) return true;
+            uint64_t pb = qsa_pool_bytes_fn(mctx, with_mtp);
+            return (pb <= max_ssbo) && ((pb / 4ULL) <= (uint64_t)UINT32_MAX);
+        };
+
+        uint64_t vault_vram = estimate_vram_bytes(C, in.vault_hot_cap);
+        uint64_t vault_cap  = std::min<uint64_t>(384ULL * 1048576ULL, in.total_vram_bytes / 12ULL);
+        bool vault_eligible = !in.kvh_env_set && !C.is_decision_model && allow_vault &&
+                              (uint32_t)p.max_ctx > in.vault_hot_limit &&
+                              vault_vram <= (force_vault ? (in.total_vram_bytes / 4ULL) : vault_cap) &&
+                              (vault_vram / 2ULL) <= max_ssbo;
+
+        if (force_vault && vault_eligible) {
+            p.kv_vault_active = true;
+            p.kv_on_host = false;
+        } else if (!vault_eligible) {
+            // Clamp max_ctx cleanly against Vulkan maxStorageBufferRange & uint32 index limits
+            // so single K/V SSBO and QSA pool_k SSBO NEVER overflow (even when kv_on_host=true!).
+            while (p.max_ctx > 2048) {
+                KvLayerLayout lay = build_kv_layer_layout(C, (uint32_t)p.max_ctx, in.mtp_cfg_ok, max_ssbo);
+                if (!lay.u32_overflow && !lay.ssbo_overflow && qsa_fits_ssbo(p.max_ctx, in.mtp_cfg_ok)) break;
+                p.max_ctx = (p.max_ctx * 3) / 4;
+                p.max_ctx = std::max(256, (p.max_ctx / 256) * 256);
+                p.ctx_clamped_for_ssbo = true;
+            }
+        }
+
+        KvLayerLayout raw_lay = build_kv_layer_layout(C, (uint32_t)p.max_ctx, in.mtp_cfg_ok && !p.kv_vault_active, max_ssbo);
+        p.kv_bytes_raw = raw_lay.total_kv_bytes;
+
+        if (!p.kv_vault_active && !in.kvh_env_set && !C.is_decision_model) {
+            uint64_t vram_kv_cap = in.total_vram_bytes / 6ULL; // ~1.33 GiB on 8 GB, ~2.59 GiB on 15.52 GB
+            bool tight_dense = (!C.is_moe && (est_mlp_s4 + p.kv_bytes_raw + 1200ULL * 1048576ULL > in.total_vram_bytes));
+            bool needs_offload = (p.kv_bytes_raw > vram_kv_cap || (tight_dense && p.kv_bytes_raw > 512ULL * 1048576ULL) ||
+                                  raw_lay.ssbo_overflow || raw_lay.u32_overflow);
+            if (needs_offload) {
+                if (allow_vault && (uint32_t)p.max_ctx > in.vault_hot_limit && vault_vram <= vault_cap &&
+                    (vault_vram / 2ULL) <= max_ssbo) {
+                    p.kv_vault_active = true;
+                    p.kv_on_host = false;
+                } else {
+                    p.kv_on_host = true;
+                }
+            }
+        }
+
+        // If host-mapped KV was selected while vault_eligible skipped the SSBO clamp above, still enforce SSBO/u32 limits!
+        if (!p.kv_vault_active) {
+            while (p.max_ctx > 2048) {
+                KvLayerLayout chk = build_kv_layer_layout(C, (uint32_t)p.max_ctx, in.mtp_cfg_ok, max_ssbo);
+                if (!chk.u32_overflow && !chk.ssbo_overflow && qsa_fits_ssbo(p.max_ctx, in.mtp_cfg_ok)) {
+                    p.kv_bytes_raw = chk.total_kv_bytes;
+                    break;
+                }
+                p.max_ctx = (p.max_ctx * 3) / 4;
+                p.max_ctx = std::max(256, (p.max_ctx / 256) * 256);
+                p.ctx_clamped_for_ssbo = true;
+            }
+        }
+
+        p.mtp_want = in.mtp_cfg_ok && !p.kv_vault_active;
+        p.kv_bytes_vram = p.kv_vault_active ? vault_vram : (p.kv_on_host ? 0ULL : p.kv_bytes_raw);
+        p.st_bytes = C.has_deltanet
+            ? ((uint64_t)C.n_lin_layers * (uint64_t)C.lin_nv * 128ULL * 128ULL * 4ULL
+               + (uint64_t)C.n_lin_layers * (uint64_t)C.lin_nv * (uint64_t)C.hidden_size * 8ULL + 32ULL * 1024 * 1024)
+            : 0ULL;
+
+        p.q4_extra_vram = 0ULL;
+        if (C.has_hc) p.q4_extra_vram += (96ULL << 20);
+        if (C.has_sparse_indexer && C.indexer_compress_ratio > 0) {
+            uint32_t kpl  = (uint32_t)std::max(1, C.indexer_compress_ratio);
+            uint32_t idim = (uint32_t)std::max(2, C.indexer_key_length);
+            p.idx_max_pools = std::max<uint32_t>(1u, (uint32_t)p.max_ctx / kpl);
+            p.idx_top_pools = std::max<uint32_t>(1u, (uint32_t)std::max(1, C.indexer_top_k) / kpl);
+            uint64_t n_full_alloc = (uint64_t)(std::max(1, C.n_full_layers) + (p.mtp_want ? 1 : 0));
+            p.qsa_pool_k_bytes  = n_full_alloc * (uint64_t)p.idx_max_pools * (uint64_t)(idim / 2u) * 4ULL;
+            p.qsa_scratch_bytes = (uint64_t)p.idx_max_pools * 4ULL
+                                + (uint64_t)std::max<uint32_t>(1u, in.moe_batch_cap) * (uint64_t)(1u + p.idx_top_pools) * 4ULL;
+            p.q4_extra_vram += p.qsa_pool_k_bytes + p.qsa_scratch_bytes;
+        }
+        if (p.mtp_want) p.q4_extra_vram += (24ULL << 20);
+        if (in.has_mmproj) p.q4_extra_vram += (640ULL << 20);
+
+        p.reserve_bytes = 340ULL * 1024 * 1024 + p.kv_bytes_vram + p.st_bytes + p.q4_extra_vram;
+
+        // Safety: never over-commit VRAM when reserve approaches total_vram_bytes; offload KV to host first.
+        const uint64_t min_weight_floor = 512ULL << 20;
+        if (!p.kv_on_host && !p.kv_vault_active && !in.kvh_env_set &&
+            in.total_vram_bytes <= p.reserve_bytes + min_weight_floor && p.kv_bytes_vram > 0ULL) {
+            p.kv_on_host = true;
+            p.kv_bytes_vram = 0ULL;
+            p.reserve_bytes = 340ULL * 1024 * 1024 + p.st_bytes + p.q4_extra_vram;
+        }
+
+        p.weight_budget = (in.total_vram_bytes > p.reserve_bytes)
+                        ? (in.total_vram_bytes - p.reserve_bytes)
+                        : (in.total_vram_bytes / 2ULL);
+        // Round down to 64 MiB boundary so .cache filenames remain stable across minor desktop VRAM jitter
+        if (p.weight_budget >= (128ULL << 20)) p.weight_budget &= ~((64ULL << 20) - 1ULL);
+        return p;
+    }
+
+    // Mirrors gguf_jit.hpp MoE expert budgeting so tests and telemetry can verify adaptive hot-expert scaling.
+    static int estimate_moe_hot_experts(const ModelConfig& C, uint64_t weight_budget, uint64_t max_slab_bytes,
+                                        uint64_t backbone_bytes, bool has_mtp, int* out_mtp_hot = nullptr) {
+        if (!C.is_moe || C.num_experts <= 0 || C.hidden_size <= 0 || C.moe_intermediate_size <= 0) {
+            if (out_mtp_hot) *out_mtp_hot = 0;
+            return 0;
+        }
+        const int H = C.hidden_size, MI = C.moe_intermediate_size;
+        const uint64_t g_qb = ((uint64_t)MI * (uint64_t)(H / 2) + 15ULL) & ~15ULL;
+        const uint64_t g_sb = s4_scale_bytes(MI, H);
+        const uint64_t d_qb = ((uint64_t)H * (uint64_t)(MI / 2) + 15ULL) & ~15ULL;
+        const uint64_t d_sb = s4_scale_bytes(H, MI);
+        const uint64_t exp_one = 2ULL * (g_qb + g_sb) + d_qb + d_sb;
+
+        const uint64_t frag_slack = (weight_budget > max_slab_bytes) ? (512ULL * 1024 * 1024) : 0ULL;
+        const uint64_t eff_budget = (weight_budget > frag_slack) ? (weight_budget - frag_slack) : weight_budget;
+        const uint64_t gpu_avail  = std::min<uint64_t>((uint64_t)MAX_S4_SLABS * max_slab_bytes, eff_budget);
+
+        const int n_dense_l = std::min(C.num_hidden_layers, std::max(0, C.first_k_dense_replace));
+        const int n_moe_l   = std::max(1, C.num_hidden_layers - n_dense_l);
+        uint64_t rem = (gpu_avail > backbone_bytes + 160ULL * 1024 * 1024)
+                     ? (gpu_avail - backbone_bytes - 160ULL * 1024 * 1024) : 0ULL;
+        int mtp_hot = 0;
+        if (has_mtp) {
+            const uint64_t mtp_all_exp = (uint64_t)C.num_experts * exp_one;
+            const uint64_t trunk_floor = (uint64_t)n_moe_l * 32ULL * exp_one;
+            if (rem >= mtp_all_exp + trunk_floor) {
+                mtp_hot = C.num_experts;
+                rem -= mtp_all_exp;
+            } else {
+                const uint64_t mtp_share = rem / 4ULL;
+                mtp_hot = std::min(C.num_experts, (int)(mtp_share / std::max<uint64_t>(1ULL, exp_one)));
+                rem -= (uint64_t)mtp_hot * exp_one;
+            }
+        }
+        if (out_mtp_hot) *out_mtp_hot = mtp_hot;
+        const uint64_t per_l = rem / (uint64_t)n_moe_l;
+        return std::min(C.num_experts, (int)(per_l / std::max<uint64_t>(1ULL, exp_one)));
+    }
 
     static uint64_t estimate_vram_bytes(const ModelConfig& C, uint32_t hot_cap_slots) {
         uint64_t tot_u32 = 0;

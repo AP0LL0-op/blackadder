@@ -205,19 +205,21 @@ void main() {
         if (!is_q) {
             barrier();
             uint slot = (pc.win_len > 0u) ? (pc.pos % pc.max_slots) : pc.write_slot;
-            uint kv_base = pc.kv_base_u32 + (h * pc.max_slots + slot) * head_stride;
-            if (tid < n_nib_w) {
-                uint o = tid << 3u;
-                uint kw = s_tile_k[o] | (s_tile_k[o+1u]<<4u) | (s_tile_k[o+2u]<<8u) | (s_tile_k[o+3u]<<12u)
-                        | (s_tile_k[o+4u]<<16u) | (s_tile_k[o+5u]<<20u) | (s_tile_k[o+6u]<<24u) | (s_tile_k[o+7u]<<28u);
-                uint vw = s_tile_v[o] | (s_tile_v[o+1u]<<4u) | (s_tile_v[o+2u]<<8u) | (s_tile_v[o+3u]<<12u)
-                        | (s_tile_v[o+4u]<<16u) | (s_tile_v[o+5u]<<20u) | (s_tile_v[o+6u]<<24u) | (s_tile_v[o+7u]<<28u);
-                k_cache[kv_base + tid] = kw;
-                v_cache[kv_base + tid] = vw;
-            }
-            if (tid < n_sc_w) {
-                k_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_ksc[tid * 2u], s_ksc[tid * 2u + 1u]));
-                v_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_vsc[tid * 2u], s_vsc[tid * 2u + 1u]));
+            if (slot < pc.max_slots) {
+                uint kv_base = pc.kv_base_u32 + (h * pc.max_slots + slot) * head_stride;
+                if (tid < n_nib_w) {
+                    uint o = tid << 3u;
+                    uint kw = s_tile_k[o] | (s_tile_k[o+1u]<<4u) | (s_tile_k[o+2u]<<8u) | (s_tile_k[o+3u]<<12u)
+                            | (s_tile_k[o+4u]<<16u) | (s_tile_k[o+5u]<<20u) | (s_tile_k[o+6u]<<24u) | (s_tile_k[o+7u]<<28u);
+                    uint vw = s_tile_v[o] | (s_tile_v[o+1u]<<4u) | (s_tile_v[o+2u]<<8u) | (s_tile_v[o+3u]<<12u)
+                            | (s_tile_v[o+4u]<<16u) | (s_tile_v[o+5u]<<20u) | (s_tile_v[o+6u]<<24u) | (s_tile_v[o+7u]<<28u);
+                    k_cache[kv_base + tid] = kw;
+                    v_cache[kv_base + tid] = vw;
+                }
+                if (tid < n_sc_w) {
+                    k_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_ksc[tid * 2u], s_ksc[tid * 2u + 1u]));
+                    v_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_vsc[tid * 2u], s_vsc[tid * 2u + 1u]));
+                }
             }
         }
         return;
@@ -553,8 +555,8 @@ void main() {
                     VAF256(vw0, vs0, p0); VAF256(vw1, vs1, p1); VAF256(vw2, vs2, p2); VAF256(vw3, vs3, p3);
                 }
                 if (sp + 1u == pc.n_splits) {
-                    uint tail_base  = (pc.pos + 1u) & ~3u;
-                    uint tail_end   = pc.pos + 1u;
+                    uint tail_end   = min(pc.pos + 1u, pc.max_slots);
+                    uint tail_base  = tail_end & ~3u;
                     uint tail_iters = (tail_end - tail_base + warps_per_g - 1u) / warps_per_g;
                     for (uint ti = 0u; ti < tail_iters; ++ti) {
                         uint t  = tail_base + ti * warps_per_g + w_t;

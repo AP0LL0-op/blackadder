@@ -15,9 +15,9 @@
 //   mode 1: norm + NEOX-RoPE idx_q[b, 0..n_h-1, 0..idx_dim-1] at pos = pos0 + b
 //           dispatch2d(n_h, B) x 128
 //   mode 2: score completed pools p=0..n_complete-1 for token tok_idx (in idx_q_rot)
-//           dispatch((n_complete + 3) / 4, 1, 1) x 128 (1 warp/subgroup-per-pool or 4 pools/WG)
+//           dispatch(min((n_complete + 3) / 4, 65535), 1, 1) x 128 (grid-stride, Wave32/Wave64 agnostic)
 //   mode 3: exact 4-pass 8-bit radix Top-K -> writes exactly top_pools indices into sel_pools[0..top_pools-1]
-//           dispatch(1, 1, 1) x 256
+//           dispatch(1, 1, 1) x 128
 layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer IdxKRaw   { float k_raw[];    }; // [B, idx_dim]
@@ -144,25 +144,87 @@ void main() {
     }
 
     if (pc.mode == 2u) {
-        // 1 pool per 128-thread WG? No: 2 lanes per pair -> 64 threads handle D=128 (2 elements/thread), 2 pools/WG
-        // Wait: 128 threads, 1 pool/WG keeps Wave32/Wave64 completely agnostic and loads q_rot ONCE per 4 pools!
-        uint p0 = gl_WorkGroupID.x * 4u;
+        // Grid-stride loop supports arbitrary n_complete (256K -> 65,536 pools, 1M -> 262,144 pools) within
+        // Vulkan 1.2 maxComputeWorkGroupCount.x <= 65535 while staying 100% ABI-compatible with (n_comp+3)/4.
+        uint N = min(pc.n_complete, pc.max_pools);
         uint pk_base = pc.full_idx * pc.max_pools * D2;
-        for (uint k = 0u; k < 4u; ++k) {
-            uint p = p0 + k;
-            if (p >= pc.n_complete) break;
-            vec2 kv = (tid < D2) ? unpackHalf2x16(pool_k[pk_base + p * D2 + tid]) : vec2(0.0);
-            float tot = 0.0;
-            for (uint h = 0u; h < pc.n_h; ++h) {
-                float dpart = 0.0;
-                if (tid < D2) {
-                    uint qb = h * D + tid * 2u;
-                    dpart = fma(kv.x, q_rot[qb], kv.y * q_rot[qb + 1u]);
+        uint stride_p = gl_NumWorkGroups.x * 4u;
+
+        // Fast Wave32/Wave64-agnostic path for D==128, n_h==4 (Qwen4-35B-A3B):
+        //   - Loads q_rot[0..3] ONCE into registers per WG (eliminates 4x redundant global loads)
+        //   - Processes 2 pools concurrently across all 128 lanes (tid 0..63 = pool A, tid 64..127 = pool B)
+        //   - On Wave64 (RDNA2 default): 0 barriers, 0 LDS traffic! On Wave32: 1 barrier per 2 pools!
+        if (D == 128u && pc.n_h == 4u && (gl_SubgroupSize == 64u || gl_SubgroupSize == 32u)) {
+            uint lane64 = tid & 63u;
+            uint slot2  = tid >> 6u;
+            uint qb0    = lane64 << 1u;
+            vec2 q0 = vec2(q_rot[0u   + qb0], q_rot[0u   + qb0 + 1u]);
+            vec2 q1 = vec2(q_rot[128u + qb0], q_rot[128u + qb0 + 1u]);
+            vec2 q2 = vec2(q_rot[256u + qb0], q_rot[256u + qb0 + 1u]);
+            vec2 q3 = vec2(q_rot[384u + qb0], q_rot[384u + qb0 + 1u]);
+
+            for (uint p0 = gl_WorkGroupID.x * 4u; p0 < N; p0 += stride_p) {
+                for (uint k = 0u; k < 4u; k += 2u) {
+                    uint p = p0 + k + slot2;
+                    bool valid = (p < N);
+                    vec2 kv = valid ? unpackHalf2x16(pool_k[pk_base + p * 64u + lane64]) : vec2(0.0);
+                    float d0 = fma(kv.x, q0.x, kv.y * q0.y);
+                    float d1 = fma(kv.x, q1.x, kv.y * q1.y);
+                    float d2 = fma(kv.x, q2.x, kv.y * q2.y);
+                    float d3 = fma(kv.x, q3.x, kv.y * q3.y);
+
+                    float s0 = subgroupAdd(d0);
+                    float s1 = subgroupAdd(d1);
+                    float s2 = subgroupAdd(d2);
+                    float s3 = subgroupAdd(d3);
+
+                    if (gl_SubgroupSize == 64u) {
+                        if (lane64 == 0u && valid) {
+                            float tot = max(0.0, s0) + max(0.0, s1) + max(0.0, s2) + max(0.0, s3);
+                            scores[p] = tot * pc.inv_sqrt_d;
+                        }
+                    } else {
+                        if (gl_SubgroupInvocationID == 0u) {
+                            uint sb = gl_SubgroupID * 4u;
+                            s_sg[sb + 0u] = s0;
+                            s_sg[sb + 1u] = s1;
+                            s_sg[sb + 2u] = s2;
+                            s_sg[sb + 3u] = s3;
+                        }
+                        barrier();
+                        if (lane64 == 0u && valid) {
+                            uint b0 = slot2 * 8u;
+                            float tot = max(0.0, s_sg[b0 + 0u] + s_sg[b0 + 4u])
+                                      + max(0.0, s_sg[b0 + 1u] + s_sg[b0 + 5u])
+                                      + max(0.0, s_sg[b0 + 2u] + s_sg[b0 + 6u])
+                                      + max(0.0, s_sg[b0 + 3u] + s_sg[b0 + 7u]);
+                            scores[p] = tot * pc.inv_sqrt_d;
+                        }
+                        barrier();
+                    }
                 }
-                float dp = wg_sum_128(dpart);
-                if (tid == 0u) tot += max(0.0, dp);
             }
-            if (tid == 0u) scores[p] = tot * pc.inv_sqrt_d;
+            return;
+        }
+
+        // Generic fallback for any other D / n_h / subgroup size
+        for (uint p0 = gl_WorkGroupID.x * 4u; p0 < N; p0 += stride_p) {
+            for (uint k = 0u; k < 4u; ++k) {
+                uint p = p0 + k;
+                if (p >= N) break;
+                vec2 kv = (tid < D2) ? unpackHalf2x16(pool_k[pk_base + p * D2 + tid]) : vec2(0.0);
+                float tot = 0.0;
+                for (uint h = 0u; h < pc.n_h; ++h) {
+                    float dpart = 0.0;
+                    if (tid < D2) {
+                        uint qb = h * D + tid * 2u;
+                        dpart = fma(kv.x, q_rot[qb], kv.y * q_rot[qb + 1u]);
+                    }
+                    float dp = wg_sum_128(dpart);
+                    if (tid == 0u) tot += max(0.0, dp);
+                }
+                if (tid == 0u) scores[p] = tot * pc.inv_sqrt_d;
+            }
         }
         return;
     }
@@ -172,7 +234,7 @@ void main() {
     // (matches locked #21/#22 attn_gqa_{step,prefill} SelPools ABI!).
     {
         uint out_base = pc.B;
-        uint N = pc.n_complete;
+        uint N = min(pc.n_complete, pc.max_pools);
         if (N <= pc.top_pools) {
             if (tid == 0u) sel_p[out_base] = 0u;
             return;

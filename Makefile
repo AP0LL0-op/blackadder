@@ -58,7 +58,11 @@ test_agent_tools: tests/test_agent_tools.cpp src/bpe_tokenizer.hpp src/server/ch
 	$(CXX) -O2 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Isrc tests/test_agent_tools.cpp -o $(BUILD)/test_agent_tools -lpthread
 	$(BUILD)/test_agent_tools
 
+test_qsa_256k: $(BUILD)/embedded_spv.hpp tests/test_qsa_256k.cpp src/engine/kv_vault.hpp src/server/bouncer_compat.hpp
+	$(CXX) -O2 -g -std=c++17 $(ARCH_FLAGS) -pthread -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined -fno-omit-frame-pointer -I$(BUILD) -Isrc tests/test_qsa_256k.cpp -o $(BUILD)/test_qsa_256k -lpthread
+	$(BUILD)/test_qsa_256k
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools clean
+.PHONY: all windows verify test_agent_tools test_qsa_256k clean

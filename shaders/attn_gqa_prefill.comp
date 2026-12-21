@@ -228,19 +228,21 @@ void main() {
         if (!is_q) {
             barrier();
             uint slot = (pc.win_len > 0u) ? (pos % pc.max_slots) : (pc.slot0 + b);
-            uint kv_base = pc.kv_base_u32 + (h * pc.max_slots + slot) * head_stride;
-            if (tid < n_nib_w) {
-                uint o = tid << 3u;
-                uint kw = s_tile_k[o] | (s_tile_k[o+1u]<<4u) | (s_tile_k[o+2u]<<8u) | (s_tile_k[o+3u]<<12u)
-                        | (s_tile_k[o+4u]<<16u) | (s_tile_k[o+5u]<<20u) | (s_tile_k[o+6u]<<24u) | (s_tile_k[o+7u]<<28u);
-                uint vw = s_tile_v[o] | (s_tile_v[o+1u]<<4u) | (s_tile_v[o+2u]<<8u) | (s_tile_v[o+3u]<<12u)
-                        | (s_tile_v[o+4u]<<16u) | (s_tile_v[o+5u]<<20u) | (s_tile_v[o+6u]<<24u) | (s_tile_v[o+7u]<<28u);
-                k_cache[kv_base + tid] = kw;
-                v_cache[kv_base + tid] = vw;
-            }
-            if (tid < n_sc_w) {
-                k_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_ksc[tid * 2u], s_ksc[tid * 2u + 1u]));
-                v_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_vsc[tid * 2u], s_vsc[tid * 2u + 1u]));
+            if (slot < pc.max_slots) {
+                uint kv_base = pc.kv_base_u32 + (h * pc.max_slots + slot) * head_stride;
+                if (tid < n_nib_w) {
+                    uint o = tid << 3u;
+                    uint kw = s_tile_k[o] | (s_tile_k[o+1u]<<4u) | (s_tile_k[o+2u]<<8u) | (s_tile_k[o+3u]<<12u)
+                            | (s_tile_k[o+4u]<<16u) | (s_tile_k[o+5u]<<20u) | (s_tile_k[o+6u]<<24u) | (s_tile_k[o+7u]<<28u);
+                    uint vw = s_tile_v[o] | (s_tile_v[o+1u]<<4u) | (s_tile_v[o+2u]<<8u) | (s_tile_v[o+3u]<<12u)
+                            | (s_tile_v[o+4u]<<16u) | (s_tile_v[o+5u]<<20u) | (s_tile_v[o+6u]<<24u) | (s_tile_v[o+7u]<<28u);
+                    k_cache[kv_base + tid] = kw;
+                    v_cache[kv_base + tid] = vw;
+                }
+                if (tid < n_sc_w) {
+                    k_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_ksc[tid * 2u], s_ksc[tid * 2u + 1u]));
+                    v_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_vsc[tid * 2u], s_vsc[tid * 2u + 1u]));
+                }
             }
         }
         return;
@@ -491,8 +493,9 @@ void main() {
         if (active_w) {
             uint qsa_off = b * pc.qsa_sel_stride;
             uint qsa_k   = sel_pools[qsa_off];
-            uint n_tot   = (qsa_k > 0u) ? (qsa_k * 4u + ((pos_lim + 1u) - ((pos_lim + 1u) & ~3u))) : (pos_lim + 1u);
-            uint tail_b  = (pos_lim + 1u) & ~3u;
+            uint lim_end = min(pos_lim + 1u, pc.max_slots);
+            uint tail_b  = lim_end & ~3u;
+            uint n_tot   = (qsa_k > 0u) ? (qsa_k * 4u + (lim_end - tail_b)) : lim_end;
             uint pool_t  = qsa_k * 4u;
             for (uint idx = 0u; idx < n_tot; ++idx) {
                 uint phys = (qsa_k > 0u)

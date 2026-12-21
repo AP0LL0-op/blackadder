@@ -1,69 +1,72 @@
 // kv_vault_ops.inc — GPU<->CPU Vault Flush, VRAM Compaction, and Quest Top-K Page Recall
     void kv_vault_flush_if_needed(uint32_t incoming_b) {
         if (!kv_vault.active || kv_vault.layers.empty()) return;
-        if (kv_vault.hot_len + incoming_b <= kv_vault.hot_limit) return;
-
-        auto t0 = std::chrono::steady_clock::now();
         const uint32_t sink = kv_vault.sink_len;
         const uint32_t fc   = kv_vault.flush_chunk;
-        const uint32_t hl   = kv_vault.hot_len;
-        if (hl <= sink + fc) return;
+        if (fc == 0u) return;
 
-        // 1. Copy oldest evictable chunk [sink .. sink+fc-1] from fast VRAM -> host-pinned staging
-        // 2. Compact surviving tail [sink+fc .. hl-1] -> [sink .. hl-fc-1] in non-overlapping fc-sized steps!
-        begin_cmd();
-        size_t stg_off_u32 = 0;
-        for (const auto& vl : kv_vault.layers) {
-            const uint32_t s4s = vl.s4_stride;
-            for (uint32_t h = 0; h < vl.n_kv; ++h) {
-                VkDeviceSize src_off = ((VkDeviceSize)vl.kv_base_u32 + (VkDeviceSize)(h * vl.max_slots + sink) * s4s) * 4ULL;
-                VkDeviceSize dst_off = (VkDeviceSize)stg_off_u32 * 4ULL;
-                VkDeviceSize sz      = (VkDeviceSize)fc * s4s * 4ULL;
-                VkBufferCopy cp{src_off, dst_off, sz};
-                vkCmdCopyBuffer(cmd, b_kcache.buf, kv_vault.b_stg_k.buf, 1, &cp);
-                vkCmdCopyBuffer(cmd, b_vcache.buf, kv_vault.b_stg_v.buf, 1, &cp);
-                stg_off_u32 += (size_t)fc * s4s;
-            }
-        }
-        auto transfer_barrier = [&]() {
-            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            mb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-        };
-        transfer_barrier();
-        for (uint32_t off = sink + fc; off < hl; off += fc) {
-            uint32_t cnt = std::min(fc, hl - off);
+        while (kv_vault.hot_len + incoming_b > kv_vault.hot_limit) {
+            const uint32_t hl = kv_vault.hot_len;
+            if (hl <= sink + fc) return;
+
+            auto t0 = std::chrono::steady_clock::now();
+
+            // 1. Copy oldest evictable chunk [sink .. sink+fc-1] from fast VRAM -> host-pinned staging
+            // 2. Compact surviving tail [sink+fc .. hl-1] -> [sink .. hl-fc-1] in non-overlapping fc-sized steps!
+            begin_cmd();
+            size_t stg_off_u32 = 0;
             for (const auto& vl : kv_vault.layers) {
                 const uint32_t s4s = vl.s4_stride;
                 for (uint32_t h = 0; h < vl.n_kv; ++h) {
-                    VkDeviceSize src_off = ((VkDeviceSize)vl.kv_base_u32 + (VkDeviceSize)(h * vl.max_slots + off) * s4s) * 4ULL;
-                    VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + (VkDeviceSize)(h * vl.max_slots + (off - fc)) * s4s) * 4ULL;
-                    VkDeviceSize sz      = (VkDeviceSize)cnt * s4s * 4ULL;
+                    VkDeviceSize src_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)sink) * (VkDeviceSize)s4s) * 4ULL;
+                    VkDeviceSize dst_off = (VkDeviceSize)stg_off_u32 * 4ULL;
+                    VkDeviceSize sz      = (VkDeviceSize)fc * (VkDeviceSize)s4s * 4ULL;
                     VkBufferCopy cp{src_off, dst_off, sz};
-                    vkCmdCopyBuffer(cmd, b_kcache.buf, b_kcache.buf, 1, &cp);
-                    vkCmdCopyBuffer(cmd, b_vcache.buf, b_vcache.buf, 1, &cp);
+                    vkCmdCopyBuffer(cmd, b_kcache.buf, kv_vault.b_stg_k.buf, 1, &cp);
+                    vkCmdCopyBuffer(cmd, b_vcache.buf, kv_vault.b_stg_v.buf, 1, &cp);
+                    stg_off_u32 += (size_t)fc * s4s;
                 }
             }
+            auto transfer_barrier = [&]() {
+                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                mb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            };
             transfer_barrier();
+            for (uint32_t off = sink + fc; off < hl; off += fc) {
+                uint32_t cnt = std::min(fc, hl - off);
+                for (const auto& vl : kv_vault.layers) {
+                    const uint32_t s4s = vl.s4_stride;
+                    for (uint32_t h = 0; h < vl.n_kv; ++h) {
+                        VkDeviceSize src_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)off) * (VkDeviceSize)s4s) * 4ULL;
+                        VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)(off - fc)) * (VkDeviceSize)s4s) * 4ULL;
+                        VkDeviceSize sz      = (VkDeviceSize)cnt * (VkDeviceSize)s4s * 4ULL;
+                        VkBufferCopy cp{src_off, dst_off, sz};
+                        vkCmdCopyBuffer(cmd, b_kcache.buf, b_kcache.buf, 1, &cp);
+                        vkCmdCopyBuffer(cmd, b_vcache.buf, b_vcache.buf, 1, &cp);
+                    }
+                }
+                transfer_barrier();
+            }
+            submit_and_wait();
+
+            // 3. Compress staged chunk into 4-bit/2-bit CPU Vault pages
+            uint64_t chunk_abs_pos0 = (uint64_t)sink + kv_vault.total_flushed_toks;
+            kv_vault.compress_staged_chunk(pool, chunk_abs_pos0, fc);
+            kv_vault.hot_len -= fc;
+            kv_vault.total_flushed_toks += fc;
+            kv_vault.recalled_len = 0u;
+            for (auto& vl : kv_vault.layers)
+                for (auto& lr : vl.last_recalled) lr.clear();
+
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            printf("[OROCHI KV-VAULT] Flushed %u tok -> %u %ubit CPU pages (%u tok/pg) in %.1f ms "
+                   "(vault=%u pages / %llu tok = %.1f MiB RAM | hot=%u tok in VRAM)\n",
+                   fc, fc / kv_vault.page_size, kv_vault.v_bits, kv_vault.page_size, ms, kv_vault.num_pages(),
+                   (unsigned long long)kv_vault.total_flushed_toks, kv_vault.vault_ram_mib(), kv_vault.hot_len);
+            fflush(stdout);
         }
-        submit_and_wait();
-
-        // 3. Compress staged chunk into 2-bit asymmetric CPU Vault pages + Quest bounding-box fingerprints
-        uint64_t chunk_abs_pos0 = (uint64_t)sink + kv_vault.total_flushed_toks;
-        kv_vault.compress_staged_chunk(pool, chunk_abs_pos0, fc);
-        kv_vault.hot_len -= fc;
-        kv_vault.total_flushed_toks += fc;
-        kv_vault.recalled_len = 0u;
-        for (auto& vl : kv_vault.layers)
-            for (auto& lr : vl.last_recalled) lr.clear();
-
-        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        printf("[OROCHI KV-VAULT] Flushed %u tok -> %u %ubit CPU pages (%u tok/pg) in %.1f ms "
-               "(vault=%u pages / %llu tok = %.1f MiB RAM | hot=%u tok in VRAM)\n",
-               fc, fc / kv_vault.page_size, kv_vault.v_bits, kv_vault.page_size, ms, kv_vault.num_pages(),
-               (unsigned long long)kv_vault.total_flushed_toks, kv_vault.vault_ram_mib(), kv_vault.hot_len);
-        fflush(stdout);
     }
 
     // Zero-alloc, full-G (no Geff=16 head truncation!) exact AVX2+F16C KV-Vault page selector.
@@ -241,9 +244,9 @@
             const uint32_t s4s = vl.s4_stride;
             for (uint32_t h = 0; h < vl.n_kv; ++h) {
                 if (h < 64u && (changed_mask & (1ULL << h)) == 0ULL) continue;
-                VkDeviceSize src_off = (VkDeviceSize)h * rlen * s4s * 4ULL;
-                VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + (VkDeviceSize)(h * vl.max_slots + kv_vault.hot_limit) * s4s) * 4ULL;
-                VkDeviceSize sz      = (VkDeviceSize)rlen * s4s * 4ULL;
+                VkDeviceSize src_off = (VkDeviceSize)h * (VkDeviceSize)rlen * (VkDeviceSize)s4s * 4ULL;
+                VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)kv_vault.hot_limit) * (VkDeviceSize)s4s) * 4ULL;
+                VkDeviceSize sz      = (VkDeviceSize)rlen * (VkDeviceSize)s4s * 4ULL;
                 VkBufferCopy cp{src_off, dst_off, sz};
                 vkCmdCopyBuffer(cmd, kv_vault.b_stg_k.buf, b_kcache.buf, 1, &cp);
                 vkCmdCopyBuffer(cmd, kv_vault.b_stg_v.buf, b_vcache.buf, 1, &cp);
