@@ -56,11 +56,11 @@ verify:
 	python3 -u scripts/regression_gate.py http://127.0.0.1:8080
 
 test_flux3_dit: $(BUILD)/embedded_spv.hpp src/dit_flux3_engine.hpp src/vae_flux2_2d.hpp tests/test_flux3_dit.cpp
-	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -I$(BUILD) -Isrc tests/test_flux3_dit.cpp -o $(BUILD)/test_flux3_dit $(LDFLAGS)
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-function -I$(BUILD) -Isrc tests/test_flux3_dit.cpp -o $(BUILD)/test_flux3_dit $(LDFLAGS)
 	./$(BUILD)/test_flux3_dit
 
 test_vae_flux2: $(BUILD)/embedded_spv.hpp src/vae_flux2_2d.hpp tests/test_vae_flux2.cpp
-	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -I$(BUILD) -Isrc tests/test_vae_flux2.cpp -o $(BUILD)/test_vae_flux2 $(LDFLAGS)
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-function -I$(BUILD) -Isrc tests/test_vae_flux2.cpp -o $(BUILD)/test_vae_flux2 $(LDFLAGS)
 	./$(BUILD)/test_vae_flux2
 
 clean:

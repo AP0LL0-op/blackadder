@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // BLACKADDER v2.2 — Native Zero-ROCm Vulkan 1.2 FLUX.3-Image-Klein DiT Shader
-// Forced Wave32 (local_size_x = 128, % 32 == 0), <= 16.02 KiB LDS (4 WGs/CU on RDNA2, 0 spills).
+// Forced Wave32 (local_size_x = 128, % 32 == 0), 16.00 KiB LDS exact (4 WGs/CU on RDNA2, MaxVGPR <= 128, 0 spills).
 // Modes:
 //   0: 3-Span Modulated LayerNorm (no affine, eps=pc.eps):
 //        b4[t] = LayerNorm(a4[t]) * (1 + scale[span]) + shift[span]
@@ -43,8 +43,8 @@ layout(push_constant) uniform PC {
     float alpha;
 } pc;
 
-// 16,400 B LDS -> 4 WGs/CU on RDNA2, 0 spills / 0 B scratch
-shared float s_red[4];
+// Exact 16,384 B (16.00 KiB) LDS -> 4 WGs/CU on RDNA2 (64 KiB / 16 KiB = 4), MaxVGPR <= 128, 0 spills / 0 B scratch.
+// Mode 0 reuses s_k[0][0..3].x for block_sum (Mode 0 and Mode 3 never execute concurrently).
 shared uvec2 s_k[32][32];
 shared uvec2 s_v[32][32];
 
@@ -65,9 +65,10 @@ float block_sum(float v, uint tid) {
     float sg = subgroupAdd(v);
     uint lane = tid & 31u;
     uint wid  = tid >> 5u;
-    if (lane == 0u) s_red[wid] = sg;
+    if (lane == 0u) s_k[0][wid].x = floatBitsToUint(sg);
     barrier();
-    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    float tot = uintBitsToFloat(s_k[0][0].x) + uintBitsToFloat(s_k[0][1].x)
+              + uintBitsToFloat(s_k[0][2].x) + uintBitsToFloat(s_k[0][3].x);
     barrier();
     return tot;
 }
