@@ -49,24 +49,22 @@ GGML_VK_VISIBLE_DEVICES=1 \
 
 ---
 
-## 3. Coordinator Merge Hookup (`src/main.cpp` + `src/server/http_server.hpp`)
+## 3. Unified Integration (`src/main.cpp` + `src/server/http_server.hpp`)
 
-All Bouncer helpers are isolated in `src/server/bouncer_compat.hpp` to avoid merge collisions across parallel lanes. Wire them in 2 tiny edits during final integration:
+All Bouncer helpers live in `src/server/bouncer_compat.hpp` and are wired directly into unified BLACKADDER v2.2:
 
 ### A) `src/main.cpp`
 ```cpp
-#include "server/bouncer_compat.hpp"
-// 1. Replace `if (!has_explicit_gpu && main_gpu_idx >= 0) cli_gpu_idx = main_gpu_idx;` with:
+// 1. Resolve physical Vulkan GPU index (GGML_VK_VISIBLE_DEVICES + --main-gpu):
 cli_gpu_idx = orochi::bouncer::resolve_vk_device_index(
     cli_gpu_idx, has_explicit_gpu, main_gpu_idx, std::getenv("GGML_VK_VISIBLE_DEVICES"));
-// 2. Declare `orochi::bouncer::CompatCliOptions bouncer_opt;` before the CLI loop, and add final `else if`:
-else if (orochi::bouncer::parse_bouncer_cli_flag(argc, argv, i, bouncer_opt)) {
-    compat_ignored = bouncer_opt.compat_accepted;
-}
-// 3. After the CLI loop:
+// 2. Inside the CLI loop, replace the legacy compat `else if` block with:
+else if (orochi::bouncer::parse_bouncer_cli_flag(argc, argv, i, bouncer_opt)) {}
+// 3. Propagate mapped options and accumulate compat count:
 if (bouncer_opt.no_mmproj) mmproj_path.clear();
 if (bouncer_opt.has_mtp_draft) { mtp_draft = bouncer_opt.mtp_draft_max; if (mtp_draft == 0) no_mtp = true; }
 if (bouncer_opt.has_reasoning && !has_cli_reasoning) { has_cli_reasoning = true; default_think = bouncer_opt.default_think; }
+compat_ignored += bouncer_opt.compat_accepted;
 ```
 
 ### B) `src/server/http_server.hpp` (`run_http_server_managed`)

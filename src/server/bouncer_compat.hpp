@@ -26,14 +26,13 @@
 //   // Replace line `if (!has_explicit_gpu && main_gpu_idx >= 0) cli_gpu_idx = main_gpu_idx;` with:
 //   cli_gpu_idx = orochi::bouncer::resolve_vk_device_index(
 //       cli_gpu_idx, has_explicit_gpu, main_gpu_idx, std::getenv("GGML_VK_VISIBLE_DEVICES"));
-//   // Inside the CLI loop, as final `else if`:
-//   else if (orochi::bouncer::parse_bouncer_cli_flag(argc, argv, i, bouncer_opt)) {
-//       compat_ignored = bouncer_opt.compat_accepted;
-//   }
-//   // After CLI loop, propagate any mapped options:
+//   // Inside the CLI loop, replace legacy compat block with:
+//   else if (orochi::bouncer::parse_bouncer_cli_flag(argc, argv, i, bouncer_opt)) {}
+//   // After CLI loop, propagate mapped options and accumulate compat count:
 //   if (bouncer_opt.no_mmproj) mmproj_path.clear();
 //   if (bouncer_opt.has_mtp_draft) { mtp_draft = bouncer_opt.mtp_draft_max; if (mtp_draft == 0) no_mtp = true; }
 //   if (bouncer_opt.has_reasoning && !has_cli_reasoning) { has_cli_reasoning = true; default_think = bouncer_opt.default_think; }
+//   compat_ignored += bouncer_opt.compat_accepted;
 //
 // B) src/server/http_server.hpp (graceful SIGTERM/SIGINT teardown in run_http_server_managed):
 //   #include "bouncer_compat.hpp"

@@ -55,23 +55,59 @@ windows: $(BUILD)/orochi.exe
 verify:
 	python3 -u scripts/regression_gate.py http://127.0.0.1:8080
 
+TEST_ASAN_FLAGS ?= -O1 -g -std=c++17 $(ARCH_FLAGS) -pthread -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-function -fsanitize=address,undefined -fno-omit-frame-pointer
+
 test_agent_tools: tests/test_agent_tools.cpp src/bpe_tokenizer.hpp src/server/chat_format.hpp | $(BUILD)
 	$(CXX) -O2 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Isrc tests/test_agent_tools.cpp -o $(BUILD)/test_agent_tools -lpthread
-	$(BUILD)/test_agent_tools
+	./$(BUILD)/test_agent_tools
 
 test_qsa_256k: $(BUILD)/embedded_spv.hpp tests/test_qsa_256k.cpp src/engine/kv_vault.hpp src/server/bouncer_compat.hpp
 	$(CXX) -O2 -g -std=c++17 $(ARCH_FLAGS) -pthread -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined -fno-omit-frame-pointer -I$(BUILD) -Isrc tests/test_qsa_256k.cpp -o $(BUILD)/test_qsa_256k -lpthread
-	$(BUILD)/test_qsa_256k
+	./$(BUILD)/test_qsa_256k
 
 test_flux3_dit: $(BUILD)/embedded_spv.hpp src/dit_flux3_engine.hpp src/vae_flux2_2d.hpp tests/test_flux3_dit.cpp
-	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-function -I$(BUILD) -Isrc tests/test_flux3_dit.cpp -o $(BUILD)/test_flux3_dit $(LDFLAGS)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_flux3_dit.cpp -o $(BUILD)/test_flux3_dit $(LDFLAGS)
 	./$(BUILD)/test_flux3_dit
 
 test_vae_flux2: $(BUILD)/embedded_spv.hpp src/vae_flux2_2d.hpp tests/test_vae_flux2.cpp
-	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-function -I$(BUILD) -Isrc tests/test_vae_flux2.cpp -o $(BUILD)/test_vae_flux2 $(LDFLAGS)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_vae_flux2.cpp -o $(BUILD)/test_vae_flux2 $(LDFLAGS)
 	./$(BUILD)/test_vae_flux2
+
+test_audio_dit: $(BUILD)/embedded_spv.hpp src/dit_audio_engine.hpp tests/test_audio_dit.cpp
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_audio_dit.cpp -o $(BUILD)/test_audio_dit $(LDFLAGS)
+	./$(BUILD)/test_audio_dit
+
+test_image_dit: $(BUILD)/embedded_spv.hpp src/dit_image_engine.hpp tests/test_image_dit.cpp
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_image_dit.cpp -o $(BUILD)/test_image_dit $(LDFLAGS)
+	./$(BUILD)/test_image_dit
+
+test_iq_dequant: src/gguf_iq_dequant.hpp tests/test_iq_dequant.cpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_iq_dequant.cpp -o $(BUILD)/test_iq_dequant -lpthread
+	./$(BUILD)/test_iq_dequant
+
+test_platform_unlock: src/lora_jit.hpp src/safetensors_jit.hpp src/gguf_jit.hpp tests/test_platform_unlock.cpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_platform_unlock.cpp -o $(BUILD)/test_platform_unlock -lpthread
+	./$(BUILD)/test_platform_unlock
+
+test_qwen21_dit: $(BUILD)/embedded_spv.hpp src/dit_qwen21_engine.hpp tests/test_qwen21_dit.cpp
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_qwen21_dit.cpp -o $(BUILD)/test_qwen21_dit $(LDFLAGS)
+	./$(BUILD)/test_qwen21_dit
+
+test_qwen4_mtp: src/safetensors_jit.hpp tests/test_qwen4_mtp.cpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_qwen4_mtp.cpp -o $(BUILD)/test_qwen4_mtp -lpthread
+	./$(BUILD)/test_qwen4_mtp
+
+test_vae_qwen21: $(BUILD)/embedded_spv.hpp src/vae_qwen21.hpp tests/test_vae_qwen21.cpp
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_vae_qwen21.cpp -o $(BUILD)/test_vae_qwen21 $(LDFLAGS)
+	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/test_vae_qwen21
+
+test_vision_mmproj: src/vision_encoder.hpp tests/test_vision_mmproj.cpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_vision_mmproj.cpp -o $(BUILD)/test_vision_mmproj -lpthread
+	./$(BUILD)/test_vision_mmproj
+
+test_all: test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 clean
+.PHONY: all windows verify test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_all clean

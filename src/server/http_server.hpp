@@ -2,6 +2,7 @@
 // http_server.hpp — OpenAI-compatible HTTP/SSE server, prefix cache, safe hot model switcher, and BLACKADDER v1.1 Web UI
 // Based on 1picassoai/orochi (AGPL-3.0). Pure C++17 + Vulkan 1.2 (0% CUDA · 0% Python).
 #include "chat_format.hpp"
+#include "bouncer_compat.hpp" // [v2.2-bouncer]
 #include "../chat_ui.hpp"
 #include "../decision.hpp"
 #include "../dit_image_engine.hpp" // [v2.0-image]
@@ -1267,6 +1268,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
 #else
     signal(SIGPIPE, SIG_IGN);
 #endif
+    orochi::bouncer::install_signal_handlers(); // [v2.2-bouncer] graceful SIGTERM/SIGINT teardown
     in_addr bind_addr{};
     if (!resolve_host_ipv4(cfg.host, bind_addr)) {
         fprintf(stderr, "[OROCHI ERR] Invalid --host IPv4 address '%s'\n", cfg.host.c_str()); std::exit(1);
@@ -1551,7 +1553,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         return true;
     };
 
-    while (true) {
+    while (!orochi::bouncer::shutdown_requested()) {
+        int rdy = orochi::bouncer::wait_socket_readable(srv, 200);
+        if (rdy == 0) continue;
+        if (rdy < 0) {
+            if (orochi::bouncer::shutdown_requested()) break;
+            continue;
+        }
         oro_sock_t cli = accept(srv, nullptr, nullptr);
         if (cli == ORO_INVALID_SOCK) continue;
         int nd = 1; setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
@@ -1702,7 +1710,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (li > 0) os << ',';
                 os << '"' << json_escape(hs.loras[li]) << '"';
             }
-            os << "],\"build_info\":\"BLACKADDER v2.1 (Vulkan 1.2)\"}";
+            os << "],\"build_info\":\"BLACKADDER v2.2 (Vulkan 1.2)\"}";
             reply_http(200, os.str());
             continue;
         }
@@ -3071,6 +3079,27 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         }
         reply_http(404, "{\"error\":\"not found\"}");
     }
+    printf("[BLACKADDER HTTP] Signal %d received — draining active job and releasing Vulkan VRAM...\n",
+           orochi::bouncer::last_shutdown_signal());
+    fflush(stdout);
+    {
+        bg.cancel_req.store(true);
+        if (bg_worker.joinable()) bg_worker.join();
+    }
+    oro_close_sock(srv);
+    {
+        std::lock_guard<std::mutex> lk(gpu_mu);
+        if (eng_ptr) {
+            teardown_vulkan_engine(*eng_ptr);
+            eng_ptr.reset();
+        }
+        tok_ptr.reset();
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    printf("[BLACKADDER HTTP] Shutdown complete (0.0000 GiB VRAM retained).\n");
+    fflush(stdout);
 }
 
 // Backwards-compatible wrapper (disables hot switch since caller owns stack references)

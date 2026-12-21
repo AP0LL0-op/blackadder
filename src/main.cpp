@@ -118,12 +118,15 @@ int main(int argc, char** argv) {
     bool has_explicit_gpu = false;
     int main_gpu_idx = -1;
     if (const char* eg = std::getenv("OROCHI_GPU")) { cli_gpu_idx = std::atoi(eg); has_explicit_gpu = true; }
-    for (int i = 1; i + 1 < argc; ++i) {
+    for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--gpu") { cli_gpu_idx = std::atoi(argv[i + 1]); has_explicit_gpu = true; }
-        else if (a == "--main-gpu") { main_gpu_idx = std::atoi(argv[i + 1]); }
+        if (a == "--gpu" && i + 1 < argc) { cli_gpu_idx = std::atoi(argv[++i]); has_explicit_gpu = true; }
+        else if (a.rfind("--gpu=", 0) == 0) { cli_gpu_idx = std::atoi(a.c_str() + 6); has_explicit_gpu = true; }
+        else if (a == "--main-gpu" && i + 1 < argc) { main_gpu_idx = std::atoi(argv[++i]); }
+        else if (a.rfind("--main-gpu=", 0) == 0) { main_gpu_idx = std::atoi(a.c_str() + 11); }
     }
-    if (!has_explicit_gpu && main_gpu_idx >= 0) cli_gpu_idx = main_gpu_idx;
+    cli_gpu_idx = orochi::bouncer::resolve_vk_device_index(
+        cli_gpu_idx, has_explicit_gpu, main_gpu_idx, std::getenv("GGML_VK_VISIBLE_DEVICES"));
 
     if (argc >= 2 && std::string(argv[1]) == "probe") {
         DenseVulkanEngine eng;
@@ -171,7 +174,7 @@ int main(int argc, char** argv) {
     std::string subcmd = (argc >= 2) ? std::string(argv[1]) : "";
     bool is_decide_cmd = (subcmd == "decide");
     bool is_imagine_cmd = (subcmd == "imagine"); // [v2.0-image]
-    bool has_subcmd = (subcmd == "run" || is_decide_cmd || is_imagine_cmd);
+    bool has_subcmd = (subcmd == "run" || subcmd == "serve" || is_decide_cmd || is_imagine_cmd);
     if (is_imagine_cmd) { // [v2.0-image]
         ZImageRequest ireq;
         std::string out_path = "out.png";
@@ -234,13 +237,15 @@ int main(int argc, char** argv) {
         spec = argv[2];
         parse_start = 3;
     } else if (!is_decide_cmd) {
-        for (int i = parse_start; i + 1 < argc; ++i) {
+        for (int i = parse_start; i < argc; ++i) {
             std::string a = argv[i];
-            if (a == "-m" || a == "--model") { spec = argv[i + 1]; break; }
+            if ((a == "-m" || a == "--model") && i + 1 < argc) { spec = argv[i + 1]; break; }
+            if (a.rfind("--model=", 0) == 0) { spec = a.substr(8); break; }
+            if (a.rfind("-m=", 0) == 0) { spec = a.substr(3); break; }
         }
     }
     if (spec.empty()) {
-        printf("BLACKADDER v2.1 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% ROCm · 0%% Python)\n");
+        printf("BLACKADDER v2.2 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% ROCm · 0%% Python)\n");
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--mmproj <mmproj.gguf> --image <img.jpg>] [--lora <path[:scale]>] [--gpu <idx>] [--mtp-draft N] [--no-mtp]\n", argv[0]); // [v2.0-vision]
@@ -270,6 +275,7 @@ int main(int argc, char** argv) {
     int  mtp_draft = std::getenv("OROCHI_MTP_DRAFT") ? std::max(0, std::min(DenseVulkanEngine::MAX_MTP_DRAFT, std::atoi(std::getenv("OROCHI_MTP_DRAFT")))) : 2;
     bool no_mtp    = (std::getenv("OROCHI_NO_MTP") != nullptr && std::atoi(std::getenv("OROCHI_NO_MTP")) != 0) || (mtp_draft == 0);
     int compat_ignored = 0;
+    orochi::bouncer::CompatCliOptions bouncer_opt; // [v2.2-bouncer]
 
     for (int i = parse_start; i < argc; ++i) {
         std::string a = argv[i];
@@ -293,7 +299,7 @@ int main(int argc, char** argv) {
         else if (a == "--dit" && i + 1 < argc) dit_path = argv[++i]; // [v2.0-image]
         else if (a == "--vae" && i + 1 < argc) vae_path = argv[++i]; // [v2.0-image]
         else if (a == "--te" && i + 1 < argc) te_path = argv[++i];   // [v2.0-image]
-        else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];      // [v2.0-vision]
+        else if (a == "--mmproj" && i + 1 < argc) { mmproj_path = argv[++i]; bouncer_opt.no_mmproj = false; } // [v2.0-vision]
         else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]); // [v2.0-vision]
         else if (a == "--spec") ngram_spec = true;
         else if (a == "--mtp-draft" && i + 1 < argc) { // [v1.2-mtp]
@@ -306,25 +312,31 @@ int main(int argc, char** argv) {
             has_cli_reasoning = true;
             default_think = (tmpv != "off" && tmpv != "none" && tmpv != "0");
         }
-        // Graceful llama-server / Phoenix Bouncer drop-in compatibility flags
-        else if (a == "--jinja" || a == "--kv-unified" || a == "--no-mmap" || a == "--mlock") { compat_ignored++; }
-        else if ((a == "--flash-attn" || a == "-fa")) {
-            if (i + 1 < argc && argv[i + 1][0] != '-') ++i;
-            compat_ignored++;
-        }
-        else if ((a == "-ngl" || a == "--n-gpu-layers" || a == "--main-gpu" || a == "--cache-type-k" ||
-                  a == "--cache-type-v" || a == "--parallel" || a == "--cache-ram" || a == "--batch-size" ||
-                  a == "--ubatch-size" || a == "--cache-reuse" || a == "--ctx-checkpoints" || a == "--numa" ||
-                  a == "--prio" || a == "--n-cpu-moe" || a == "--moe-cache-mib" || a == "--moe-cache-cpu-share" ||
-                  a == "--moe-cache" || a == "--spec-type" || a == "--spec-draft-model" ||
-                  a == "--tools" || a == "--chat-template" || a == "--chat-template-file" ||
-                  a == "--chat-template-kwargs" || a == "-r" || a == "--tensor-split" || a == "--top-p" ||
-                  a == "--top-k" || a == "--min-p" || a == "--presence-penalty" || a == "--frequency-penalty" ||
-                  a == "--repeat-penalty" || a == "--repeat-last-n" || a == "--dry-multiplier" ||
-                  a == "--dry-base" || a == "--dry-allowed-length" || a == "--dry-penalty-last-n") && need_val(tmpv)) {
-            compat_ignored++;
+        // Full Phoenix Bouncer / llama-server drop-in compatibility parser (incl. --flag=val forms)
+        else if (orochi::bouncer::parse_bouncer_cli_flag(argc, argv, i, bouncer_opt)) {
+            // handled via bouncer_opt
         }
     }
+    if (!bouncer_opt.model_path.empty() && spec.empty()) spec = bouncer_opt.model_path;
+    if (bouncer_opt.port > 0 && port == 0) port = bouncer_opt.port;
+    if (bouncer_opt.host != "0.0.0.0" && host == "0.0.0.0") host = bouncer_opt.host;
+    if (!bouncer_opt.alias.empty() && alias.empty()) alias = bouncer_opt.alias;
+    if (!bouncer_opt.api_key.empty() && api_key.empty()) api_key = bouncer_opt.api_key;
+    if (bouncer_opt.ctx_size > 0 && ctx == 0) ctx = bouncer_opt.ctx_size;
+    if (bouncer_opt.threads > 0) threads = bouncer_opt.threads;
+    if (bouncer_opt.has_temp && !has_cli_temp) { temp = bouncer_opt.temp; has_cli_temp = true; }
+    if (!bouncer_opt.models_dir.empty() && models_dir.empty()) models_dir = bouncer_opt.models_dir;
+    if (!bouncer_opt.mmproj_path.empty() && mmproj_path.empty()) mmproj_path = bouncer_opt.mmproj_path;
+    if (bouncer_opt.no_mmproj) mmproj_path.clear();
+    if (bouncer_opt.has_mtp_draft) {
+        mtp_draft = std::max(0, std::min(DenseVulkanEngine::MAX_MTP_DRAFT, bouncer_opt.mtp_draft_max));
+        if (mtp_draft == 0) no_mtp = true;
+    }
+    if (bouncer_opt.has_reasoning && !has_cli_reasoning) {
+        has_cli_reasoning = true;
+        default_think = bouncer_opt.default_think;
+    }
+    compat_ignored += bouncer_opt.compat_accepted;
     if (compat_ignored > 0) {
         printf("[BLACKADDER COMPAT] Accepted %d llama-server/Bouncer flag(s) cleanly.\n", compat_ignored);
         fflush(stdout);
