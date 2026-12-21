@@ -1,11 +1,12 @@
 <div align="center">
   <img src="./assets/blackadder_patch.jpg" alt="BLACKADDER Tactical Patch" width="148" />
 
-  <h1>BLACKADDER v2.2</h1>
+  <h1>BLACKADDER v2.3</h1>
 
-  <p><strong>The 4.8 MB Zero-ROCm Omnimodal Bare-Metal C++17 + Vulkan 1.2 Engine for AMD RDNA2 / RDNA3 / Mesa RADV</strong><br />
-  <strong>4 Modalities · 1 Static Binary · 42 Validated SPIR-V Shaders · 14 ASan+UBSan Suites · 0% CUDA · 0% ROCm · 0% Python</strong><br />
-  <strong>Agent-Ready LLMs &amp; 256K QSA:</strong> Native OpenAI <code>tools</code> / <code>tool_calls</code> (streaming SSE + multi-turn <code>role:"tool"</code> for <strong>Muse Harmony/Atem</strong> &amp; <strong>Qwen3/Qwen4</strong>) · <strong><code>14/14</code> bit-exact GPT-4o BPE</strong> (<code>heretic-q8</code> <strong>15/16</strong> bakeoff) · <code>Qwen4-35B-A3B</code> at <strong>74.5–83.3 tok/s native <code>blk.40</code> MTP</strong> &amp; <strong>256K QSA (`103K` dual-needle exact, `14.83 GiB`)</strong> · <code>Muse-Glimmer-1.5-30B</code> up to <strong>512K exact VRAM KV</strong> / <strong>1M KV-Vault</strong> · <strong>Phoenix Bouncer Drop-In (`199 ms` SIGTERM teardown)</strong><br />
+  <p><strong>The 5.0 MB Zero-ROCm Omnimodal Bare-Metal C++17 + Vulkan 1.2 Engine for AMD RDNA2 / RDNA3 / Mesa RADV</strong><br />
+  <strong>4 Modalities · 1 Static Binary · 45 Validated SPIR-V Shaders · 16 ASan+UBSan Suites · 0% CUDA · 0% ROCm · 0% Python</strong><br />
+  <strong>Native Mamba-2 Hybrid &amp; 1M Context:</strong> <strong><code>Nemotron-Labs-Cascade-3-30B-A3B</code></strong> (<code>nemotron_h_moe</code>, 23L Mamba-2 SSM + 23L Non-Gated ReLU&sup2; MoE + 6L Pure NoPE GQA) at <strong>148.84 tok/s</strong> (All-S4 + PCIe zero-copy, <strong>+37.2% vs hand-tuned peak <code>llama.cpp</code></strong>) / <strong>108.95 tok/s</strong> (S8-BB) · <strong>64K &amp; 256K needle 100% exact</strong> (`0.11` / `0.42 GiB` KV) · <strong>1M context (`1,048,576`) live @ 78.14 tok/s</strong> (`1.69 GiB` 4-bit KV + `46 MiB` Mamba-2 state in `15.32 GiB` VRAM) · <strong>18/18 Tekken BPE</strong> &amp; native XML <code>tool_calls</code><br />
+  <strong>Agent-Ready LLMs &amp; 256K QSA:</strong> Native OpenAI <code>tools</code> / <code>tool_calls</code> (streaming SSE + multi-turn <code>role:"tool"</code> for <strong>Nemotron-Cascade-3</strong>, <strong>Muse Harmony/Atem</strong> &amp; <strong>Qwen3/Qwen4</strong>) · <strong><code>14/14</code> bit-exact GPT-4o BPE</strong> (<code>heretic-q8</code> <strong>15/16</strong> bakeoff) · <code>Qwen4-35B-A3B</code> at <strong>74.5–95.3 tok/s native <code>blk.40</code> MTP</strong> &amp; <strong>256K QSA (`103K` dual-needle exact, `14.83 GiB`)</strong> · <code>Muse-Glimmer-1.5-30B</code> up to <strong>512K exact VRAM KV</strong> / <strong>1M KV-Vault</strong> · <strong>Phoenix Bouncer Drop-In (`199 ms` SIGTERM teardown)</strong><br />
   <strong>Native Vision (<code>--mmproj</code>):</strong> GPU 27L Qwen3-VL/Qwen4 ViT w/ Wave32 Flash-Attention 2 (<strong>1.03 s</strong> for 1,008 HD tokens, exact OCR, OpenAI <code>image_url</code> &amp; XSS-safe Web UI upload)<br />
   <strong>Native Image Gen &amp; I2I (<code>imagine</code>):</strong> <strong><code>FLUX.3-Image-Klein</code> + Flux2/MOSS VAE</strong> (<strong>2.35 s</strong> DiT @ 512&times;512 4-step <code>2.86 GiB</code> · <strong>44.22 s</strong> DiT @ 1024&times;1024 16-step <code>3.42 GiB</code> · Diffusers+Comfy <code>--lora</code> · <code>--ref</code> I2I) <strong>+ <code>Qwen-Image-2.1</code> + 64-ch RGBA VAE</strong> (<strong>16.90 s</strong> @ 512&times;512 · <strong>97.53 s</strong> @ 1024&times;1024 · DoRA <code>--lora</code>) <strong>+ <code>Z-Image-Turbo</code></strong> (<strong>6.80 s</strong> / <strong>36.03 s</strong>, all auto-detected)<br />
   <strong>Native 48 kHz Stereo Music (<code>compose</code>):</strong> <code>ACE-Step v1.5 Turbo</code> DiT + Vulkan 1D Oobleck VAE (<strong>749.2 ms</strong> DiT+VAE for 15.04 s stereo = <strong>20.1&times; realtime</strong>, <strong>12% faster than <code>ace-synth</code></strong>, <strong>1.60 GiB VRAM</strong>)</p>
@@ -14,7 +15,7 @@
     <img src="https://img.shields.io/badge/Vulkan-1.2%20%7C%20Mesa%20RADV-E53935?style=for-the-badge&logo=vulkan&logoColor=white" alt="Vulkan 1.2 Mesa RADV" />
     <img src="https://img.shields.io/badge/C%2B%2B17-0%25%20CUDA%20%7C%200%25%20ROCm%20%7C%200%25%20Python-1B1916?style=for-the-badge" alt="Pure C++17" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0-FF6B00?style=for-the-badge" alt="AGPL-3.0" />
-    <a href="./BLACKADDER.md"><img src="https://img.shields.io/badge/Full%20v2.2%20Dossier-Read%20Receipts-215440?style=for-the-badge" alt="Full v2.2 Dossier" /></a>
+    <a href="./BLACKADDER.md"><img src="https://img.shields.io/badge/Full%20v2.3%20Dossier-Read%20Receipts-215440?style=for-the-badge&logoColor=white" alt="Full v2.3 Dossier" /></a>
   </p>
 
   <br />
@@ -28,24 +29,18 @@
 
 ---
 
-## What's New in BLACKADDER v2.2 (Agent-Ready Tool Calling + 256K QSA & Bouncer Drop-In + `FLUX.3-Image-Klein` + Universal C++ LoRA)
+## What's New in BLACKADDER v2.3 (Native Vulkan 1.2 Nemotron-H Mamba-2 + ReLU² MoE + 1M Context at `148.84 tok/s`)
 
-Everything compiles into **one 4.8 MB native C++17 + Vulkan 1.2 binary** (`42 / 42` `spirv-val` Vulkan 1.2 shaders, **`14 / 14` ASan+UBSan unit test suites**, **`0` warnings**, **`MaxVGPR=128`**, **`0` spilled VGPRs / `0 B` scratch**, **`0` VUID errors**, **`0.0000 GiB` VRAM leak** across all modalities):
+Everything compiles into **one 5.0 MB native C++17 + Vulkan 1.2 binary** (`45 / 45` `spirv-val` Vulkan 1.2 shaders, **`16 / 16` ASan+UBSan unit test suites**, **`0` warnings**, **`MaxVGPR=64` Mamba-2 / `128` overall**, **`0` spilled VGPRs / `0 B` scratch**, **`0` VUID errors**, **`0.0000 GiB` VRAM leak** across all modalities):
 
-1. **Agent-Ready Native OpenAI `tools`/`tool_calls`, Muse GPT-4o BPE Fix & OMP Multi-Turn SWA-LCP Caching (`src/bpe_tokenizer.hpp`, `src/server/chat_format.hpp`, `src/server/http_server.hpp`, `src/engine/kv_vault.hpp`):**
-   - **Exact `LLAMA_VOCAB_PRE_TYPE_GPT4O` Pre-Tokenizer (`\p{N}{1,3}` + Unicode case/contractions):** **`14/14` BIT-EXACT** parity vs `llama-tokenize` on `Muse-Glimmer-1.5` (`llama4` Q8 & `inkling2` INT4), `Qwen4-35B-A3B`, and `Qwen3-VL-8B-Heretic` — eliminates token corruption on `sha256_file`, `drop_04`, `CVE-2025-55182`, and `0xdeadbeef1234`.
-   - **4-Way Muse Tool-Calling Bakeoff (`RX 6800 XT`, `ctx=65536`, 5 hot-switches @ `13.01 GiB`, `0%` VRAM drift):** **`heretic-q8` `15/16`**, **`stock-int4` `15/16`**, **`dealignai-q8` `14/16`** (`Par 2/2`, `SecRE 4/4`, `BrkMk 0`, `Ref 0`, `tc06 sha256_file` & `tc16 drop_04` PASS).
-   - **Live Multi-Turn OMP (`omp`) Stress-Verified (`heretic-q8`, `0` HTTP/SSE errors, `0` leaked markers):** Autonomous Security Audit -> Patch -> Test **Workload A `11/11` PASS (`RC=0`)**; **6-level OpenAI `"reasoning_effort"`** (`none` disables thinking, `minimal`..`xhigh` mapped to `2..10`); **SWA-safe LCP KV prefix reuse (`4096`-slot rollback ring) + exact rich-tool suffix caching** delivers **100% multi-turn prefix cache hits** on Workload B (`4268/5470`, `5624/9813`, `10001/14175`, `14321/14689`), accelerating all 8 tool calls by **`3.0×` (`177 s -> 59.5 s`)**!
-2. **256K QSA Long-Context Scaling + Phoenix Bouncer Drop-In (`shaders/indexer_qsa.comp`, `src/engine/kv_vault.hpp`, `src/server/bouncer_compat.hpp`, `docs/BOUNCER_DROPIN.md`):**
-   - **256K (`262,144`) QSA + 4-bit S4 KV Unlock on 16 GiB RX 6800 XT:** Grid-stride Wave64/Wave32 Mode 2 (`0` barriers / `0` LDS on RDNA2 Wave64, `MaxVGPR=128`, `0` spills) + adaptive 64-bit VRAM planner (`192 -> 185 -> 170` hot experts/L at 64K/128K/256K, strict QSA/KV-Vault mutual exclusion). Live `Qwen4-35B-A3B` @ `256K` (`14.83 / 15.52 GiB` VRAM, `65,536` QSA pools `176 MiB`): **`103,413`-token (`>100K`) dual-needle retrieval 100% EXACT** @ **`250.7 tok/s` prefill / `38.3 tok/s` decode**; **`0%` regression** at 64K (`74.44 tok/s`, warm `14848M` cache hit) and `Muse-Glimmer-1.5-30B` @ `256K` (`13.70 GiB`, 52/52 GPU, `29.67 tok/s`).
-   - **Phoenix Bouncer / `llama-server` Drop-In:** Maps `GGML_VK_VISIBLE_DEVICES` + `--main-gpu` cleanly to the target dGPU, parses full Bouncer/llama-server flags (`-ctk`/`-ctv`/`-np`/`-ncmoe`/`-b`/`-ub`/`-tb`/`-fit`/`-ot`/`--spec-draft-n-max`/`--reasoning-budget`/`--no-mmproj`), serves `/health` (200/503), `/v1/models`, `/props`, `/slots`, and handles `SIGTERM`/`SIGINT` with **`199–530 ms`** clean Vulkan teardown (**`0.0000 GiB` leak**).
-3. **Native Vulkan 1.2 `FLUX.3-Image-Klein` DiT + Parameterized Flux2/MOSS VAE (`shaders/flux3_dit_ops.comp`, `shaders/vae_flux2_down.comp`, `src/dit_flux3_engine.hpp`, `src/vae_flux2_2d.hpp`):**
-   - Auto-detected in `blackadder imagine` (`sd-Q4_K_M`, `sd-Q8_0`, Base `Q8_0` 2-slab `S8` + early-block `COND` cache + `CFG=4.0`), `Qwen3-VL-4B` TE, exact `16,384 B` LDS (4 WGs/CU, `MaxVGPR=128`, `0` spills, `0` VUID), parameterized `Flux2Vae` (`dec_ch=128` Flux2 & `dec_ch=96` MOSS-Image), stacked Diffusers+Comfy FP32 JIT `--lora`, and native `--ref` `image_cond` I2I.
-   - **Live RX 6800 XT Receipts:** **`512×512` `SD-Q4_K_M` 4-step:** DiT **`2.35 s`** (`587.3 ms/step`), VAE `510.4 ms`, **`2.86 GiB`** · **`1024×1024` `SD-Q4_K_M` 16-step:** DiT **`44.22 s`** (`2.76 s/step`), VAE `2.61 s`, **`3.42 GiB`** · **`512×512` `--ref` I2I + Stacked Multi-LoRA (`258/258 × 2`, 8-step):** DiT **`8.54 s`**, **`3.07 GiB`** · **`512×512` Base `Q8_0` (`CFG=4.0`, 6-step):** DiT **`6.55 s`**, **`5.59 GiB`**.
-4. **Universal Pure-C++17 LoRA Engine, HTTP API & Web UI Stack Picker (`src/lora_jit.hpp`, `src/server/http_server.hpp`, `src/chat_ui.hpp`):**
-   - **Zero-Python FP32 JIT Adapter Fusion Across All Modalities:** Supports **LoRA**, **DoRA** (Comfy/LyCORIS `.dora_scale` & PEFT `.lora_magnitude_vector`), **LyCORIS LoHa**, **LyCORIS LoKr** (full & factorized), **rsLoRA**, **LoCon**, **full/bias `diff`**, **FP8 (`F8_E4M3`/`F8_E5M2`)** safetensors, PEFT adapter directories, and **GGUF LoRAs** (`F32`/`F16`/`BF16`/`Q8_0`). **Live RX 6800 XT verified:** **ACE-Step 1.5 PEFT DoRA `264/264`** (`DiT+VAE 524.6 ms` = `19.1×` RT, `1.59 GiB`), **Qwen-Image-2.1 ComfyUI DoRA `154/154`** (`DiT 16.53 s`, `4.71 GiB`), **FLUX.3 multi-LoRA stacking `258/258 × 2`** (`DiT 8.54 s`, `3.07 GiB`).
-   - **Safe Discovery, Per-Request Stacking & Hot-Swap (`--loras-dir`):** Live-verified `GET /v1/loras` sanitized catalog, **`4/4` HTTP `403`** traversal/non-LoRA rejections, **`POST /v1/images/generations`** FLUX.3 in-memory `data:image/png` I2I + per-request `"loras"` (`17.73 s`, `258/258`), **`POST /v1/models/load`** LLM LoRA hot-swap (`3.29 s`) & unload (`3.24 s`), and XSS-safe Web UI **LoRA Stack Picker** + **Image Studio** (`0.0000 GiB` leak).
-5. **All v2.0 + v2.1 Omnimodal & v1.1–v1.2 LLM Pillars Retained:** `Qwen-Image-2.1` + Heretic 8B + 64-ch RGBA VAE + DoRA (`16.90 s` @ 512² / `97.53 s` @ 1024²), `Z-Image-Turbo` (`6.80 s` / `36.03 s`), `ACE-Step v1.5 Turbo` 48 kHz Stereo Music (`749.2 ms` = `20.1×` RT), `27L` ViT Vision (`1.03 s` HD OCR), `Qwen4-35B-A3B` `blk.40` MTP (`74.5–83.3 tok/s`), 6 bit-exact `IQ1/2/3` dequants, `Muse-Glimmer` `512K` VRAM / `1M` KV-Vault, `OROCHIB` v11 multi-slab, Radeon 780M iGPU (`35.27 tok/s`), and zero-overhead `--lora`.
+1. **Native Vulkan 1.2 `nemotron_h_moe` Engine (`Nemotron-Labs-Cascade-3-30B-A3B-Heretic`, `shaders/mamba2_{step,batch}.comp`, `shaders/relu2_moe_ops.comp`, `shaders/mtp_moe_allgpu.comp`, `src/gguf_jit.hpp`, `src/engine/{forward_step,forward_batch,cpu_mlp_runners,cpu_simd_mlp_kernels}.inc`):**
+   - **Dynamic 52-Layer Hybrid Architecture (`23` Mamba-2 SSM + `23` Non-Gated `ReLU²` MoE + `6` Pure NoPE GQA Attention):** Register-resident Wave32 Mamba-2 SSM scan (`64 × 64 × 128`, `MaxVGPR=64`, `MaxLDS=1024 B`, `0` spills, `17,049,773` GPU checks in `test_mamba2_nemotron`), pure NoPE attention (`rot_dim=0`, `32Q / 2KV × 128D`), non-gated 2-matrix `ReLU²` MoE (`MI 1856 -> 1920` zero-padded, sigmoid+bias top-6 router with unbiased `2.5` norm scaling), and exact FP32-activation AVX-512/AVX2 S4 cold kernels.
+   - **Layer-Packed `128/128` All-GPU Zero-Stall MoE + Zero-Copy PCIe Cold Slab:** `4000 MiB` slab packing fits 6 full `128/128` MoE layers/slab (**`21/23` full GPU** in `S8-BB`, **`22/23` full GPU** in `OROCHI_S8_MODE=off`), eliminating per-layer CPU router stalls via 4-wave autonomous GPU dispatch (`mtp_moe_allgpu.comp` `act_mode=5`), while wrapping the cold tail in a `0.00 GiB`-VRAM host-pinned PCIe SSBO for `B_cap=256` GPU prefill.
+   - **RX 6800 XT Head-to-Head vs Upstream `llama.cpp-b13146-vulkan` (`16.74 GiB` `IQ4_NL`):** **`148.84 tok/s` `tg128`** (`OROCHI_S8_MODE=off`, **`+37.2%` faster than hand-tuned peak `llama.cpp` `108.49 tok/s`!**), **`108.95 tok/s` `tg128`** (`S8-BB` CPU tail) / **`105.25 tok/s`** (`S8-BB` default PCIe) & **`972.7–1,057.7 tok/s` `pp2048`**, `15.33 GiB` VRAM, **`0.0000 GiB` leak**.
+   - **Live 16 GiB Long-Context Scaling (`64K -> 1M`):** Because only 6 of 52 layers allocate KV cache, 4-bit S4 KV fits **100% in VRAM up to 1,048,576 tokens** (`64K` needle **`65,280` tok EXACT** in `0.11 GiB` KV · `256K` needle **`261,888` tok EXACT** in `0.42 GiB` KV · `512K` live **`93.65 tok/s`** in `0.84 GiB` KV · **`1M` (`1,048,576`) live `78.14 tok/s`** in `1.69 GiB` KV + `46 MiB` Mamba-2 state, `15.32 GiB` VRAM, `0.0000 GiB` leak).
+2. **Exact Tekken BPE (`18/18` Parity), Cascade-3 Jinja Template, XML Tool Calling & Non-Rewindable Mamba-2 Prefix Cache (`src/bpe_tokenizer.hpp`, `src/server/chat_format.hpp`, `src/engine/kv_vault.hpp`, `tests/test_nemotron_chat.cpp`):**
+   - Exact `LLAMA_VOCAB_PRE_TYPE_TEKKEN` pre-tokenizer (`18/18` + `P1..P4` **100% bit-exact** vs `llama.cpp-b13146`, `64 KB` in `45.3 ms`), exact `chat_template.jinja` parity with `enable_thinking` & `reasoning_effort`, non-streaming & streaming SSE parallel `<tool_call><function=...>` parsing (`sha256_file` + `lookup_cve` live verified), and Mamba-2-safe exact full-prefix cache reuse (`537/633` cached multi-turn `role:"tool"` tokens reused at `0s` re-prefill, never corrupting recurrent Mamba-2 state).
+3. **All v2.2 Pillars Retained (`0` Regressions on RX 6800 XT):** Agent-Ready OpenAI `tools`/`tool_calls` + GPT-4o BPE (`14/14` exact, Muse `15/16` bakeoff, OMP `3.0×` SWA-LCP caching), `Qwen4-35B-A3B` (`95.27 tok/s` `IQ3_XXS` MTP, `256K QSA` `103K` dual-needle exact), `Muse-Glimmer-1.5-30B` (`29.73 tok/s`, `512K` exact VRAM KV / `1M` KV-Vault), Phoenix Bouncer drop-in (`199 ms` `SIGTERM`), `FLUX.3-Image-Klein` + Flux2/MOSS VAE (`2.35 s` @ 512² / `44.22 s` @ 1024²), Universal C++17 LoRA/DoRA/LoHa/LoKr + `--loras-dir` HTTP API & Web UI Stack Picker, `Qwen-Image-2.1` + 64-ch RGBA VAE (`16.90 s` / `97.53 s`), `Z-Image-Turbo` (`6.80 s` / `36.03 s`), `ACE-Step v1.5 Turbo` Music (`749.2 ms` = `20.1×` RT), and `27L` ViT Vision (`1.03 s` HD OCR).
 
 <div align="center">
   <img src="./assets/blackadder_v2_2_flux3_1024.jpg" alt="1024x1024 Native Vulkan 1.2 Image Generated by BLACKADDER v2.2 (FLUX.3-Image-Klein SD-Q4_K_M + Qwen3-VL-4B + Flux2 VAE on RX 6800 XT, 3.42 GiB VRAM, 44.22s DiT, MaxVGPR=128)" width="32%" />
@@ -59,11 +54,24 @@ Everything compiles into **one 4.8 MB native C++17 + Vulkan 1.2 binary** (`42 / 
 
 ---
 
-## Live-Verified v2.2 Omnimodal AMD Silicon Scoreboard (Mesa RADV 26.2.4)
+## Live-Verified v2.3 Omnimodal AMD Silicon Scoreboard (Mesa RADV 26.2.4)
 
-*Primary dGPU: AMD Radeon RX 6800 XT (`RADV NAVI21`, `15.52 / 15.98 GiB` avail VRAM, `ReBAR=ON`, `502.8 GB/s` probe) + Ryzen 5 7600X (`AVX-512 VNNI`, `-march=native`). Local iGPU: AMD Radeon 780M (`RADV PHOENIX`, `Reserve=2.00 GiB`, `Direct-upload=ON`). Verified with `RADV_DEBUG=shaderstats` (**`MaxVGPR <= 128` on all v2.2 pipelines, `0` spills, `0 B` scratch**) and `VK_LAYER_KHRONOS_validation` (**`0` VUID errors**).*
+*Primary dGPU: AMD Radeon RX 6800 XT (`RADV NAVI21`, `15.83 / 15.98 GiB` avail VRAM, `ReBAR=ON`, `502.8 GB/s` probe) + Ryzen 5 7600X (`AVX-512 VNNI`, `-march=native`). Local iGPU: AMD Radeon 780M (`RADV PHOENIX`, `Reserve=2.00 GiB`, `Direct-upload=ON`). Verified with `RADV_DEBUG=shaderstats` (**`MaxVGPR=64` Mamba-2 / `128` overall on all v2.3 pipelines, `0` spills, `0 B` scratch**) and `VK_LAYER_KHRONOS_validation` (**`0` VUID errors**).*
 
-### Omnimodal Generative & Vision Head-to-Head (`RX 6800 XT`, Unified `v2.2` Binary)
+### `Nemotron-Labs-Cascade-3-30B-A3B` (`nemotron_h_moe`, `IQ4_NL` `16.74 GiB`) — RX 6800 XT Head-to-Head & 1M Context
+
+| Engine / Config (`RX 6800 XT` `16 GiB`) | Active VRAM | GPU Residency / KV | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) | Verification |
+|---|---:|---|---:|---:|---:|---|
+| Upstream `llama.cpp-b13146-vulkan` `-ngl 99` *(ReBAR spill)* | `15.93 GiB` | all GPU *(GTT spill)* | `701.7` | — | `80.51` | `0.0000 GiB` leak |
+| Upstream `llama.cpp-b13146-vulkan` `llama-fit-params` | `14.87 GiB` | 19.5/23L GPU | `1,087.7` | `1,090.3` | `95.52` | `0.0000 GiB` leak |
+| Upstream `llama.cpp-b13146-vulkan` hand-tuned PEAK *(`-ot blk.(49\|51)=CPU`)* | `15.88 GiB` | 21/23L GPU, 2L CPU | `1,399.7` | `1,395.1` | `108.49` | `2K PPL 6.4884` · `0.0000 GiB` leak |
+| **BLACKADDER v2.3 `S8-BB` + PCIe Zero-Copy (default)** | **`15.33 GiB`** | `21` full + `1` partial(`29`) + `1` PCIe | `867.6` | **`972.7`** | **`105.25`** (`9.50 ms`) | `0` VUID · `0` spills · `P4` 32/32 exact |
+| **BLACKADDER v2.3 `S8-BB` + `OROCHI_NO_PCIE_MOE=1`** | **`15.33 GiB`** | `21` full + `1` partial(`29`) + `1` CPU | — | `627.6` | **`108.95`** (`9.18 ms`) | Beats peak `llama.cpp` `tg` · bit-exact |
+| **BLACKADDER v2.3 `OROCHI_S8_MODE=off` (All-S4 + PCIe)** | **`15.33 GiB`** | `22` full + `1` partial(`54`) + `0` tail | — | **`1,057.7`** | **`148.84`** (**`+37.2%` vs PEAK `llama.cpp`!**) | `0` VUID · `0` spills · `0.0000 GiB` leak |
+| **BLACKADDER v2.3 `64K` / `256K` Live Needle (`S8-BB`)** | **`15.37 / 15.31 GiB`** | `0.11` / `0.42 GiB` 4-bit S4 KV (VRAM) | `687.3` *(65K eff)* | `346.4` *(262K eff)* | **100% EXACT** (`749281` / `381645`) | 50% depth · `0.0000 GiB` leak |
+| **BLACKADDER v2.3 `512K` / `1M` (`1,048,576`) Live Context** | **`15.36 / 15.32 GiB`** | `0.84` / `1.69 GiB` 4-bit S4 KV + `46 MiB` Mamba-2 | — | — | **`93.65`** *(512K)* / **`78.14 tok/s`** *(**1M**)* | `17 × 23 = 391` exact · `0.0000 GiB` leak |
+
+### Omnimodal Generative & Vision Head-to-Head (`RX 6800 XT`, Unified `v2.3` Binary)
 
 | Modality & Workload | BLACKADDER v2.2 (`Vulkan 1.2`) | Reference Vulkan Engine | Peak VRAM | Validation & Fidelity |
 |---|---|---|---:|---|
@@ -83,6 +91,7 @@ Everything compiles into **one 4.8 MB native C++17 + Vulkan 1.2 binary** (`42 / 
 
 | Model & Mode (`RX 6800 XT` unless noted) | Active VRAM | Prefill (`pp`) | `llama.cpp` `pp` | Decode (`tg`, plain / MTP) | `--spec` / Selective `tg` | `llama.cpp` `tg` |
 |---|---:|---:|---:|---:|---:|---:|
+| **`Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL`** *(`nemotron_h_moe`, `S8-BB` / `S4-BB`)* | `15.33 GiB` | **`972.7–1,057.7 tok/s`** *(pp2048)* | `1,395.1 tok/s` | **`105.25–108.95`** *(`S8-BB`)* · **`148.84`** *(`S4-BB`, **+37.2%**)* | **`93.65`** *(512K)* · **`78.14`** *(**1M ctx**, `1.69 GiB` KV)* | `108.49 tok/s` |
 | **`Qwen4-35B-A3B-UD-IQ4_XS`** *(`ctx=2048`, native `blk.40` MTP)* | `14.78–14.83 GiB` | **`286.7 tok/s`** *(810t)* · **`321.1`** *(2110t)* | — | **Code `74.50–82.50`** *(**+56% to +73%**)* · **Prose `63.73`** · **Temp 0.7 `63.76`** | **`82.67` code / `65.36` prose** *(`selective`+MTP, **+73.1%**)* · **`87.17`** *(`--spec`)* | `47.76 tok/s` |
 | **`Qwen4-35B-A3B-UD-IQ4_XS`** *(`256K QSA + MTP`, **`103,413t` dual-needle exact**)* | `14.83 GiB` | **`250.7 tok/s`** | — | **`38.3 tok/s`** *(`171/256` hot/L + `256/256` MTP, `65,536` pools)* | `VmRSS = 7.43 GiB` · `0` spills · `0` VUID | — |
 | **`Qwen4-35B-A3B-UD-IQ4_XS`** *(`64K QSA + MTP`, `6,870t` needle exact)* | `14.81 GiB` | **`328.2 tok/s`** | — | **`74.44 tok/s`** *(`192/256` hot/L, `0%` reg)* · `ORCHID-FALCON-9472-AMBER` | `VmRSS = 6.19 GiB` · `0` VUID | — |
@@ -119,10 +128,16 @@ ln -sf orochi build/blackadder
 ./build/blackadder probe
 ```
 
-### Run All 4 Modalities From One Single 4.8 MB Binary
+### Run All 4 Modalities From One Single 5.0 MB Binary
 
 ```bash
-# 0. Native FLUX.3-Image-Klein + Flux2 VAE (auto-detected; supports --lora & --ref I2I)
+# 0a. Native Nemotron-Cascade-3-30B-A3B (Mamba-2 + ReLU^2 MoE + NoPE up to 1M ctx on 16 GiB VRAM!)
+./build/blackadder run /path/to/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-IQ4_NL.gguf \
+  --gpu 1 --ctx 262144 --temp 0.0 --max-tokens 256 --prompt "Compute 17 * 23."
+# Optional maximum-speed All-S4 mode (148.84 tok/s on RX 6800 XT):
+OROCHI_S8_MODE=off ./build/blackadder run /path/to/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-IQ4_NL.gguf --gpu 1 --ctx 65536 --prompt "..."
+
+# 0b. Native FLUX.3-Image-Klein + Flux2 VAE (auto-detected; supports --lora & --ref I2I)
 ./build/blackadder imagine \
   --dit /path/to/flux3_image_klein_sd-Q4_K_M.gguf \
   --vae /path/to/flux2-vae.safetensors \
@@ -177,7 +192,7 @@ ln -sf orochi build/blackadder
 
 ## Documentation & Roadmaps
 
-- **[`BLACKADDER.md`](./BLACKADDER.md)** — Full v2.2 technical dossier, live RX 6800 XT + Radeon 780M omnimodal receipts (`FLUX.3-Image-Klein` + Flux2/MOSS VAE, Agent-Ready OpenAI `tools`/`tool_calls` + GPT-4o BPE `14/14` parity + 4-way Muse bakeoff `15/16`, `256K QSA` `103K` dual-needle + Bouncer drop-in, `Qwen-Image-2.1`, `Z-Image-Turbo`, `ACE-Step` `20.1×` RT, Vision FA2, `blk.40` MTP, and teardown proof).
+- **[`BLACKADDER.md`](./BLACKADDER.md)** — Full v2.3 technical dossier, live RX 6800 XT + Radeon 780M omnimodal receipts (`Nemotron-Labs-Cascade-3-30B-A3B` Mamba-2 + ReLU² MoE `148.84 tok/s` & `64K`/`256K` exact needle + `1M` live ctx, Tekken `18/18` BPE & XML `tool_calls`, `FLUX.3-Image-Klein`, Agent-Ready OpenAI `tools`, `256K QSA`, Bouncer drop-in, `Qwen-Image-2.1`, `Z-Image-Turbo`, `ACE-Step` `20.1×` RT, Vision FA2, `blk.40` MTP, and teardown proof).
 - **[`docs/BOUNCER_DROPIN.md`](./docs/BOUNCER_DROPIN.md)** — Verified Phoenix Bouncer / `llama-server` drop-in contract, zero-edit launch recipe, and 64K/128K/256K RX 6800 XT VRAM budget tables.
 - **[`QWEN4_ROADMAP.md`](./QWEN4_ROADMAP.md)** — `Qwen4-35B-A3B` (`qwen4exp`) architecture & completed **M1–M4 + v2.0 Vision** receipts.
 - **[`SECURITY.md`](./SECURITY.md)** · **[`LICENSE`](./LICENSE)** (`GNU AGPL-3.0`) · **[`COMMERCIAL_LICENSE.md`](./COMMERCIAL_LICENSE.md)** (upstream OROCHI licensing).

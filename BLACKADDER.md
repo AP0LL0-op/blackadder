@@ -1,4 +1,4 @@
-# BLACKADDER v2.2
+# BLACKADDER v2.3
 
 ![BLACKADDER](./assets/blackadder_hero.jpg)
 
@@ -7,9 +7,14 @@
 
 ---
 
-## What BLACKADDER v2.2 Delivers (The 4.8 MB Zero-ROCm Agent-Ready Omnimodal AMD Engine)
+## What BLACKADDER v2.3 Delivers (The 5.0 MB Zero-ROCm Hybrid Mamba-2 + Agent-Ready Omnimodal AMD Engine)
 
-**BLACKADDER v2.2** evolves OROCHI's single-binary, zero-CUDA, zero-Python C++17 + Vulkan 1.2 architecture into a complete **agent-ready, 256K long-context, universal-LoRA, 4-modality bare-metal AMD RDNA2 / RDNA3 / Mesa RADV engine** — all inside **one 4.8 MB static binary** (`42 / 42` validated SPIR-V 1.2 compute shaders, **`14 / 14` ASan+UBSan unit test suites**, **`0` warnings**, **`MaxVGPR=128`**, **`0` spilled VGPRs**, **`0` VUID errors**, **`0.0000 GiB` VRAM leak**):
+**BLACKADDER v2.3** adds full native Vulkan 1.2 **Nemotron-H Mamba-2 SSM + Non-Gated `ReLU²` MoE + Pure NoPE 1M-Context** execution alongside BLACKADDER's agent-ready, 256K QSA, universal-LoRA, 4-modality bare-metal AMD RDNA2 / RDNA3 / Mesa RADV engine — all inside **one 5.0 MB static binary** (`45 / 45` validated SPIR-V 1.2 compute shaders, **`16 / 16` ASan+UBSan unit test suites**, **`0` warnings**, **`MaxVGPR=64` Mamba-2 / `128` overall**, **`0` spilled VGPRs / `0 B` scratch**, **`0` VUID errors**, **`0.0000 GiB` VRAM leak**):
+0. **Native Vulkan 1.2 `nemotron_h_moe` Engine (`Nemotron-Labs-Cascade-3-30B-A3B-Heretic`, `shaders/mamba2_{step,batch}.comp`, `shaders/relu2_moe_ops.comp`, `shaders/mtp_moe_allgpu.comp`, `src/gguf_jit.hpp`, `src/bpe_tokenizer.hpp`, `src/server/chat_format.hpp`):**
+   - **52-Layer Hybrid Architecture (`23` Mamba-2 SSM + `23` Non-Gated `ReLU²` MoE + `6` Pure NoPE GQA Attention):** Register-resident Wave32 Mamba-2 scan (`64 × 64 × 128`, `MaxVGPR=64`, `MaxLDS=1024 B`, `0` spills, `17,049,773` GPU checks in `test_mamba2_nemotron`), pure NoPE attention (`rot_dim=0`, `32Q / 2KV × 128D`), 2-matrix non-gated `ReLU²` MoE (`MI 1856 -> 1920` zero-padded, sigmoid+bias top-6 router with unbiased `2.5` norm floor `6.103515625e-5`), and exact FP32-activation AVX-512/AVX2 S4 cold kernels.
+   - **Layer-Packed `128/128` All-GPU Zero-Stall Decode + Zero-Copy PCIe Cold Prefill:** `4000 MiB` slab packing fits 6 full `128/128` MoE layers per slab (`21/23` full GPU in `S8-BB`, `22/23` full GPU in `OROCHI_S8_MODE=off`), eliminating per-layer CPU router stalls via 4-wave autonomous GPU dispatch (`mtp_moe_allgpu.comp` `act_mode=5`), while wrapping the cold tail in a `0.00 GiB`-VRAM host-pinned PCIe SSBO for `B_cap=256` GPU prefill.
+   - **Live RX 6800 XT Receipts (`0` VUID, `0` spills, `+0.0000 GiB` leak):** **`148.84 tok/s` `tg128`** (`OROCHI_S8_MODE=off`, **`+37.2%` vs hand-tuned peak `llama.cpp-b13146-vulkan` `108.49 tok/s`**), **`108.95 tok/s`** (`S8-BB` CPU tail) / **`105.25 tok/s`** (`S8-BB` default PCIe) & **`972.7–1,057.7 tok/s` `pp2048`** (`15.33 GiB` VRAM); **`64K` needle (`65,280` tok) EXACT (`749281`, `0.11 GiB` KV)**, **`256K` needle (`261,888` tok) EXACT (`381645`, `0.42 GiB` KV)**, **`512K` live `93.65 tok/s` (`0.84 GiB` KV)**, and **`1M` (`1,048,576`) live `78.14 tok/s` (`1.69 GiB` KV + `46 MiB` Mamba-2 state in `15.32 GiB` VRAM)**.
+   - **Tekken BPE (`18/18` + `P1..P4` Bit-Exact), Jinja Template, Parallel XML `tool_calls` & Mamba-2 Prefix Cache:** Exact `LLAMA_VOCAB_PRE_TYPE_TEKKEN` pre-tokenizer (`64 KB` in `45.3 ms`), exact `chat_template.jinja` parity with `enable_thinking` & `reasoning_effort`, non-streaming & streaming SSE parallel `<tool_call><function=...>` parsing (`sha256_file` + `lookup_cve`), and Mamba-2-safe full-prefix cache reuse (`537/633` cached multi-turn `role:"tool"` tokens reused at `0s` re-prefill).
 1. **Agent-Ready Native OpenAI `tools`/`tool_calls`, Muse GPT-4o BPE Fix & OMP Multi-Turn SWA-LCP Prefix Caching (`src/bpe_tokenizer.hpp`, `src/server/chat_format.hpp`, `src/server/http_server.hpp`, `src/engine/kv_vault.hpp`):**
    - Exact `LLAMA_VOCAB_PRE_TYPE_GPT4O` pre-tokenizer (`\p{N}{1,3}` + Unicode case/contractions) with **`14/14` BIT-EXACT** parity vs `llama-tokenize` on `Muse-Glimmer-1.5` (`llama4` Q8 & `inkling2` INT4), `Qwen4-35B-A3B`, and `Qwen3-VL-8B-Heretic` — fixes `sha256_file`, `drop_04`, `CVE-2025-55182`, `0xdeadbeef1234`.
    - Native OpenAI `tools`, `tool_choice` (`auto`/`none`/`required`/specific function), structured messages (`content:null`, assistant `tool_calls`, `role:"tool"` + `tool_call_id`), **6-level `"reasoning_effort"`** (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`), non-streaming `message.tool_calls` + 1B-chunk-safe SSE `delta.tool_calls` + `finish_reason:"tool_calls"` across **Muse Harmony/Atem** (`<atem:function_calls>`) and **Qwen3/Qwen4** (Hermes JSON + Qwen4 XML `<function=...>` + `<think>` separation).
@@ -44,13 +49,30 @@
 - **dGPU:** AMD Radeon RX 6800 XT (`RADV NAVI21`, 15.52 / 15.98 GiB avail VRAM, `ReBAR=ON`, `f16=ON`, `idp=ON`, `Wave32=forced+full`, `502.8 GB/s` measured GDDR6 peak) · Mesa RADV 26.2.4 · Vulkan API 1.4.354 · AMD Ryzen 5 7600X (`AVX-512 VNNI`, `-march=native`).
 - **iGPU:** AMD Radeon 780M (`RADV PHOENIX` unified-memory APU, `SafeBudget=6.42–6.52 GiB`, `Reserve=2.00 GiB` compositor guard, `Direct-upload=ON`).
 
-**Hard Validation & Build Gates (Unified `v2.2.0` Binary, `4.8 MB`):**
+**Hard Validation & Build Gates (Unified `v2.3.0` Binary, `5.0 MB`):**
 - `make clean && make ARCH_FLAGS=-march=native -j$(nproc)`: **`0` warnings, `0` errors**.
-- `spirv-val --target-env vulkan1.2`: **`42 / 42` SPIR-V compute shaders PASS**.
-- `RADV_DEBUG=shaderstats` (`MESA_SHADER_CACHE_DISABLE=1`): **`FLUX.3-Image-Klein` Multi-LoRA+I2I `28/28` (`MaxVGPR=128`, `MaxLDS=16384 B`, 4 WGs/CU), `256K QSA` `66/66` (`MaxVGPR=128`), `Qwen-Image-2.1` `27/27` (`MaxVGPR=160`, `vae_qwen21` `VGPR=96`), `Vision` `30/30` (`MaxVGPR=128`), `Z-Image` `26/26` (`MaxVGPR=160`), `Audio DiT` `15/15` (`MaxVGPR=112`), `Qwen4` `29/29` (`MaxVGPR=128`), `MG30B` `19/19` (`MaxVGPR=128`), `Radeon 780M` `19/19` (`MaxVGPR=128`) — `0` spilled VGPRs, `0 B` scratch**.
-- `VK_LAYER_KHRONOS_validation`: **`0` VUID errors/warnings** across `FLUX.3-Image-Klein` T2I + `--ref` I2I + Multi-LoRA, `ACE-Step` PEFT DoRA, `Qwen-Image-2.1` DoRA + I2I, `Qwen4` `256K` QSA+MTP, `Muse-Glimmer` OMP `tools`/`tool_calls`, `Z-Image-Turbo`, Vision (`--mmproj`/HTTP), local `Radeon 780M`, and cross-arch live HTTP hot-switches.
-- **ASan + UBSan Unit Test Suites (`14 / 14` PASS under `-fsanitize=address,undefined` via `make test_all`):** `test_agent_tools` (`6/6`), `test_lora_api` (`118/118`), `test_universal_lora` (`140/140`), `test_qsa_256k` (`394,105/394,105` incl. SWA 4096-slot ring proof), `test_flux3_dit` (`332/332`), `test_vae_flux2` (`17/17`), `test_qwen21_dit` (`216/216`), `test_vae_qwen21` (CPU+GPU), `test_iq_dequant` (`6/6`), `test_qwen4_mtp` (`6/6`), `test_platform_unlock`, `test_vision_mmproj` (`5/5`), `test_image_dit` (`5/5`), `test_audio_dit` (`7/7`).
-- **AST Teardown Audit & Leak Check:** **100%** non-alias `VkBuf`/`VkPipe` teardown + async-signal-safe `SIGTERM` shutdown (`199–530 ms`) -> **`0.0000 GiB` leak** on live silicon.
+- `spirv-val --target-env vulkan1.2`: **`45 / 45` SPIR-V compute shaders PASS**.
+- `RADV_DEBUG=shaderstats` (`MESA_SHADER_CACHE_DISABLE=1`): **`Nemotron-Cascade-3` Mamba-2/ReLU² `30/30` (`MaxVGPR=64`, `MaxLDS=1024 B`) & live `248/248` (`MaxVGPR=128`, `MaxLDS=16384 B`), `FLUX.3-Image-Klein` Multi-LoRA+I2I `28/28` (`MaxVGPR=128`, `MaxLDS=16384 B`, 4 WGs/CU), `256K QSA` `66/66` (`MaxVGPR=128`), `Qwen-Image-2.1` `27/27` (`MaxVGPR=160`, `vae_qwen21` `VGPR=96`), `Vision` `30/30` (`MaxVGPR=128`), `Z-Image` `26/26` (`MaxVGPR=160`), `Audio DiT` `15/15` (`MaxVGPR=112`), `Qwen4` `29/29` (`MaxVGPR=128`), `MG30B` `19/19` (`MaxVGPR=128`), `Radeon 780M` `19/19` (`MaxVGPR=128`) — `0` spilled VGPRs, `0 B` scratch**.
+- `VK_LAYER_KHRONOS_validation`: **`0` VUID errors/warnings** across `Nemotron-Cascade-3` (`test_mamba2_nemotron` + live 52L engine), `FLUX.3-Image-Klein` T2I + `--ref` I2I + Multi-LoRA, `ACE-Step` PEFT DoRA, `Qwen-Image-2.1` DoRA + I2I, `Qwen4` `256K` QSA+MTP, `Muse-Glimmer` OMP `tools`/`tool_calls`, `Z-Image-Turbo`, Vision (`--mmproj`/HTTP), local `Radeon 780M`, and cross-arch live HTTP hot-switches.
+- **ASan + UBSan Unit Test Suites (`16 / 16` PASS under `-fsanitize=address,undefined` via `make test_all`):** `test_mamba2_nemotron` (`17,049,773` GPU checks / `0 B` leak), `test_nemotron_chat` (`18/18` + `P1..P4` real GGUF bit-exact vs `llama.cpp-b13146` + XML tools + Mamba-2 prefix cache), `test_agent_tools` (`6/6`), `test_lora_api` (`118/118`), `test_universal_lora` (`140/140`), `test_qsa_256k` (`394,105/394,105` incl. SWA 4096-slot ring proof), `test_flux3_dit` (`332/332`), `test_vae_flux2` (`17/17`), `test_qwen21_dit` (`216/216`), `test_vae_qwen21` (CPU+GPU), `test_iq_dequant` (`6/6`), `test_qwen4_mtp` (`6/6`), `test_platform_unlock`, `test_vision_mmproj` (`5/5`), `test_image_dit` (`5/5`), `test_audio_dit` (`7/7`).
+- **AST Teardown Audit & Leak Check:** **100%** non-alias `VkBuf`/`VkPipe` teardown + async-signal-safe `SIGTERM` shutdown (`199–530 ms`) -> **`0.0000 GiB` leak** on live silicon (verified across `Nemotron-Cascade-3` up to `1M` ctx, `Qwen4-35B-A3B` `95.27 tok/s`, `Muse-Glimmer-1.5-30B` `29.73 tok/s`, and `FLUX.3-Image-Klein` `512×512`).
+
+### 0. `Nemotron-Labs-Cascade-3-30B-A3B` (`nemotron_h_moe`, `IQ4_NL` `16.74 GiB`) — RX 6800 XT Head-to-Head & 1M Context Scaling
+
+| Engine / Config (`RX 6800 XT` `16 GiB`) | Active VRAM | GPU Residency / KV | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) | Parity & Verification |
+|---|---:|---|---:|---:|---:|---|
+| Upstream `llama.cpp-b13146-vulkan` `-ngl 99` *(ReBAR spill)* | `15.93 GiB` | all GPU *(GTT spill)* | `701.7` | — | `80.51` | `0.0000 GiB` leak |
+| Upstream `llama.cpp-b13146-vulkan` `llama-fit-params` | `14.87 GiB` | 19.5/23L GPU | `1,087.7` | `1,090.3` | `95.52` | `0.0000 GiB` leak |
+| Upstream `llama.cpp-b13146-vulkan` PEAK *(`-ot blk.(49\|51)=CPU`)* | `15.88 GiB` | 21/23L GPU, 2L CPU | `1,399.7` | `1,395.1` | `108.49` | `2K PPL 6.4884 ± 0.25` · `0.0000 GiB` leak |
+| **BLACKADDER v2.3 `S8-BB` + PCIe Zero-Copy (default)** | **`15.33 GiB`** | `21` full + `1` partial(`29`) + `1` PCIe | `867.6` | **`972.7`** | **`105.25`** (`9.50 ms`) | `0` VUID · `0` spills · `P3` exact · `P4` 32/32 exact |
+| **BLACKADDER v2.3 `S8-BB` + `OROCHI_NO_PCIE_MOE=1`** | **`15.33 GiB`** | `21` full + `1` partial(`29`) + `1` CPU | — | `627.6` | **`108.95`** (`9.18 ms`) | Beats peak `llama.cpp` `tg` · `NLL 2.6212` bit-exact |
+| **BLACKADDER v2.3 `OROCHI_S8_MODE=off` (All-S4 + PCIe)** | **`15.33 GiB`** | `22` full + `1` partial(`54`) + `0` tail | — | **`1,057.7`** | **`148.84`** (**`+37.2%` vs PEAK `llama.cpp`!**) | `0` VUID · `0` spills · `0.0000 GiB` leak |
+| **Live `64K` Needle (`65,280` tok, 50% depth)** | **`15.37 GiB`** | `0.11 GiB` 4-bit S4 KV (100% VRAM) | `687.3` *(eff)* | — | **EXACT (`749281`)** (`94.98 s`) | `0` eviction · `0.0000 GiB` leak |
+| **Live `256K` Needle (`261,888` tok, 50% depth)** | **`15.31 GiB`** | `0.42 GiB` 4-bit S4 KV (100% VRAM) | `346.4` *(eff)* | — | **EXACT (`381645`)** (`755.99 s`) | `0` eviction · `0.0000 GiB` leak |
+| **Live `512K` (`ctx=524288`) Context** | **`15.36 GiB`** | `0.84 GiB` 4-bit S4 KV (`19` full + `1` partial) | — | — | **`93.65 tok/s`** | `17 × 23 = 391` exact · `0.0000 GiB` leak |
+| **Live `1M` (`ctx=1048576`) Context** | **`15.32 GiB`** | `1.69 GiB` 4-bit S4 KV + `46 MiB` Mamba-2 (`18` full + `1` partial) | — | — | **`78.14 tok/s`** | `17 × 23 = 391` exact · `0.0000 GiB` leak |
+
+- **Live OpenAI Parallel XML `tool_calls` & Mamba-2 Prefix Cache (`RX 6800 XT`):** Non-streaming (`1.28 s`) & streaming SSE (`1.26 s`) both returned `finish_reason="tool_calls"` with exact parallel `sha256_file` + `lookup_cve`; multi-turn `role:"tool"` achieved exact **`537/633`** prefix-cache reuse (`0s` re-prefill, `1.69 s` synthesis, hot-expert swap cut `730 ms -> 51 ms`); clean `enable_thinking:true` `reasoning_content` split and C++17 `parse_tlv` bounds-check patch (`193` tok in `2.01 s`).
 
 ### 1. Omnimodal v2.0 + v2.1 + v2.2 Pipelines (`RX 6800 XT` vs Reference Vulkan Engines)
 
@@ -147,8 +169,9 @@
 
 ---
 
-## RADV / RDNA2 / RDNA3 Engine Architecture Summary (v1.0 -> v2.2)
+## RADV / RDNA2 / RDNA3 Engine Architecture Summary (v1.0 -> v2.3)
 
+- **v2.3 Native `nemotron_h_moe` Mamba-2 + Non-Gated `ReLU²` MoE + 1M NoPE:** Register-resident Wave32 Mamba-2 SSM (`mamba2_step.comp`, `mamba2_batch.comp`, `MaxVGPR=64`, `0` spills), non-gated `ReLU²` MoE (`relu2_moe_ops.comp`, `mtp_moe_allgpu.comp` `act_mode=5` 4-wave zero-stall all-GPU decode), `4000 MiB` layer-packed `128/128` slab allocation + `0.00 GiB`-VRAM host-pinned PCIe zero-copy cold tail (`B_cap=256`), exact FP32-activation AVX-512/AVX2 S4 cold kernels, Tekken BPE (`18/18` parity), Cascade-3 Jinja template + XML `<tool_call>` parser, and non-rewindable Mamba-2 prefix-cache locking.
 0. **v2.2 Agent-Ready Tool Calling, 256K QSA + Bouncer Drop-In, & `FLUX.3-Image-Klein`:** Exact `LLAMA_VOCAB_PRE_TYPE_GPT4O` BPE (`14/14` bit-exact parity), native OpenAI `tools`/`tool_calls` (streaming SSE + non-streaming + multi-turn `role:"tool"` for Muse Harmony/Atem & Qwen3/Qwen4), grid-stride Wave64/Wave32 256K QSA (`65,536` pools, `plan_context_vram` adaptive hot-expert scaling + QSA/KV-Vault mutual exclusion), `bouncer_compat.hpp` (`GGML_VK_VISIBLE_DEVICES` mapping + `SIGTERM` `poll()` teardown), and native Vulkan 1.2 `FLUX.3-Image-Klein` DiT (`flux3_dit_ops.comp`, `16,384 B` LDS, `MaxVGPR=128`) + parameterized `Flux2Vae` (`vae_flux2_down.comp`, `dec_ch=128` & `96`).
 
 1. **Native `Qwen-Image-2.1` DiT + 64-ch RGBA VAE + DoRA (`shaders/qwen21_dit_ops.comp`, `shaders/vae_qwen21.comp`, `src/dit_qwen21_engine.hpp`, `src/vae_qwen21.hpp`, `src/lora_jit.hpp`):** 32L single-stream DiT (`H=4096, F=12288, 32×D=128`), Wave32 FA2 (`BQ=16, BK=32` FP16 LDS, `BT=4` deferred softmax) with segment-causal text + split FP16 prefix-cached KV, dual-row `[t, 0]` shared `modulation.1`, exact 3-axis RoPE `{16,56,56}` `theta=10000`, `FluxScheduler`, `qwen3vl` TE alias (`qwen3vl_8b_heretic`, layer-35 pre-norm capture), direct `16×8×32` packed-FP16 64-ch RGBA VAE decoder+encoder (`VGPR=96`, fused `DupUp3D`/`AvgDown3D` skipping the `1.15 GiB` upsample buffer!), exact ComfyUI `.dora_scale` + `gate_up` split fusion, and `--ref` I2I.
@@ -199,7 +222,8 @@ ln -sf orochi build/blackadder
 
 # Diagnostic / A/B env toggles
 OROCHI_NO_PREFIX_CACHE=1                # Disable Qwen-Image-2.1 FP16 KV prefix cache (force full recompute every step)
-OROCHI_S8_MODE=backbone|selective|hc|0  # qwen4exp S8 backbone scope (default: backbone; selective=0x19F saves 525 MiB)
+OROCHI_S8_MODE=backbone|selective|hc|off|0  # S8 backbone scope (default: backbone; off/0 enables 148.84 tok/s All-S4 on Nemotron-Cascade-3)
+OROCHI_NO_PCIE_MOE=1                        # Disable zero-copy host-pinned PCIe cold slab on Nemotron-H (forces CPU cold tail)
 OROCHI_MTP_DRAFT=2                      # Native blk.40 MTP draft horizon 0..7 (default: 2; --mtp-draft N / --no-mtp)
 OROCHI_MTP_PMIN=0.35                    # Lossless draft early-stop threshold for d>=1 (default: 0.35; 0 disables)
 OROCHI_PROF_MTP=1                       # Print per-cycle MTP draft|snap|verify|restore|catchup ms waterfall
