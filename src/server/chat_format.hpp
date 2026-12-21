@@ -307,25 +307,51 @@ static inline void parse_reasoning_params(const std::string& body, bool& out_thi
     }
 
     int rs = -1;
+    bool has_rs = false;
     std::string rs_str;
     if (parse_json_string_field(body, "reasoning_strength", rs_str)) {
         std::string lo;
         lo.reserve(rs_str.size());
         for (unsigned char c : rs_str) lo.push_back((char)std::tolower(c));
-        if (lo == "off" || lo == "none" || lo == "0") rs = 0;
-        else if (lo == "low" || lo == "2") rs = 2;
-        else if (lo == "med" || lo == "medium" || lo == "5") rs = 5;
-        else if (lo == "high" || lo == "8") rs = 8;
-        else if (lo == "xhigh" || lo == "max" || lo == "10") rs = 10;
+        if (lo == "off" || lo == "none" || lo == "0") { rs = 0; has_rs = true; }
+        else if (lo == "low" || lo == "2") { rs = 2; has_rs = true; }
+        else if (lo == "med" || lo == "medium" || lo == "5") { rs = 5; has_rs = true; }
+        else if (lo == "high" || lo == "8") { rs = 8; has_rs = true; }
+        else if (lo == "xhigh" || lo == "max" || lo == "10") { rs = 10; has_rs = true; }
         else {
             char* ep = nullptr;
             long v = std::strtol(lo.c_str(), &ep, 10);
-            if (ep != lo.c_str()) rs = std::max(0, std::min(10, (int)v));
+            if (ep != lo.c_str()) { rs = std::max(0, std::min(10, (int)v)); has_rs = true; }
         }
     } else {
         int rs_num = -1;
         if (parse_json_int_field(body, "reasoning_strength", rs_num)) {
             rs = std::max(0, std::min(10, rs_num));
+            has_rs = true;
+        }
+    }
+
+    // OpenAI / OMP standard "reasoning_effort" fallback when reasoning_strength is not explicitly set
+    if (!has_rs) {
+        std::string eff_str;
+        if (parse_json_string_field(body, "reasoning_effort", eff_str)) {
+            std::string lo;
+            lo.reserve(eff_str.size());
+            for (unsigned char c : eff_str) lo.push_back((char)std::tolower(c));
+            int eff_rs = -1;
+            if (lo == "none" || lo == "off") eff_rs = 0;
+            else if (lo == "minimal") eff_rs = 2;
+            else if (lo == "low") eff_rs = 4;
+            else if (lo == "medium" || lo == "med") eff_rs = 6;
+            else if (lo == "high") eff_rs = 8;
+            else if (lo == "xhigh" || lo == "max") eff_rs = 10;
+            if (eff_rs >= 0) {
+                if (!has_think) {
+                    rs = eff_rs;
+                } else if (think_val && eff_rs > 0) {
+                    rs = eff_rs;
+                }
+            }
         }
     }
 
@@ -1696,6 +1722,145 @@ static std::string format_chat_msgs_ex(const BpeTokenizer& tok,
         }
     }
     return format_chat_msgs(tok, C, flat, enable_think, reasoning_strength);
+}
+
+static inline bool cf_tool_calls_equal(const std::vector<ToolCall>& a, const std::vector<ToolCall>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].name != b[i].name) return false;
+        if (trim_ws(a[i].arguments) != trim_ws(b[i].arguments)) return false;
+    }
+    return true;
+}
+
+// Verifies whether req_msgs[0..cached_msgs.size()-1] is an exact prefix match of cached_msgs so
+// raw KV-cached assistant tokens (preserving exact model formatting, recipient, and whitespace) can be reused.
+static inline bool chat_messages_match_for_cache(const std::vector<ChatMessage>& req_msgs,
+                                                 const std::vector<ChatMessage>& cached_msgs) {
+    if (cached_msgs.empty() || req_msgs.size() <= cached_msgs.size()) return false;
+    for (size_t i = 0; i < cached_msgs.size(); ++i) {
+        const auto& rm = req_msgs[i];
+        const auto& cm = cached_msgs[i];
+        if (rm.role != cm.role) return false;
+        if (rm.role == "assistant") {
+            if (trim_ws(rm.content) != trim_ws(cm.content)) return false;
+            if (!cf_tool_calls_equal(rm.tool_calls, cm.tool_calls)) return false;
+            // Clients may replay reasoning_content verbatim OR omit it on subsequent turns
+            if (!rm.reasoning_content.empty()) {
+                if (cm.reasoning_content.empty()) return false;
+                if (trim_ws(rm.reasoning_content) != trim_ws(cm.reasoning_content)) return false;
+            }
+        } else {
+            if (rm.content != cm.content || rm.name != cm.name || rm.tool_call_id != cm.tool_call_id) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Formats ONLY the new suffix msgs[start_idx..] after a KV-cached assistant turn for Muse / Qwen tool loops,
+// preserving 100% exact prefix KV cache reuse across multi-turn agent tool replays (even on DeltaNet/SWA).
+static inline bool format_chat_suffix_ex(const BpeTokenizer& tok,
+                                         const ModelConfig& C,
+                                         const std::vector<ChatMessage>& msgs,
+                                         size_t start_idx,
+                                         const std::vector<ToolDef>& tools,
+                                         const ToolChoiceSpec& tool_choice,
+                                         bool enable_think,
+                                         int reasoning_strength,
+                                         bool prev_ended_with_eos,
+                                         std::string& out_suffix) {
+    out_suffix.clear();
+    if (start_idx >= msgs.size()) return false;
+    const bool tools_active = !tools.empty() && tool_choice.mode != ToolChoiceMode::None;
+
+    if (tok.token_to_id("<|im_start|>") >= 0) {
+        const bool is_q3_think = (C.supports_thinking && tok.token_to_id("<think>") >= 0);
+        const bool xml_tools = is_qwen4_xml_tools(tok, C);
+        const bool qwen4_tool_role = (C.model_type == "qwen4exp");
+        std::string s = prev_ended_with_eos ? "\n" : "<|im_end|>\n";
+        for (size_t i = start_idx; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            if (m.role == "tool") {
+                if (qwen4_tool_role) {
+                    s += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+                } else {
+                    s += "<|im_start|>user";
+                    while (i < msgs.size() && msgs[i].role == "tool") {
+                        s += "\n<tool_response>\n" + msgs[i].content + "\n</tool_response>";
+                        if (i + 1 < msgs.size() && msgs[i + 1].role == "tool") ++i;
+                        else break;
+                    }
+                    s += "<|im_end|>\n";
+                }
+            } else if (m.role == "assistant") {
+                s += "<|im_start|>assistant\n";
+                if (is_q3_think && m.content.find("<think>") == std::string::npos && m.content.find("</think>") == std::string::npos) {
+                    if (!m.reasoning_content.empty()) s += "<think>\n" + m.reasoning_content + "\n</think>\n\n";
+                    else s += "<think>\n\n</think>\n\n";
+                }
+                s += m.content;
+                if (!m.tool_calls.empty()) {
+                    if (!m.content.empty()) s.push_back('\n');
+                    s += cf_qwen_render_tool_calls(m.tool_calls, xml_tools);
+                }
+                s += "<|im_end|>\n";
+            } else {
+                std::string role = (m.role == "developer") ? "system" : m.role;
+                s += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+            }
+        }
+        s += "<|im_start|>assistant\n";
+        if (is_q3_think) s += enable_think ? "<think>\n" : "<think>\n\n</think>\n\n";
+        out_suffix = std::move(s);
+        return true;
+    }
+
+    if (is_muse_template(tok)) {
+        std::string s = prev_ended_with_eos ? "" : "<|eot|>";
+        for (size_t i = start_idx; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            const char* end_tok = (i + 1 < msgs.size() && msgs[i + 1].role == m.role) ? "<|eom|>" : "<|eot|>";
+            if (m.role == "tool") {
+                std::string tname = cf_resolve_tool_msg_name(msgs, i);
+                s += "<|start|>tool " + cf_muse_esc_header(tname) +
+                     "<|message|><tool_output name=\"" + cf_muse_esc_attr(tname) + "\">\n" +
+                     cf_muse_esc(m.content) + "\n</tool_output><|eot|>";
+            } else if (m.role == "assistant") {
+                if (!m.reasoning_content.empty()) {
+                    s += "<|start|>assistant to=self<|message|>" + cf_muse_esc(m.reasoning_content) + "<|eom|>";
+                }
+                std::string body = cf_muse_esc(m.content);
+                if (!m.tool_calls.empty()) {
+                    if (!body.empty()) s += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
+                    for (size_t j = 0; j < m.tool_calls.size(); ++j) {
+                        const char* et = (j + 1 < m.tool_calls.size()) ? "<|eom|>" : end_tok;
+                        s += "<|start|>assistant to=" + cf_muse_esc_header(m.tool_calls[j].name) +
+                             "<|message|>" + cf_muse_render_atem(m.tool_calls[j]) + et;
+                    }
+                } else {
+                    s += "<|start|>assistant to=user<|message|>" + body + "<|eot|>";
+                }
+            } else {
+                s += "<|start|>" + m.role + "<|message|>" + cf_muse_esc(m.content) + "<|eot|>";
+            }
+        }
+        if (tools_active) {
+            if (tool_choice.mode == ToolChoiceMode::Specific && !tool_choice.function_name.empty() && reasoning_strength == 0) {
+                s += "<|start|>assistant to=" + cf_muse_esc_header(tool_choice.function_name) + "<|message|>";
+            } else {
+                s += "<|start|>assistant";
+            }
+        } else {
+            bool eff_think = (reasoning_strength == 0) ? false : enable_think;
+            s += eff_think ? "<|start|>assistant to=self<|message|>" : "<|start|>assistant to=user<|message|>";
+        }
+        out_suffix = std::move(s);
+        return true;
+    }
+
+    return false;
 }
 
 // =============================================================================
