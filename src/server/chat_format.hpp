@@ -2486,6 +2486,32 @@ static ParsedAssistantOutput parse_muse_assistant_output(const std::string& raw,
 
 // Finds <tag=NAME>, <tag = "NAME">, <tag='NAME'>, etc. starting at `from`.
 // Sets out_pos (at '<'), out_gt (at '>'), and out_val (trimmed/unquoted NAME).
+static bool cf_find_xml_close_tag(const std::string& s,
+                                  size_t from,
+                                  const char* tag_name,
+                                  size_t& out_start,
+                                  size_t& out_end) {
+    const size_t tlen = std::strlen(tag_name);
+    size_t pos = from;
+    while (pos < s.size()) {
+        size_t lt = s.find("</", pos);
+        if (lt == std::string::npos) return false;
+        size_t p = lt + 2;
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) ++p;
+        if (p + tlen <= s.size() && s.compare(p, tlen, tag_name) == 0) {
+            size_t q = p + tlen;
+            while (q < s.size() && (s[q] == ' ' || s[q] == '\t' || s[q] == '\r' || s[q] == '\n')) ++q;
+            if (q < s.size() && s[q] == '>') {
+                out_start = lt;
+                out_end = q + 1;
+                return true;
+            }
+        }
+        pos = lt + 2;
+    }
+    return false;
+}
+
 static inline bool cf_find_xml_kv_tag(const std::string& s,
                                       size_t from,
                                       const char* tag,
@@ -2612,8 +2638,8 @@ static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
                 size_t fs = 0, gt = 0;
                 std::string fn_name;
                 if (!cf_find_xml_kv_tag(inner, fpos, "function", fs, gt, fn_name)) break;
-                size_t fe = inner.find("</function>", gt + 1);
-                if (fe == std::string::npos) return false;
+                size_t fe = 0, fe_end = 0;
+                if (!cf_find_xml_close_tag(inner, gt + 1, "function", fe, fe_end)) return false;
                 if (fn_name.empty()) return false;
 
                 std::string fbody = inner.substr(gt + 1, fe - (gt + 1));
@@ -2626,26 +2652,29 @@ static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
                     // Track nested <parameter=...>...</parameter> depth so literal XML inside
                     // values (e.g. write_file content) stays intact, while genuinely unclosed
                     // </parameter> recovers cleanly at the next <parameter=...> or </function>.
-                    size_t first_pe = fbody.find("</parameter>", pgt + 1);
+                    size_t first_pe = std::string::npos, first_pe_end = std::string::npos;
+                    bool has_first_pe = cf_find_xml_close_tag(fbody, pgt + 1, "parameter", first_pe, first_pe_end);
                     size_t first_nps = 0, first_ngt = 0;
                     std::string first_nname;
                     bool has_first_np = cf_find_xml_kv_tag(fbody, pgt + 1, "parameter", first_nps, first_ngt, first_nname);
                     size_t matched_pe = std::string::npos;
-                    if (first_pe != std::string::npos) {
+                    size_t matched_pe_end = std::string::npos;
+                    if (has_first_pe) {
                         size_t scan = pgt + 1;
                         int depth = 1;
                         while (scan < fbody.size()) {
-                            size_t c_pos = fbody.find("</parameter>", scan);
+                            size_t c_pos = std::string::npos, c_end = std::string::npos;
+                            bool has_c = cf_find_xml_close_tag(fbody, scan, "parameter", c_pos, c_end);
                             size_t o_pos = 0, o_gt = 0;
                             std::string o_name;
                             bool has_o = cf_find_xml_kv_tag(fbody, scan, "parameter", o_pos, o_gt, o_name);
-                            if (has_o && (c_pos == std::string::npos || o_pos < c_pos)) {
+                            if (has_o && (!has_c || o_pos < c_pos)) {
                                 ++depth;
                                 scan = o_gt + 1;
-                            } else if (c_pos != std::string::npos) {
+                            } else if (has_c) {
                                 --depth;
-                                if (depth == 0) { matched_pe = c_pos; break; }
-                                scan = c_pos + 12;
+                                if (depth == 0) { matched_pe = c_pos; matched_pe_end = c_end; break; }
+                                scan = c_end;
                             } else {
                                 break;
                             }
@@ -2655,8 +2684,8 @@ static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
                     size_t next_pp = 0;
                     if (matched_pe != std::string::npos) {
                         val_end = matched_pe;
-                        next_pp = matched_pe + 12;
-                    } else if (first_pe == std::string::npos) {
+                        next_pp = matched_pe_end;
+                    } else if (!has_first_pe) {
                         // Unclosed </parameter>: recover cleanly at next <parameter=...> or end of <function> body
                         val_end = has_first_np ? first_nps : fbody.size();
                         next_pp = val_end;
@@ -2669,7 +2698,7 @@ static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
                     } else {
                         // Unbalanced literal <parameter=...> inside a single closed parameter value
                         val_end = first_pe;
-                        next_pp = first_pe + 12;
+                        next_pp = first_pe_end;
                     }
                     std::string pval = fbody.substr(pgt + 1, val_end - (pgt + 1));
                     // Template wraps parameter values with one leading \n and one trailing \n
@@ -2683,7 +2712,7 @@ static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
                 std::string args_json = cf_build_args_json_from_pairs(fn_name, params, tools);
                 if (!cf_is_valid_json_value(args_json)) return false;
                 parsed.push_back(ToolCall{cf_next_tool_call_id(), std::move(fn_name), std::move(args_json)});
-                fpos = fe + 11;
+                fpos = fe_end;
             }
             if (parsed.empty()) return false;
             for (auto& tc : parsed) out_calls.push_back(std::move(tc));

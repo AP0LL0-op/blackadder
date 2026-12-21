@@ -320,6 +320,15 @@ static void test_nemotron_xml_hardening() {
         assert(parse_json_string_field(p.tool_calls[0].arguments, "path", path) && path == "/etc/hosts");
         assert(parse_json_string_field(p.tool_calls[0].arguments, "i", intent) && intent == "read hosts");
     }
+    // 1b. Whitespace inside closing XML tags (e.g. </ function>, </ parameter>)
+    {
+        std::string raw = "<tool_call>\n<function=read>\n<parameter=path>\n/etc/hosts\n</ parameter>\n</ function>\n</tool_call>";
+        check_xml_parse(tools, raw, 1);
+        auto p = parse_qwen_assistant_output(raw, tools, false);
+        std::string path;
+        assert(p.tool_calls[0].name == "read");
+        assert(parse_json_string_field(p.tool_calls[0].arguments, "path", path) && path == "/etc/hosts");
+    }
 
     // 2. Unclosed </parameter> right before </function>
     {

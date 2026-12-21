@@ -3700,6 +3700,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (const char* pt = std::getenv("OROCHI_PROBE_TOKS")) p_target = std::max(4, std::atoi(pt));
                 size_t p_stride = do_probe ? std::max<size_t>(1, pf_new / (size_t)p_target) : 1;
                 if (do_probe) eng.begin_prompt_probe();
+                size_t written_end = start_pos;
                 if (eng.dual_brain_active || eng.all_gpu_batch_active || eng.model.cfg.is_moe) {
                     size_t pf_end = tok_ids.size() - 1;
                     size_t batch_end = eng.kv_vault.active
@@ -3718,6 +3719,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
                             i += (size_t)bs;
                         }
+                        written_end = i;
                         if (!sys_ckpt_saved && i == sys_ckpt_pos) {
                             eng.save_recurrent_checkpoint(/*pinned=*/true);
                             sys_ckpt_saved = true;
@@ -3728,6 +3730,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             for (; i < pf_end; ++i) {
                                 if ((i & 7u) == 0u && oro_client_disconnected(sock)) { cancelled = true; break; }
                                 eng.step(tok_ids[i], (int)i, true);
+                                written_end = i + 1;
                             }
                             eng.kv_vault.fresh_decode_tokens = 0u;
                             eng.kv_vault.decode_ticks_since_recall = 0u;
@@ -3739,6 +3742,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                                 if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                                 else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
                                 i += (size_t)bs;
+                                written_end = i;
                                 if (!sys_ckpt_saved && i == sys_ckpt_pos) {
                                     eng.save_recurrent_checkpoint(/*pinned=*/true);
                                     sys_ckpt_saved = true;
@@ -3752,6 +3756,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         if (do_probe && (i % p_stride == 0) && eng.prompt_hm_toks < p_target) {
                             eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
                         } else { eng.step(tok_ids[i], (int)i, true); }
+                        written_end = i + 1;
                         if (!sys_ckpt_saved && i + 1 == sys_ckpt_pos) {
                             eng.save_recurrent_checkpoint(/*pinned=*/true);
                             sys_ckpt_saved = true;
@@ -3761,8 +3766,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (cancelled) {
                     printf("[OROCHI CANCEL] Client disconnected mid-prefill — releasing GPU cleanly!\n");
                     fflush(stdout);
-                    eng.reset(/*keep_checkpoints=*/true);
-                    clear_prompt_cache();
+                    if (!eng.kv_vault.active && !has_mm_oai &&
+                        KvVault::is_dense_cancel_swa_safe(eng.model.cfg, eng.kv_layer_max_slots, start_pos, written_end)) {
+                        if (eng.kv_tok_ids.size() > start_pos) eng.kv_tok_ids.resize(start_pos);
+                        eng.recent_toks.clear();
+                    } else {
+                        eng.reset(/*keep_checkpoints=*/true);
+                        clear_prompt_cache();
+                    }
                     return;
                 }
                 if (do_probe) eng.maybe_recycle_from_probe();

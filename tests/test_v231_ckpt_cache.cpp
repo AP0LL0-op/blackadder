@@ -312,11 +312,28 @@ static void test_sampler_precedence_and_clamping() {
     check(std::fabs(rlo.pres_pen - 2.0f) < 1e-6f, "pres_pen clamped high 2.0");
 }
 
+static void test_dense_cancel_swa_safety() {
+    ModelConfig dense;
+    dense.num_hidden_layers = 4;
+    dense.sliding_window = 2048;
+    dense.layer_is_sliding = {1, 1, 1, 0};
+    std::vector<uint32_t> slots = {4096u, 4096u, 4096u, 262144u};
+    check(!KvVault::is_dense_cancel_swa_safe(dense, slots, 0u, 1000u), "cancel at start_pos=0 unsafe");
+    check(KvVault::is_dense_cancel_swa_safe(dense, slots, 25000u, 25000u), "cancel before writing tokens safe");
+    check(KvVault::is_dense_cancel_swa_safe(dense, slots, 25000u, 25512u), "cancel within SWA slack (512 <= 2048) safe");
+    check(!KvVault::is_dense_cancel_swa_safe(dense, slots, 25000u, 27100u), "cancel exceeding SWA slack (2100 > 2048) unsafe");
+
+    ModelConfig mamba = dense;
+    mamba.has_mamba2 = true;
+    check(!KvVault::is_dense_cancel_swa_safe(mamba, slots, 25000u, 25000u), "mamba2 uses checkpoint ring, not dense cancel");
+}
+
 int main() {
     test_cache_bucketing();
     test_cache_prune_matching();
     test_checkpoint_ring();
     test_sampler_precedence_and_clamping();
+    test_dense_cancel_swa_safety();
     printf("[PASS] test_v231_ckpt_cache: %d/%d assertions passed!\n", g_tests, g_tests);
     return 0;
 }

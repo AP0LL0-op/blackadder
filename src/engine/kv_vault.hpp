@@ -190,6 +190,32 @@ public:
         return lcp;
     }
 
+    // Returns true if cancelling a dense prefill after writing positions [0..written_end-1]
+    // safely preserves cached prefix [0..start_pos-1] across all SWA ring layers.
+    static inline bool is_dense_cancel_swa_safe(const ModelConfig& C,
+                                                const std::vector<uint32_t>& kv_layer_max_slots,
+                                                size_t start_pos,
+                                                size_t written_end) {
+        if (start_pos == 0u) return false;
+        if (C.has_mamba2 || C.n_mamba2_layers > 0 || C.has_deltanet || C.n_lin_layers > 0 ||
+            C.has_ple || C.has_sparse_indexer) {
+            return false;
+        }
+        if (written_end <= start_pos) return true;
+        if (C.sliding_window <= 0) return true;
+        const size_t win = (size_t)C.sliding_window;
+        for (int li = 0; li < C.num_hidden_layers; ++li) {
+            if (!C.has_kv_cache_layer(li) || !C.is_sliding_layer(li)) continue;
+            if (li >= (int)kv_layer_max_slots.size()) return false;
+            const size_t buf = (size_t)kv_layer_max_slots[(size_t)li];
+            if (buf == 0u) return false;
+            if (written_end > buf) {
+                if (buf <= win || (written_end - start_pos) > (buf - win)) return false;
+            }
+        }
+        return true;
+    }
+
     struct KvLayerLayout {
         std::vector<uint32_t> base_u32;
         std::vector<uint32_t> max_slots;
