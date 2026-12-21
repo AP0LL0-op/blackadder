@@ -28,6 +28,89 @@ static std::string json_escape(const std::string& s) {
     return o;
 }
 
+// RFC-3629 streaming UTF-8 validator/buffer.
+// Holds 1-3 trailing incomplete multi-byte lead/continuation bytes until subsequent token(s)
+// complete the codepoint; emits complete valid 1/2/3/4-byte sequences immediately; replaces
+// invalid/orphaned/overlong/surrogate bytes with U+FFFD so output is always valid UTF-8.
+class Utf8StreamBuffer {
+public:
+    std::string push(const std::string& chunk) {
+        if (chunk.empty()) return {};
+        pending_.append(chunk);
+        std::string out;
+        out.reserve(pending_.size());
+        size_t i = 0;
+        const size_t n = pending_.size();
+        while (i < n) {
+            const unsigned char b0 = (unsigned char)pending_[i];
+            if (b0 <= 0x7Fu) {
+                out.push_back((char)b0);
+                ++i;
+                continue;
+            }
+            // Orphan continuation (0x80..0xBF), overlong 2-byte lead (0xC0..0xC1), or >U+10FFFF lead (0xF5..0xFF)
+            if (b0 < 0xC2u || b0 > 0xF4u) {
+                out += "\xEF\xBF\xBD";
+                ++i;
+                continue;
+            }
+            const size_t need = (b0 <= 0xDFu) ? 2u : (b0 <= 0xEFu) ? 3u : 4u;
+            const size_t avail = n - i;
+
+            // Validate already-available continuation bytes immediately so invalid prefixes never stall.
+            if (avail >= 2u) {
+                const unsigned char b1 = (unsigned char)pending_[i + 1u];
+                const bool b1_ok = (b0 == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu) :
+                                   (b0 == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu) :
+                                   (b0 == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu) :
+                                   (b0 == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu) :
+                                                   (b1 >= 0x80u && b1 <= 0xBFu);
+                if (!b1_ok) {
+                    out += "\xEF\xBF\xBD";
+                    ++i;
+                    continue;
+                }
+            }
+            if (need >= 3u && avail >= 3u) {
+                const unsigned char b2 = (unsigned char)pending_[i + 2u];
+                if (b2 < 0x80u || b2 > 0xBFu) {
+                    out += "\xEF\xBF\xBD";
+                    ++i;
+                    continue;
+                }
+            }
+            if (need == 4u && avail >= 4u) {
+                const unsigned char b3 = (unsigned char)pending_[i + 3u];
+                if (b3 < 0x80u || b3 > 0xBFu) {
+                    out += "\xEF\xBF\xBD";
+                    ++i;
+                    continue;
+                }
+            }
+
+            if (avail < need) {
+                break; // Hold valid incomplete 1-3 byte trailing prefix for next push()/finish()
+            }
+            out.append(pending_, i, need);
+            i += need;
+        }
+        pending_.erase(0, i);
+        return out;
+    }
+
+    std::string finish() {
+        if (pending_.empty()) return {};
+        pending_.clear();
+        return "\xEF\xBF\xBD";
+    }
+
+    bool has_pending() const { return !pending_.empty(); }
+    void reset() { pending_.clear(); }
+
+private:
+    std::string pending_;
+};
+
 static bool is_eos(const ModelConfig& C, int tok) {
     for (int e : C.eos_token_ids) if (e == tok) return true;
     return false;
@@ -2014,9 +2097,9 @@ static inline bool chat_messages_match_for_cache(const std::vector<ChatMessage>&
         if (rm.role == "assistant") {
             if (trim_ws(rm.content) != trim_ws(cm.content)) return false;
             if (!cf_tool_calls_equal(rm.tool_calls, cm.tool_calls)) return false;
-            // Clients may replay reasoning_content verbatim OR omit it on subsequent turns
-            if (!rm.reasoning_content.empty()) {
-                if (cm.reasoning_content.empty()) return false;
+            // Clients may replay reasoning_content verbatim OR omit it (or send whitespace-only) on subsequent turns
+            if (!trim_ws(rm.reasoning_content).empty()) {
+                if (trim_ws(cm.reasoning_content).empty()) return false;
                 if (trim_ws(rm.reasoning_content) != trim_ws(cm.reasoning_content)) return false;
             }
         } else {
@@ -2268,6 +2351,37 @@ static size_t parse_atem_blocks(const std::string& body,
     return total_added;
 }
 
+static inline bool cf_is_muse_recip_char(char c) {
+    unsigned char uc = (unsigned char)c;
+    return std::isalnum(uc) || c == '_' || c == '.' || c == ':' || c == '-';
+}
+
+// Recognizes bare Muse Harmony header directives without <|message|> (e.g. "to=user",
+// "<|start|>assistant to=user", "<|start|>assistant") so they are suppressed instead of leaked.
+static inline bool cf_is_bare_muse_header(const std::string& raw, bool saw_start = false) {
+    std::string s = trim_ws(raw);
+    size_t p = 0;
+    bool has_start = saw_start;
+    if (s.compare(p, 9, "<|start|>") == 0) {
+        has_start = true;
+        p += 9;
+        cf_skip_ws(s, p);
+        if (s.compare(p, 9, "assistant") == 0 &&
+            (p + 9 == s.size() || std::isspace((unsigned char)s[p + 9]))) {
+            p += 9;
+            cf_skip_ws(s, p);
+        }
+    }
+    if (p == s.size()) return has_start;
+    if (s.compare(p, 3, "to=") == 0) {
+        size_t rs = p + 3;
+        size_t re = rs;
+        while (re < s.size() && cf_is_muse_recip_char(s[re])) ++re;
+        if (re > rs && re == s.size()) return true;
+    }
+    return false;
+}
+
 static ParsedAssistantOutput parse_muse_assistant_output(const std::string& raw,
                                                          const std::vector<ToolDef>& tools = {},
                                                          const std::string& started_recipient = "") {
@@ -2308,10 +2422,13 @@ static ParsedAssistantOutput parse_muse_assistant_output(const std::string& raw,
         std::string s = segs[i];
         size_t sp = 0;
         cf_skip_ws(s, sp);
+        bool saw_start = false;
         if (s.compare(sp, 9, "<|start|>") == 0) {
+            saw_start = true;
             sp += 9;
             cf_skip_ws(s, sp);
-            if (s.compare(sp, 9, "assistant") == 0) {
+            if (s.compare(sp, 9, "assistant") == 0 &&
+                (sp + 9 == s.size() || std::isspace((unsigned char)s[sp + 9]))) {
                 sp += 9;
                 cf_skip_ws(s, sp);
             }
@@ -2339,7 +2456,7 @@ static ParsedAssistantOutput parse_muse_assistant_output(const std::string& raw,
             if (i == 0 && !started_recipient.empty()) {
                 recip = started_recipient;
                 body = s;
-            } else if (trim_ws(s).empty()) {
+            } else if (trim_ws(s).empty() || cf_is_bare_muse_header(s.substr(sp), saw_start)) {
                 continue;
             } else {
                 recip = "user";
@@ -2365,6 +2482,58 @@ static ParsedAssistantOutput parse_muse_assistant_output(const std::string& raw,
     out.reasoning = trim_ws(out.reasoning);
     out.content = trim_ws(strip_trailing_ctl_tags(std::move(out.content)));
     return out;
+}
+
+// Finds <tag=NAME>, <tag = "NAME">, <tag='NAME'>, etc. starting at `from`.
+// Sets out_pos (at '<'), out_gt (at '>'), and out_val (trimmed/unquoted NAME).
+static inline bool cf_find_xml_kv_tag(const std::string& s,
+                                      size_t from,
+                                      const char* tag,
+                                      size_t& out_pos,
+                                      size_t& out_gt,
+                                      std::string& out_val) {
+    std::string needle = std::string("<") + tag;
+    size_t pos = from;
+    while (pos < s.size()) {
+        size_t lt = s.find(needle, pos);
+        if (lt == std::string::npos) return false;
+        size_t p = lt + needle.size();
+        if (p >= s.size() || !(s[p] == '=' || std::isspace((unsigned char)s[p]))) {
+            pos = lt + 1;
+            continue;
+        }
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) ++p;
+        if (p >= s.size() || s[p] != '=') {
+            pos = lt + 1;
+            continue;
+        }
+        ++p;
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) ++p;
+        if (p >= s.size()) return false;
+        std::string val;
+        if (s[p] == '"' || s[p] == '\'') {
+            char q = s[p++];
+            size_t qe = s.find(q, p);
+            if (qe == std::string::npos) return false;
+            val = trim_ws(s.substr(p, qe - p));
+            p = qe + 1;
+            while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) ++p;
+            if (p >= s.size() || s[p] != '>') {
+                pos = lt + 1;
+                continue;
+            }
+        } else {
+            size_t gt = s.find('>', p);
+            if (gt == std::string::npos) return false;
+            val = trim_ws(s.substr(p, gt - p));
+            p = gt;
+        }
+        out_pos = lt;
+        out_gt = p;
+        out_val = std::move(val);
+        return true;
+    }
+    return false;
 }
 
 // Parses inner content of a single <tool_call>...</tool_call> block.
@@ -2433,47 +2602,93 @@ static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
     }
 
     // Format B: Qwen3.5 / Qwen4 / Nemotron-Cascade-3 XML <function=NAME><parameter=KEY>VAL</parameter></function>
-    if (inner.find("<function=") != std::string::npos) {
-        std::vector<ToolCall> parsed;
-        size_t fpos = 0;
-        while (fpos < inner.size()) {
-            size_t fs = inner.find("<function=", fpos);
-            if (fs == std::string::npos) break;
-            size_t gt = inner.find('>', fs + 10);
-            if (gt == std::string::npos) return false;
-            size_t fe = inner.find("</function>", gt + 1);
-            if (fe == std::string::npos) return false;
-            std::string fn_name = trim_ws(inner.substr(fs + 10, gt - (fs + 10)));
-            if (fn_name.empty()) return false;
+    {
+        size_t first_fs = 0, first_gt = 0;
+        std::string first_fn;
+        if (cf_find_xml_kv_tag(inner, 0, "function", first_fs, first_gt, first_fn)) {
+            std::vector<ToolCall> parsed;
+            size_t fpos = 0;
+            while (fpos < inner.size()) {
+                size_t fs = 0, gt = 0;
+                std::string fn_name;
+                if (!cf_find_xml_kv_tag(inner, fpos, "function", fs, gt, fn_name)) break;
+                size_t fe = inner.find("</function>", gt + 1);
+                if (fe == std::string::npos) return false;
+                if (fn_name.empty()) return false;
 
-            std::string fbody = inner.substr(gt + 1, fe - (gt + 1));
-            std::vector<std::pair<std::string, std::string>> params;
-            size_t pp = 0;
-            while (pp < fbody.size()) {
-                size_t ps = fbody.find("<parameter=", pp);
-                if (ps == std::string::npos) break;
-                size_t pgt = fbody.find('>', ps + 11);
-                if (pgt == std::string::npos) return false;
-                size_t pe = fbody.find("</parameter>", pgt + 1);
-                if (pe == std::string::npos) return false;
-                std::string pname = trim_ws(fbody.substr(ps + 11, pgt - (ps + 11)));
-                std::string pval = fbody.substr(pgt + 1, pe - (pgt + 1));
-                // Template wraps parameter values with one leading \n and one trailing \n
-                if (pval.size() >= 2 && pval[0] == '\r' && pval[1] == '\n') pval.erase(0, 2);
-                else if (!pval.empty() && pval[0] == '\n') pval.erase(0, 1);
-                if (pval.size() >= 2 && pval[pval.size() - 2] == '\r' && pval.back() == '\n') pval.resize(pval.size() - 2);
-                else if (!pval.empty() && pval.back() == '\n') pval.pop_back();
-                if (!pname.empty()) params.push_back({std::move(pname), std::move(pval)});
-                pp = pe + 12;
+                std::string fbody = inner.substr(gt + 1, fe - (gt + 1));
+                std::vector<std::pair<std::string, std::string>> params;
+                size_t pp = 0;
+                while (pp < fbody.size()) {
+                    size_t ps = 0, pgt = 0;
+                    std::string pname;
+                    if (!cf_find_xml_kv_tag(fbody, pp, "parameter", ps, pgt, pname)) break;
+                    // Track nested <parameter=...>...</parameter> depth so literal XML inside
+                    // values (e.g. write_file content) stays intact, while genuinely unclosed
+                    // </parameter> recovers cleanly at the next <parameter=...> or </function>.
+                    size_t first_pe = fbody.find("</parameter>", pgt + 1);
+                    size_t first_nps = 0, first_ngt = 0;
+                    std::string first_nname;
+                    bool has_first_np = cf_find_xml_kv_tag(fbody, pgt + 1, "parameter", first_nps, first_ngt, first_nname);
+                    size_t matched_pe = std::string::npos;
+                    if (first_pe != std::string::npos) {
+                        size_t scan = pgt + 1;
+                        int depth = 1;
+                        while (scan < fbody.size()) {
+                            size_t c_pos = fbody.find("</parameter>", scan);
+                            size_t o_pos = 0, o_gt = 0;
+                            std::string o_name;
+                            bool has_o = cf_find_xml_kv_tag(fbody, scan, "parameter", o_pos, o_gt, o_name);
+                            if (has_o && (c_pos == std::string::npos || o_pos < c_pos)) {
+                                ++depth;
+                                scan = o_gt + 1;
+                            } else if (c_pos != std::string::npos) {
+                                --depth;
+                                if (depth == 0) { matched_pe = c_pos; break; }
+                                scan = c_pos + 12;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    size_t val_end = 0;
+                    size_t next_pp = 0;
+                    if (matched_pe != std::string::npos) {
+                        val_end = matched_pe;
+                        next_pp = matched_pe + 12;
+                    } else if (first_pe == std::string::npos) {
+                        // Unclosed </parameter>: recover cleanly at next <parameter=...> or end of <function> body
+                        val_end = has_first_np ? first_nps : fbody.size();
+                        next_pp = val_end;
+                    } else if (has_first_np && first_nps < first_pe &&
+                               first_nname != pname &&
+                               (first_nps == 0 || fbody[first_nps - 1] == '\n' || fbody[first_nps - 1] == '\r' || fbody[first_nps - 1] == '>')) {
+                        // Missing </parameter> right before the next <parameter=...> at line boundary
+                        val_end = first_nps;
+                        next_pp = first_nps;
+                    } else {
+                        // Unbalanced literal <parameter=...> inside a single closed parameter value
+                        val_end = first_pe;
+                        next_pp = first_pe + 12;
+                    }
+                    std::string pval = fbody.substr(pgt + 1, val_end - (pgt + 1));
+                    // Template wraps parameter values with one leading \n and one trailing \n
+                    if (pval.size() >= 2 && pval[0] == '\r' && pval[1] == '\n') pval.erase(0, 2);
+                    else if (!pval.empty() && pval[0] == '\n') pval.erase(0, 1);
+                    if (pval.size() >= 2 && pval[pval.size() - 2] == '\r' && pval.back() == '\n') pval.resize(pval.size() - 2);
+                    else if (!pval.empty() && pval.back() == '\n') pval.pop_back();
+                    if (!pname.empty()) params.push_back({std::move(pname), std::move(pval)});
+                    pp = next_pp;
+                }
+                std::string args_json = cf_build_args_json_from_pairs(fn_name, params, tools);
+                if (!cf_is_valid_json_value(args_json)) return false;
+                parsed.push_back(ToolCall{cf_next_tool_call_id(), std::move(fn_name), std::move(args_json)});
+                fpos = fe + 11;
             }
-            std::string args_json = cf_build_args_json_from_pairs(fn_name, params, tools);
-            if (!cf_is_valid_json_value(args_json)) return false;
-            parsed.push_back(ToolCall{cf_next_tool_call_id(), std::move(fn_name), std::move(args_json)});
-            fpos = fe + 11;
+            if (parsed.empty()) return false;
+            for (auto& tc : parsed) out_calls.push_back(std::move(tc));
+            return true;
         }
-        if (parsed.empty()) return false;
-        for (auto& tc : parsed) out_calls.push_back(std::move(tc));
-        return true;
     }
 
     return false;
@@ -2717,7 +2932,27 @@ struct ChatStreamParser {
                     break;
                 }
 
+                // Check for segment terminators BEFORE <|message|> so bare headers like
+                // "<|start|>assistant to=user<|eot|>" or "to=user<|eom|>" are suppressed cleanly.
+                size_t p_eom = mbuf.find("<|eom|>", p);
+                size_t p_eot = mbuf.find("<|eot|>", p);
+                size_t p_end = mbuf.find("<|end_of_text|>", p);
+                size_t p_st  = mbuf.find("<|start|>assistant", p);
+                size_t seg_end = std::min({p_eom, p_eot, p_end, p_st});
                 size_t msg_pos = mbuf.find("<|message|>", p);
+                if (seg_end != std::string::npos && (msg_pos == std::string::npos || seg_end < msg_pos)) {
+                    std::string hdr = mbuf.substr(p, seg_end - p);
+                    if (trim_ws(hdr).empty() || cf_is_bare_muse_header(hdr, p > 0)) {
+                        if (seg_end == p_eom) { mbuf.erase(0, seg_end + 7); continue; }
+                        if (seg_end == p_st)  { mbuf.erase(0, seg_end); continue; }
+                        mbuf.clear();
+                        mstate = MuseState::Done;
+                        break;
+                    }
+                    if (p > 0) mbuf.erase(0, p);
+                    mstate = MuseState::InContent;
+                    continue;
+                }
                 if (msg_pos != std::string::npos) {
                     std::string hdr = trim_ws(mbuf.substr(p, msg_pos - p));
                     mbuf.erase(0, msg_pos + 11);
@@ -2748,8 +2983,16 @@ struct ChatStreamParser {
                     mstate = MuseState::InTool;
                     continue;
                 }
-                if (!eof && mbuf.size() <= 96) break; // wait for <|message|>
-                // Fallback on EOF or excessively long non-header text (strip leading <|start|>assistant so InContent cannot ping-pong!)
+                if (!eof && mbuf.size() <= 96) break; // wait for <|message|> or terminator
+                // On EOF or excessively long non-header text: suppress bare header directives (e.g. "to=user", "<|start|>assistant")
+                if (eof) {
+                    std::string tail = mbuf.substr(p);
+                    if (trim_ws(tail).empty() || cf_is_bare_muse_header(tail, p > 0)) {
+                        mbuf.clear();
+                        mstate = MuseState::Done;
+                        break;
+                    }
+                }
                 if (p > 0) mbuf.erase(0, p);
                 mstate = MuseState::InContent;
                 continue;

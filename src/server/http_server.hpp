@@ -2366,8 +2366,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                                             bool think, int rs) -> std::vector<int> {
         DenseVulkanEngine& eng = *eng_ptr;
         const BpeTokenizer& tok = *tok_ptr;
+        auto norm_tc = [](const std::string& s) -> std::string {
+            std::string m = cf_minify_json_ws(s);
+            return (m.empty() || m == "null") ? std::string("\"auto\"") : m;
+        };
         if (!cached_rich_msgs.empty() &&
-            cached_tools_raw == t_raw && cached_tool_choice_raw == tc_raw &&
+            cf_minify_json_ws(cached_tools_raw) == cf_minify_json_ws(t_raw) &&
+            norm_tc(cached_tool_choice_raw) == norm_tc(tc_raw) &&
             cached_think == think && cached_rs == rs &&
             !cached_tok_ids.empty() && cached_tok_ids.size() == eng.kv_tok_ids.size() &&
             chat_messages_match_for_cache(rmsgs, cached_rich_msgs)) {
@@ -3874,11 +3879,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     return true;
                 };
 
+                Utf8StreamBuffer utf8_buf;
                 auto send_tok_chunk = [&](int tid) -> bool {
                     std::string piece = tok.decode_token(tid);
                     final_raw += piece;
                     n_gen++;
-                    std::string safe = stop_flt.push(piece);
+                    std::string utf8_piece = utf8_buf.push(piece);
+                    if (utf8_piece.empty()) return true;
+                    std::string safe = stop_flt.push(utf8_piece);
                     if (split_think) {
                         StreamDelta sd = stream_parser.push(safe);
                         return send_split_delta(sd.reasoning, sd.content, sd.tool_calls);
@@ -3955,7 +3963,10 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     }
                 }
                 if (alive) {
-                    std::string tail_s = stop_flt.finish();
+                    std::string utf8_tail = utf8_buf.finish();
+                    std::string tail_s;
+                    if (!utf8_tail.empty()) tail_s = stop_flt.push(utf8_tail);
+                    if (!stop_flt.hit) tail_s += stop_flt.finish();
                     if (split_think) {
                         StreamDelta f1 = stream_parser.push(tail_s);
                         StreamDelta f2 = stream_parser.finish();
@@ -4002,7 +4013,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             << "\"}],\"usage\":{\"prompt_tokens\":" << ids.size()
                             << ",\"completion_tokens\":" << n_gen
                             << ",\"total_tokens\":" << (ids.size() + (size_t)n_gen)
-                            << "},\"orochi_cached_tokens\":" << pf_start;
+                            << ",\"prompt_tokens_details\":{\"cached_tokens\":" << pf_start
+                            << "}},\"orochi_cached_tokens\":" << pf_start;
                         fos.precision(1); fos << ",\"orochi_prefill_ms\":" << pf_ms
                             << ",\"orochi_pf_tps\":" << pf_tps;
                         fos.precision(2); fos << ",\"orochi_tps\":" << ((double)n_gen / dt);
@@ -4170,10 +4182,10 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                        "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(parsed_out.content) +
                        "\",\"finish_reason\":\"" + freason + "\"}]" + meta;
             } else {
-                char meta[448];
+                char meta[512];
                 std::snprintf(meta, sizeof(meta),
-                              ",\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu},\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f,\"orochi_spec_acc\":%llu,\"orochi_spec_draft\":%llu}",
-                              ids.size(), gen.size(), ids.size() + gen.size(), pf_start, pf_ms, pf_tps, (double)gen.size() / dt, eng.vram_used_gib,
+                              ",\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,\"prompt_tokens_details\":{\"cached_tokens\":%zu}},\"orochi_cached_tokens\":%zu,\"orochi_prefill_ms\":%.1f,\"orochi_pf_tps\":%.1f,\"orochi_tps\":%.2f,\"orochi_vram_gib\":%.3f,\"orochi_spec_acc\":%llu,\"orochi_spec_draft\":%llu}",
+                              ids.size(), gen.size(), ids.size() + gen.size(), pf_start, pf_start, pf_ms, pf_tps, (double)gen.size() / dt, eng.vram_used_gib,
                               (unsigned long long)sp_a, (unsigned long long)sp_d);
                 std::string msg_json = format_oai_assistant_message_json(parsed_out);
                 resp = "{\"id\":\"chatcmpl-blackadder\",\"object\":\"chat.completion\",\"model\":\"" + json_escape(resp_model) +

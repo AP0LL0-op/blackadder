@@ -616,9 +616,16 @@ static void test_suite4_tool_call_parsing_and_streaming() {
         "<tool_call>\n[{\"name\":\"get_time\",\"arguments\":{}},{\"name\":\"write_file\",\"arguments\":{\"path\":\"/x\",\"content\":\"ok\"}}]\n</tool_call>";
     verify_stream_all_chunks(false, tools, raw_json, "", "", 2);
 
-    // 6. Malformed/unclosed XML <tool_call> preserves raw text safely
+    // 6. Unclosed </parameter> before </function> recovers cleanly; truly malformed XML preserves raw text
+    std::string raw_unclosed_param =
+        "Trying.<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/a\n</function>\n</tool_call>";
+    verify_stream_all_chunks(false, tools, raw_unclosed_param, "", "Trying.", 1);
+    auto p_rec = parse_chat_output(raw_unclosed_param, false, true, false, tools);
+    std::string rec_path;
+    assert(parse_json_string_field(p_rec.tool_calls[0].arguments, "path", rec_path) && rec_path == "/tmp/a");
+
     std::string raw_bad =
-        "Trying.<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/a</function>\n</tool_call>";
+        "Trying.<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/a\n</tool_call>";
     verify_stream_all_chunks(false, tools, raw_bad, "", raw_bad, 0);
 
     std::string raw_unclosed = "Halfway <tool_call>\n<function=get_time>\n";

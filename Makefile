@@ -66,6 +66,10 @@ test_nemotron_chat: tests/test_nemotron_chat.cpp src/bpe_tokenizer.hpp src/gguf_
 	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_nemotron_chat.cpp -o $(BUILD)/test_nemotron_chat -lpthread
 	./$(BUILD)/test_nemotron_chat
 
+test_utf8_chat_fixes: tests/test_utf8_chat_fixes.cpp src/bpe_tokenizer.hpp src/server/chat_format.hpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_utf8_chat_fixes.cpp -o $(BUILD)/test_utf8_chat_fixes -lpthread
+	./$(BUILD)/test_utf8_chat_fixes
+
 test_lora_api: $(BUILD)/embedded_spv.hpp tests/test_lora_api.cpp src/server/http_server.hpp src/chat_ui.hpp src/lora_jit.hpp src/dit_flux3_engine.hpp | $(BUILD)
 	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_lora_api.cpp -o $(BUILD)/test_lora_api $(LDFLAGS)
 	./$(BUILD)/test_lora_api
@@ -126,9 +130,9 @@ test_v231_ckpt_cache: $(BUILD)/embedded_spv.hpp tests/test_v231_ckpt_cache.cpp s
 	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_v231_ckpt_cache.cpp -o $(BUILD)/test_v231_ckpt_cache $(LDFLAGS)
 	./$(BUILD)/test_v231_ckpt_cache
 
-test_all: test_agent_tools test_nemotron_chat test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache
+test_all: test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_nemotron_chat test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_all clean
+.PHONY: all windows verify test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_all clean
