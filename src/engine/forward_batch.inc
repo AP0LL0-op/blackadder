@@ -1217,7 +1217,7 @@
 
             for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);
             begin_cmd();
-            if (pos0 == 0) {
+            if (pos0 == 0 && C.has_mamba2) {
                 vkCmdFillBuffer(cmd, b_state.buf, 0, b_state.size, 0);
                 vkCmdFillBuffer(cmd, b_conv.buf,  0, b_conv.size,  0);
             }
@@ -1299,8 +1299,14 @@
                         Relu2PC r2sb{0u, n_sh, 0u, 0xFFFFFFFFu, (uint32_t)B, 0u, 1.0f, 0.0f};
                         dispatch(p_relu2_sh_b, &r2sb, sizeof(r2sb), (n_sh + 255u) / 256u);
                         barrier();
-                        quant_in(p_qx_h, (uint32_t)SI, (uint32_t)L.wdown.K);
-                        emit_i(p_bl_d, p_bl_i_d, L.wdown, (uint32_t)SI, (uint32_t)H);
+                        // Exact FP32 activation down_proj for ReLU^2 shared expert (avoids 7-bit Q8_K32 loss at B>=32!)
+                        if (L.wdown.fmt == FMT_S8 && p_bs8_d.pipe) {
+                            GemmBatchPC pcd{(uint32_t)(L.wdown.off_q >> 4), (uint32_t)(L.wdown.off_s >> 2),
+                                            (uint32_t)SI >> 2, (uint32_t)H, (uint32_t)L.wdown.M, (uint32_t)L.wdown.K, (uint32_t)B, 1.0f};
+                            dispatch2d(p_bs8_d, &pcd, sizeof(pcd), ((uint32_t)L.wdown.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
+                        } else {
+                            emit_b(p_bl_d, L.wdown, (uint32_t)SI, (uint32_t)H);
+                        }
                         barrier();
                     }
                     transfer_barrier();
