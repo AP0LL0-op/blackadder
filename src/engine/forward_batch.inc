@@ -1380,9 +1380,11 @@
                     }
                     if (moe_grouped_gpu_active) {
                         struct GpuHit { int tok; float wt; };
-                        struct GpuGrp { int slot; int off; int nh; };
+                        struct GpuGrp { uint64_t base_off; int off; int nh; bool is_pcie; };
                         struct TokHitOut { int hit_idx; float wt; };
-                        const int n_hot = std::max(0, L.gpu_hot_experts);
+                        const int n_hot  = std::max(0, L.gpu_hot_experts);
+                        const int n_cold = std::max(0, NE - n_hot);
+                        const bool use_pcie_cold = cpu_slab_gpu_active && any_cpu_miss && (n_cold > 0) && (B >= 8);
                         std::vector<std::vector<GpuHit>> by_gpu(n_hot);
                         std::vector<int> active_slots;
                         active_slots.reserve(std::min(n_hot, B * TK));
@@ -1397,9 +1399,26 @@
                                 }
                             }
                         }
+                        std::vector<std::vector<GpuHit>> by_pcie;
+                        std::vector<int> active_pcie;
+                        if (use_pcie_cold) {
+                            by_pcie.resize(n_cold);
+                            active_pcie.reserve(std::min(n_cold, B * TK));
+                            for (int b = 0; b < B; ++b) {
+                                for (const auto& cm : cpu_misses_b[b]) {
+                                    int cs = cm.first;
+                                    if (cs >= 0 && cs < n_cold) {
+                                        if (by_pcie[cs].empty()) active_pcie.push_back(cs);
+                                        by_pcie[cs].push_back({b, cm.second});
+                                        total_hits++;
+                                    }
+                                }
+                            }
+                            any_cpu_miss = false;
+                        }
                         if (total_hits > 0) {
                             std::vector<GpuGrp> groups;
-                            groups.reserve(active_slots.size());
+                            groups.reserve(active_slots.size() + active_pcie.size());
                             std::vector<std::vector<TokHitOut>> tok_outs(B);
                             std::vector<VkBufferCopy> gather_copies;
                             gather_copies.reserve(total_hits);
@@ -1407,7 +1426,18 @@
                             for (int sl : active_slots) {
                                 const auto& hs = by_gpu[sl];
                                 int nh = (int)hs.size();
-                                groups.push_back({sl, cur_off, nh});
+                                groups.push_back({L.gpu_exp_off + (uint64_t)sl * model.exp_one_bytes, cur_off, nh, false});
+                                for (int k = 0; k < nh; ++k) {
+                                    int hi = cur_off + k;
+                                    gather_copies.push_back({(VkDeviceSize)hs[k].tok * H * 4ULL, (VkDeviceSize)hi * H * 4ULL, (VkDeviceSize)H * 4ULL});
+                                    tok_outs[hs[k].tok].push_back({hi, hs[k].wt});
+                                }
+                                cur_off += nh;
+                            }
+                            for (int cs : active_pcie) {
+                                const auto& hs = by_pcie[cs];
+                                int nh = (int)hs.size();
+                                groups.push_back({L.cpu_exp_off + (uint64_t)cs * model.exp_one_bytes, cur_off, nh, true});
                                 for (int k = 0; k < nh; ++k) {
                                     int hi = cur_off + k;
                                     gather_copies.push_back({(VkDeviceSize)hs[k].tok * H * 4ULL, (VkDeviceSize)hi * H * 4ULL, (VkDeviceSize)H * 4ULL});
@@ -1420,17 +1450,17 @@
                             transfer_barrier();
                             const int eslab = L.gpu_exp_slab;
                             for (const auto& grp : groups) {
-                                uint64_t eb = L.gpu_exp_off + (uint64_t)grp.slot * model.exp_one_bytes;
+                                uint64_t eb = grp.base_off;
                                 if (grp.nh == 1) {
                                     GemvS4PC pu{(uint32_t)((eb + model.exp_off_uq) >> 4), (uint32_t)((eb + model.exp_off_us) >> 2),
                                                 (uint32_t)(((size_t)grp.off * H) >> 2), (uint32_t)((size_t)grp.off * MI),
                                                 (uint32_t)MI, (uint32_t)H, 0u, 1.0f};
-                                    dispatch(p_sl_eu_m[eslab], &pu, sizeof(pu), ((uint32_t)MI + 7u) / 8u);
+                                    dispatch(grp.is_pcie ? p_pcie_eu_m : p_sl_eu_m[eslab], &pu, sizeof(pu), ((uint32_t)MI + 7u) / 8u);
                                 } else {
                                     uint32_t d_gu[2] = {(uint32_t)((size_t)grp.off * H * 4ULL), (uint32_t)((size_t)grp.off * MI * 4ULL)};
                                     GemmBatchPC pu{(uint32_t)((eb + model.exp_off_uq) >> 4), (uint32_t)((eb + model.exp_off_us) >> 2),
                                                    (uint32_t)(H >> 2), (uint32_t)MI, (uint32_t)MI, (uint32_t)H, (uint32_t)grp.nh, 1.0f};
-                                    dispatch2d_dyn(p_bl_eu_dyn[eslab], &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                                    dispatch2d_dyn(grp.is_pcie ? p_pcie_eu_dyn : p_bl_eu_dyn[eslab], &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
                                 }
                             }
                             barrier();
@@ -1439,17 +1469,17 @@
                             dispatch(p_relu2_em, &r2em, sizeof(r2em), (n_em + 255u) / 256u);
                             barrier();
                             for (const auto& grp : groups) {
-                                uint64_t eb = L.gpu_exp_off + (uint64_t)grp.slot * model.exp_one_bytes;
+                                uint64_t eb = grp.base_off;
                                 if (grp.nh == 1) {
                                     GemvS4PC pd{(uint32_t)((eb + model.exp_off_dq) >> 4), (uint32_t)((eb + model.exp_off_ds) >> 2),
                                                 (uint32_t)(((size_t)grp.off * MI) >> 2), (uint32_t)((size_t)grp.off * H),
                                                 (uint32_t)H, (uint32_t)MI, 0u, 1.0f};
-                                    dispatch(p_sl_ed_m[eslab], &pd, sizeof(pd), ((uint32_t)H + 7u) / 8u);
+                                    dispatch(grp.is_pcie ? p_pcie_ed_m : p_sl_ed_m[eslab], &pd, sizeof(pd), ((uint32_t)H + 7u) / 8u);
                                 } else {
                                     uint32_t d_dn[2] = {(uint32_t)((size_t)grp.off * MI * 4ULL), (uint32_t)((size_t)grp.off * H * 4ULL)};
                                     GemmBatchPC pd{(uint32_t)((eb + model.exp_off_dq) >> 4), (uint32_t)((eb + model.exp_off_ds) >> 2),
                                                    (uint32_t)(MI >> 2), (uint32_t)H, (uint32_t)H, (uint32_t)MI, (uint32_t)grp.nh, 1.0f};
-                                    dispatch2d_dyn(p_bl_ed_dyn[eslab], &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                                    dispatch2d_dyn(grp.is_pcie ? p_pcie_ed_dyn : p_bl_ed_dyn[eslab], &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
                                 }
                             }
                             barrier();

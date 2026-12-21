@@ -1192,7 +1192,8 @@
         bool any_swa_layer = false;
         for (int li = 0; li < C.num_hidden_layers; ++li)
             if (C.is_sliding_layer(li)) { any_swa_layer = true; break; }
-        moe_prefill_b = (C.is_moe && !any_swa_layer && total_vram_bytes >= 12ULL * 1024ULL * 1024ULL * 1024ULL) ? 128 : 64;
+        moe_prefill_b = (C.is_moe && !any_swa_layer && total_vram_bytes >= 12ULL * 1024ULL * 1024ULL * 1024ULL)
+            ? ((C.is_nemotron_h && !is_igpu) ? 256 : 128) : 64;
         if (C.is_moe && !any_swa_layer) {
             if (const char* mpb = std::getenv("OROCHI_MOE_PREFILL_B"))
                 moe_prefill_b = std::max(32, std::min(MAX_MOE_PREFILL_B, std::atoi(mpb)));
@@ -1543,13 +1544,15 @@
             p_router  = make_pipe_mem(router_fp32_spv, router_fp32_spv_len, {b_misc, b_xn, b_rb}, 16, true);
             for (int s = 0; s < n_s4_slabs; ++s) {
                 const VkBuf& sb = b_slabs[s];
-                p_sl_eg[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_xn, b_egate}, 32, true);
+                if (!C.moe_non_gated)
+                    p_sl_eg[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_xn, b_egate}, 32, true);
                 p_sl_eu[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_xn, b_eup}, 32, true);
                 p_sl_ed[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_eh, b_eout}, 32, true);
             }
             p_s0_eg = p_sl_eg[0]; p_s0_eu = p_sl_eu[0]; p_s0_ed = p_sl_ed[0];
             p_s1_eg = p_sl_eg[1]; p_s1_eu = p_sl_eu[1]; p_s1_ed = p_sl_ed[1];
-            p_eswiglu = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_egate, b_eup, b_eh}, 16, false);
+            if (!C.moe_non_gated)
+                p_eswiglu = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_egate, b_eup, b_eh}, 16, false);
             p_ered    = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_eout, b_eout, b_x}, 16, false);
             b_exp_stg = make_host_pinned_buf(std::max<uint64_t>(256ULL, model.exp_one_bytes * 2ULL), S);
             VkPhysicalDeviceProperties moe_pr{};
@@ -1634,12 +1637,14 @@
                 const VkDeviceSize r_h1  = (VkDeviceSize)H * 4ULL;
                 for (int s = 0; s < n_s4_slabs; ++s) {
                     const VkBuf& sb = b_slabs[s];
-                    p_sl_eg_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_moe_xin, b_moe_g}, 32, true);
+                    if (!C.moe_non_gated) {
+                        p_sl_eg_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_moe_xin, b_moe_g}, 32, true);
+                        p_bl_eg_dyn[s] = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
+                                                       {sb, sb, b_moe_xin, b_moe_g}, {0, 0, 1, 1},
+                                                       {sb.size, sb.size, r_xin, r_mi}, 32, true);
+                    }
                     p_sl_eu_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_moe_xin, b_moe_u}, 32, true);
                     p_sl_ed_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_moe_h, b_moe_out}, 32, true);
-                    p_bl_eg_dyn[s] = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
-                                                   {sb, sb, b_moe_xin, b_moe_g}, {0, 0, 1, 1},
-                                                   {sb.size, sb.size, r_xin, r_mi}, 32, true);
                     p_bl_eu_dyn[s] = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
                                                    {sb, sb, b_moe_xin, b_moe_u}, {0, 0, 1, 1},
                                                    {sb.size, sb.size, r_xin, r_mi}, 32, true);
@@ -1647,7 +1652,8 @@
                                                    {sb, sb, b_moe_h, b_moe_out}, {0, 0, 1, 1},
                                                    {sb.size, sb.size, r_mi, r_xin}, 32, true);
                 }
-                p_eswiglu_m   = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_moe_g, b_moe_u, b_moe_h}, 16, false);
+                if (!C.moe_non_gated)
+                    p_eswiglu_m = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_moe_g, b_moe_u, b_moe_h}, 16, false);
                 if (C.use_relu2) {
                     p_relu2_em = make_pipe_mem(relu2_moe_ops_spv, relu2_moe_ops_spv_len,
                                                {b_moe_u, b_misc, b_moe_h, b_idx_sel}, 32, false);
@@ -1659,6 +1665,58 @@
                                               {b_moe_out, b_sub_b, b_x_b}, {1, 0, 1},
                                               {r_h1, b_sub_b.size, r_h1}, 16, false);
                 moe_grouped_gpu_active = true;
+
+                // [v2.3-nemotron] Zero-Copy PCIe Host-Pinned Cold Expert Slab (0.00 GiB VRAM, exact FP32 GPU prefill & 0-stall tail decode!)
+                if (C.is_nemotron_h && !is_igpu && !model.cpu_slab.empty() &&
+                    model.cpu_slab.size() > 256ULL && model.cpu_slab.size() <= max_slab_b &&
+                    !std::getenv("OROCHI_NO_PCIE_MOE")) {
+                    uint64_t avail_ram = 0;
+#ifdef __linux__
+                    if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                        char line[128];
+                        while (std::fgets(line, sizeof(line), mf)) {
+                            unsigned long long kb = 0;
+                            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { avail_ram = kb * 1024ULL; break; }
+                        }
+                        std::fclose(mf);
+                    }
+#endif
+                    if (avail_ram == 0 || avail_ram >= model.cpu_slab.size() + (2ULL << 30)) {
+                        b_cpu_slab_vk = make_host_pinned_buf(model.cpu_slab.size(), S);
+                        std::memcpy(b_cpu_slab_vk.mapped, model.cpu_slab.data(), model.cpu_slab.size());
+                        p_pcie_eu_m   = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_cpu_slab_vk, b_cpu_slab_vk, b_moe_xin, b_moe_u}, 32, true);
+                        p_pcie_ed_m   = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {b_cpu_slab_vk, b_cpu_slab_vk, b_moe_h, b_moe_out}, 32, true);
+                        p_pcie_eu_dyn = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
+                                                      {b_cpu_slab_vk, b_cpu_slab_vk, b_moe_xin, b_moe_u}, {0, 0, 1, 1},
+                                                      {b_cpu_slab_vk.size, b_cpu_slab_vk.size, r_xin, r_mi}, 32, true);
+                        p_pcie_ed_dyn = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
+                                                      {b_cpu_slab_vk, b_cpu_slab_vk, b_moe_h, b_moe_out}, {0, 0, 1, 1},
+                                                      {b_cpu_slab_vk.size, b_cpu_slab_vk.size, r_mi, r_xin}, 32, true);
+                        cpu_slab_gpu_active = true;
+                        printf("[OROCHI PCIE-MOE] Zero-copy host-pinned cold slab active: %.2f GiB (0.00 GiB VRAM!)\n",
+                               (double)model.cpu_slab.size() / 1073741824.0);
+                        fflush(stdout);
+                    }
+                }
+            }
+            // [v2.3-nemotron] Zero-Stall Autonomous All-GPU MoE Decode Pipelines (128/128 VRAM & 0/128 PCIe tail!)
+            if (C.is_nemotron_h && C.num_experts <= 256 && C.num_experts_per_tok <= 16 &&
+                (H % 32 == 0) && (moe_mi % 32 == 0)) {
+                b_rlog_gpu  = make_buf(((size_t)H + (size_t)std::max(256, C.num_experts) + 16ULL) * 4ULL, S, DL);
+                b_route_gpu = make_buf(32ULL * 8ULL, S, DL);
+                p_router_gpu = make_pipe_mem(router_fp32_spv, router_fp32_spv_len, {b_misc, b_xn, b_rlog_gpu}, 16, true);
+                p_nh_moe_gpu.resize((size_t)n_s4_slabs + (cpu_slab_gpu_active ? 1u : 0u));
+                for (int s = 0; s < n_s4_slabs; ++s) {
+                    const VkBuf& sb = b_slabs[s];
+                    p_nh_moe_gpu[s] = make_pipe_mem(mtp_moe_allgpu_spv, mtp_moe_allgpu_spv_len,
+                                                    {sb, sb, b_xn, b_rlog_gpu, b_route_gpu, b_eh, b_sub, b_x, b_misc, b_eh},
+                                                    76, true);
+                }
+                if (cpu_slab_gpu_active) {
+                    p_nh_moe_gpu[n_s4_slabs] = make_pipe_mem(mtp_moe_allgpu_spv, mtp_moe_allgpu_spv_len,
+                                                             {b_cpu_slab_vk, b_cpu_slab_vk, b_xn, b_rlog_gpu, b_route_gpu, b_eh, b_sub, b_x, b_misc, b_eh},
+                                                             76, true);
+                }
             }
             exp_slot.assign(C.num_hidden_layers, std::vector<int>(C.num_experts, 0));
             exp_hits.assign(C.num_hidden_layers, std::vector<uint32_t>(C.num_experts, 0));
@@ -1980,8 +2038,9 @@
             uint64_t vram_cur_b = (uint64_t)(vram_used_gib * 1073741824.0);
             uint64_t cap_free_b = (total_vram_bytes > vram_cur_b) ? (total_vram_bytes - vram_cur_b) : 0ULL;
             uint64_t free_b = std::min(live_avail, cap_free_b);
+            const uint64_t lm_headroom = (C.is_nemotron_h && !is_igpu) ? (192ULL << 20) : (640ULL << 20);
             if (!std::getenv("OROCHI_NO_GPU_LM") && (H % 128 == 0) && lm_tot > 0 &&
-                lm_tot <= max_slab_b && free_b >= lm_tot + (640ULL << 20)) {
+                lm_tot <= max_slab_b && free_b >= lm_tot + lm_headroom) {
                 auto t_lm0 = std::chrono::steady_clock::now();
                 std::vector<uint8_t> lm_host(lm_tot, 0);
                 const uint16_t* lmp = model.lm_bf16_ptr();

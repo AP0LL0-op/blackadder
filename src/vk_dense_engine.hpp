@@ -64,7 +64,7 @@ public:
     double vram_used_gib = 0.0;
 
     uint64_t calc_max_slab_bytes() const {
-        uint64_t cap = 3900ULL * 1048576ULL;
+        uint64_t cap = 4000ULL * 1048576ULL;
         uint64_t rng = (max_storage_buffer_range > 0) ? max_storage_buffer_range : (4ULL << 30);
         uint64_t mem = (max_memory_alloc_size > 0)    ? max_memory_alloc_size    : rng;
         uint64_t lim = std::min(rng, mem);
@@ -144,9 +144,14 @@ public:
     bool s8_active = false;
     // Core ops
     VkPipe p_rmsnorm, p_rmsnorm_sub, p_rmsnorm_f, p_rmsnorm_fb, p_attn, p_attn_prefill, p_conv1d, p_deltanet, p_swiglu, p_add_sub, p_add_xn, p_add_io, p_add_io_sub, p_scale_x, p_simhash;
-    // [v2.3-nemotron] Mamba-2 SSM & Non-Gated ReLU^2 MoE pipelines
+    // [v2.3-nemotron] Mamba-2 SSM, Non-Gated ReLU^2 MoE, Zero-Stall All-GPU MoE & PCIe Zero-Copy Cold MoE
+    VkBuf  b_rlog_gpu{}, b_route_gpu{}, b_cpu_slab_vk{};
+    bool   cpu_slab_gpu_active = false;
     VkPipe p_mamba2_step{}, p_mamba2_batch{};
     VkPipe p_relu2_sh{}, p_relu2_sh_b{}, p_relu2_e{}, p_relu2_em{};
+    VkPipe p_router_gpu{};
+    std::vector<VkPipe> p_nh_moe_gpu; // [0..n_s4_slabs-1] VRAM slabs + optional [n_s4_slabs] PCIe zero-copy cold slab
+    VkPipe p_pcie_eu_m{}, p_pcie_ed_m{}, p_pcie_eu_dyn{}, p_pcie_ed_dyn{};
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;
     // Bidirectional Decision-Model Engine (lazy-allocated only when forward_bidir_hidden() is used!)
     int bidir_cap_t = 0, bidir_mlp_cap = 0;
@@ -383,6 +388,12 @@ public:
         // [v2.3-nemotron]
         free_pipe(p_mamba2_step); free_pipe(p_mamba2_batch);
         free_pipe(p_relu2_sh); free_pipe(p_relu2_sh_b); free_pipe(p_relu2_e); free_pipe(p_relu2_em);
+        free_pipe(p_router_gpu);
+        for (auto& p : p_nh_moe_gpu) free_pipe(p);
+        p_nh_moe_gpu.clear();
+        free_pipe(p_pcie_eu_m); free_pipe(p_pcie_ed_m); free_pipe(p_pcie_eu_dyn); free_pipe(p_pcie_ed_dyn);
+        free_buf(b_rlog_gpu); free_buf(b_route_gpu); free_buf(b_cpu_slab_vk);
+        cpu_slab_gpu_active = false;
     }
 
     // Modular engine implementation units (zero virtual-call overhead)

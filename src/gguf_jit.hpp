@@ -1154,7 +1154,8 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         } else if (std::strcmp(sm, "hc") == 0) {
             s8_mask = S8M_HCO;
             s8_mode_name = "hc";
-        } else if (std::strcmp(sm, "0") == 0) {
+        } else if (std::strcmp(sm, "0") == 0 || std::strcmp(sm, "off") == 0 ||
+                   std::strcmp(sm, "false") == 0 || std::strcmp(sm, "none") == 0) {
             s8_mask = 0u;
             s8_mode_name = "0";
         } else {
@@ -1213,7 +1214,7 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     const auto lora_specs = lora::parse_lora_specs(lora_raw_specs);
     const std::string lora_sfx = lora::compute_cache_suffix(lora_specs);
     const std::string mtp_cache_sfx = has_mtp_tensors ? ".mtp" : "";
-    const std::string nh_cache_sfx  = out.cfg.is_nemotron_h ? ".nhv1" : "";
+    const std::string nh_cache_sfx  = out.cfg.is_nemotron_h ? ".nhv2" : "";
     std::string budget_mb_s = std::to_string(vram_budget_bytes / (1024ULL * 1024ULL)) + "M";
     std::string cache_path = idx.files[0] + ".orochi_s4.v11." + budget_mb_s + s8_cache_sfx + mtp_cache_sfx + nh_cache_sfx + lora_sfx + ".cache";
     std::string legacy_v10_path = idx.files[0] + ".orochi_s4.v10." + budget_mb_s + s8_cache_sfx + mtp_cache_sfx + ".cache";
@@ -1915,22 +1916,65 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
         curc += (uint64_t)cold * out.exp_one_bytes;
     }
 
+    int nh_full_layers = 0, nh_part_layers = 0, nh_part_hot = 0, nh_cpu_layers = 0;
     if (C.is_moe) {
-        for (int li = 0; li < C.num_hidden_layers; ++li) {
-            auto& L = out.layers[li];
-            if (L.is_dense_layer) continue;
-            int hot = out.gpu_hot_per_layer;
-            uint64_t hot_bytes = (uint64_t)hot * out.exp_one_bytes;
-            if (hot > 0) {
-                int esid = 0; uint64_t eoff = 0;
-                if (alloc_slab_slot(hot_bytes, esid, eoff)) {
-                    L.gpu_exp_slab = esid; L.gpu_exp_off = eoff;
-                } else hot = 0;
+        if (C.is_nemotron_h) {
+            // Layer-packed 128/128 full-GPU allocation: fills early MoE layers 100% GPU-resident
+            // (0 CPU misses, 0 mid-layer submit_and_wait() stalls!) and isolates any cold tail to the last 1-2 layers.
+            uint64_t s4_bb_used = 0;
+            for (uint64_t sb : cur_slabs) s4_bb_used += sb;
+            const uint64_t nh_reserve = (vram_budget_bytes >= (10ULL << 30)) ? (416ULL << 20) : (256ULL << 20);
+            uint64_t nh_cap = (vram_budget_bytes > nh_reserve) ? (vram_budget_bytes - nh_reserve) : (vram_budget_bytes / 2ULL);
+            uint64_t rem_b  = (nh_cap > curs8 + s4_bb_used) ? (nh_cap - curs8 - s4_bb_used) : 0ULL;
+            int total_hot = 0, moe_cnt = 0;
+            for (int li = 0; li < C.num_hidden_layers; ++li) {
+                auto& L = out.layers[li];
+                if (L.is_dense_layer) continue;
+                moe_cnt++;
+                int want = (int)std::min<uint64_t>((uint64_t)C.num_experts, rem_b / std::max<uint64_t>(1ULL, out.exp_one_bytes));
+                int hot = 0;
+                while (want > 0) {
+                    uint64_t hb = (uint64_t)want * out.exp_one_bytes;
+                    int esid = 0; uint64_t eoff = 0;
+                    if (alloc_slab_slot(hb, esid, eoff)) {
+                        L.gpu_exp_slab = esid; L.gpu_exp_off = eoff;
+                        hot = want;
+                        rem_b = (rem_b > hb) ? (rem_b - hb) : 0ULL;
+                        break;
+                    }
+                    uint64_t best_free = 0;
+                    for (uint64_t sb : cur_slabs) if (MAX_SLAB > sb) best_free = std::max(best_free, MAX_SLAB - sb);
+                    int fit = (int)(best_free / std::max<uint64_t>(1ULL, out.exp_one_bytes));
+                    if (fit >= want) break;
+                    want = fit;
+                }
+                L.gpu_hot_experts = hot;
+                total_hot += hot;
+                if (hot == C.num_experts) nh_full_layers++;
+                else if (hot > 0) { nh_part_layers++; nh_part_hot = hot; }
+                else nh_cpu_layers++;
+                int cold = C.num_experts - hot;
+                L.cpu_exp_off = curc;
+                curc += (uint64_t)cold * out.exp_one_bytes;
             }
-            L.gpu_hot_experts = hot;
-            int cold = C.num_experts - hot;
-            L.cpu_exp_off = curc;
-            curc += (uint64_t)cold * out.exp_one_bytes;
+            out.gpu_hot_per_layer = (moe_cnt > 0) ? (total_hot / moe_cnt) : 0;
+        } else {
+            for (int li = 0; li < C.num_hidden_layers; ++li) {
+                auto& L = out.layers[li];
+                if (L.is_dense_layer) continue;
+                int hot = out.gpu_hot_per_layer;
+                uint64_t hot_bytes = (uint64_t)hot * out.exp_one_bytes;
+                if (hot > 0) {
+                    int esid = 0; uint64_t eoff = 0;
+                    if (alloc_slab_slot(hot_bytes, esid, eoff)) {
+                        L.gpu_exp_slab = esid; L.gpu_exp_off = eoff;
+                    } else hot = 0;
+                }
+                L.gpu_hot_experts = hot;
+                int cold = C.num_experts - hot;
+                L.cpu_exp_off = curc;
+                curc += (uint64_t)cold * out.exp_one_bytes;
+            }
         }
     }
 
@@ -1965,7 +2009,13 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                C.n_lin_layers, C.n_full_layers, H);
     }
     if (C.is_moe) {
-        if (curs8 > 0) {
+        if (C.is_nemotron_h) {
+            printf("[OROCHI GGUF PLAN] Mode=LAYER-PACKED %s (0%% 2-bit!) | S4=%.2f GiB (%d slabs) + S8=%.2f GiB | %d full(%d/%d) + %d partial(%d) + %d tail / %d MoE L | Host RAM=%.2f GiB\n",
+                   curs8 > 0 ? "S8-BB + S4-MoE" : "ALL-S4",
+                   (double)tot_s4_cur / 1073741824.0, out.num_s4_slabs(), (double)curs8 / 1073741824.0,
+                   nh_full_layers, C.num_experts, C.num_experts, nh_part_layers, nh_part_hot, nh_cpu_layers,
+                   C.n_moe_only_layers, (double)curc / 1073741824.0);
+        } else if (curs8 > 0) {
             printf("[OROCHI GGUF PLAN] Mode=DUAL-BRAIN S8-BB + S4-MoE (0%% 2-bit!) | S4=%.2f GiB (%d slabs) + S8=%.2f GiB (%d/%d hot experts/L) | Host RAM=%.2f GiB\n",
                    (double)tot_s4_cur / 1073741824.0, out.num_s4_slabs(), (double)curs8 / 1073741824.0,
                    out.gpu_hot_per_layer, C.num_experts, (double)curc / 1073741824.0);

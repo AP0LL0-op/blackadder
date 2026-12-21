@@ -347,7 +347,7 @@
             for (int e = 0; e < C.num_experts; ++e) {
                 uint32_t h = exp_hits[li][e];
                 if (exp_slot[li][e] >= 0) hot.push_back({h, e});
-                else if (h >= 3)          cold.push_back({h, e});
+                else if (h >= 12)         cold.push_back({h, e});
             }
             if (cold.empty()) continue;
             std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
@@ -355,7 +355,7 @@
             VkBuffer slab = b_slabs[L.gpu_exp_slab].buf; // [v1.2-platform]
             int lim = std::min<int>(max_swaps_per_layer, std::min<int>((int)cold.size(), (int)hot.size()));
             for (int k = 0; k < lim; ++k) {
-                if (cold[k].first < hot[k].first + 3) break;
+                if (cold[k].first < hot[k].first + 8) break;
                 int e_cold = cold[k].second;
                 int e_hot  = hot[k].second;
                 int cslot  = -exp_slot[li][e_cold] - 1;
@@ -371,6 +371,10 @@
                 vkCmdCopyBuffer(cmd, b_exp_stg.buf, slab, 1, &c_prom);
                 submit_and_wait();
                 std::memcpy(cpu_ptr, stg_out, eb);
+                if (cpu_slab_gpu_active && b_cpu_slab_vk.mapped &&
+                    L.cpu_exp_off + (uint64_t)(cslot + 1) * eb <= b_cpu_slab_vk.size) {
+                    std::memcpy((uint8_t*)b_cpu_slab_vk.mapped + L.cpu_exp_off + (uint64_t)cslot * eb, stg_out, eb);
+                }
                 exp_slot[li][e_cold] = gslot;
                 exp_slot[li][e_hot]  = -(cslot + 1);
                 total_swaps++;
