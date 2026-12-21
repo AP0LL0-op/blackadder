@@ -85,6 +85,10 @@ test_iq_dequant: src/gguf_iq_dequant.hpp tests/test_iq_dequant.cpp | $(BUILD)
 	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_iq_dequant.cpp -o $(BUILD)/test_iq_dequant -lpthread
 	./$(BUILD)/test_iq_dequant
 
+test_universal_lora: src/lora_jit.hpp tests/test_universal_lora.cpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_universal_lora.cpp -o $(BUILD)/test_universal_lora -lpthread
+	./$(BUILD)/test_universal_lora
+
 test_platform_unlock: src/lora_jit.hpp src/safetensors_jit.hpp src/gguf_jit.hpp tests/test_platform_unlock.cpp | $(BUILD)
 	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_platform_unlock.cpp -o $(BUILD)/test_platform_unlock -lpthread
 	./$(BUILD)/test_platform_unlock
@@ -105,9 +109,9 @@ test_vision_mmproj: src/vision_encoder.hpp tests/test_vision_mmproj.cpp | $(BUIL
 	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_vision_mmproj.cpp -o $(BUILD)/test_vision_mmproj -lpthread
 	./$(BUILD)/test_vision_mmproj
 
-test_all: test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj
+test_all: test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_all clean
+.PHONY: all windows verify test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_all clean

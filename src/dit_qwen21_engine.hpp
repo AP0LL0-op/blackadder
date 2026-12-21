@@ -682,8 +682,8 @@ public:
             if (!f) { fprintf(stderr, "[QWEN21 DIT ERR] Cannot open %s\n", gguf_path.c_str()); return false; }
             std::vector<uint8_t> raw(rb);
             dst.resize((size_t)M * (size_t)K);
-            bool hl = loras.has_gguf_target(gt->name);
-            if (hl) loras.mark_tensor_fused(gt->name);
+            auto lidxs = loras.find_matches(gt->name, M, K);
+            if (!lidxs.empty()) loras.mark_matches_fused(lidxs);
             gguf::fseek64(f, gt->abs_offset);
             for (int r = 0; r < M; ++r) {
                 if (!gguf::read_exact(f, raw.data(), rb) ||
@@ -692,7 +692,7 @@ public:
                     fprintf(stderr, "[QWEN21 DIT ERR] Dequant failed for '%s'\n", n.c_str());
                     return false;
                 }
-                if (hl) loras.apply_row_gguf(gt->name, r, K, dst.data() + (size_t)r * (size_t)K);
+                if (!lidxs.empty()) loras.apply_row_matches(lidxs, gt->name, r, K, dst.data() + (size_t)r * (size_t)K);
             }
             std::fclose(f);
             return true;
@@ -811,8 +811,8 @@ public:
                 std::string bp = j.name.substr(0, j.name.size() - 14);
                 lora_name = bp + (j.row_off == 0 ? "gate_layer.weight" : "proj.weight");
             }
-            bool hl = loras.has_gguf_target(lora_name);
-            if (hl) loras.mark_tensor_fused(lora_name);
+            auto lidxs = loras.find_matches(lora_name, M, K);
+            if (!lidxs.empty()) loras.mark_matches_fused(lidxs);
             uint8_t* slab = j.qm.is_s8 ? host_s8.data() : host_s4.data();
             int workers = (M >= 64) ? nt : 1;
             auto worker = [&](int t) {
@@ -832,7 +832,7 @@ public:
                             !gguf::dequant_ggml_row(raw.data(), gt->type, K, row_f.data())) {
                             pack_err.store(true); break;
                         }
-                        if (hl) loras.apply_row_gguf(lora_name, r, K, row_f.data());
+                        if (!lidxs.empty()) loras.apply_row_matches(lidxs, lora_name, r, K, row_f.data());
                         for (int g = 0; g < ng32; ++g)
                             quant32_s8(row_f.data() + (g << 5),
                                        qd + (size_t)r * (size_t)K + (g << 5),
@@ -848,7 +848,7 @@ public:
                             !gguf::dequant_ggml_row(raw.data(), gt->type, K, row_f.data())) {
                             pack_err.store(true); break;
                         }
-                        if (hl) loras.apply_row_gguf(lora_name, r, K, row_f.data());
+                        if (!lidxs.empty()) loras.apply_row_matches(lidxs, lora_name, r, K, row_f.data());
                         for (int g = 0; g < ng128; ++g)
                             quant128_s4_magic(row_f.data() + (g << 7),
                                               qd + (size_t)r * (size_t)(K / 8) + (g << 4),
@@ -886,6 +886,7 @@ public:
                use_idp ? "ON" : "FALLBACK",
                lora_summary.empty() ? "" : ", LoRA=", lora_summary.c_str(),
                (unsigned long long)loras.fused_tensors.load());
+        if (!loras.empty()) loras.report_fusion_telemetry("QWEN21 DIT");
         fflush(stdout);
         return true;
     }

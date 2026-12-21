@@ -318,8 +318,8 @@ public:
             if (!f) { fprintf(stderr, "[DIT ERR] Cannot open %s\n", gguf_path.c_str()); std::exit(1); }
             std::vector<uint8_t> raw(rb);
             dst.resize((size_t)M * K);
-            bool hl = loras.has_gguf_target(gt.name);
-            if (hl) loras.mark_tensor_fused(gt.name);
+            auto lidxs = loras.find_matches(gt.name, M, K);
+            if (!lidxs.empty()) loras.mark_matches_fused(lidxs);
             gguf::fseek64(f, gt.abs_offset);
             for (int r = 0; r < M; ++r) {
                 if (!gguf::read_exact(f, raw.data(), rb) || !gguf::dequant_ggml_row(raw.data(), gt.type, K, dst.data() + (size_t)r * K)) {
@@ -327,7 +327,7 @@ public:
                     fprintf(stderr, "[DIT ERR] Dequant failed for '%s'\n", n.c_str());
                     std::exit(1);
                 }
-                if (hl) loras.apply_row_gguf(gt.name, r, K, dst.data() + (size_t)r * K);
+                if (!lidxs.empty()) loras.apply_row_matches(lidxs, gt.name, r, K, dst.data() + (size_t)r * K);
             }
             std::fclose(f);
         };
@@ -433,8 +433,24 @@ public:
             const auto& gt = need_t(j.name);
             int M = j.mat.M, K = j.mat.K;
             size_t rb = gguf::ggml_row_bytes(gt.type, K);
-            bool hl = loras.has_gguf_target(gt.name);
-            if (hl) loras.mark_tensor_fused(gt.name);
+            // Universal LoRA matching: supports both fused attention.qkv AND unfused Diffusers/Kohya to_q/to_k/to_v!
+            lora::LoraSet::FusedSlicePlan fplan{};
+            std::vector<size_t> lidxs;
+            bool is_fused_qkv = (gt.name.size() > 21 &&
+                                 gt.name.compare(gt.name.size() - 21, 21, ".attention.qkv.weight") == 0 &&
+                                 (M % 3) == 0);
+            if (is_fused_qkv) {
+                std::string bp = gt.name.substr(0, gt.name.size() - 21);
+                fplan = loras.prepare_fused_slices(
+                    {gt.name},
+                    {{bp + ".attention.to_q.weight"}, {bp + ".attention.to_k.weight"}, {bp + ".attention.to_v.weight"}},
+                    M / 3, K);
+                if (fplan.any()) loras.mark_fused_plan(fplan);
+            } else {
+                lidxs = loras.find_matches(gt.name, M, K);
+                if (!lidxs.empty()) loras.mark_matches_fused(lidxs);
+            }
+            const bool hl = is_fused_qkv ? fplan.any() : !lidxs.empty();
             uint8_t* slab = j.is_s8 ? host_s8.data() : host_s4.data();
             int workers = (M >= 64) ? nt : 1;
             auto worker = [&](int t) {
@@ -453,7 +469,10 @@ public:
                         if (!gguf::read_exact(f, raw.data(), rb) || !gguf::dequant_ggml_row(raw.data(), gt.type, K, row_f.data())) {
                             pack_err.store(true); break;
                         }
-                        if (hl) loras.apply_row_gguf(gt.name, r, K, row_f.data());
+                        if (hl) {
+                            if (is_fused_qkv) loras.apply_row_fused_plan(fplan, gt.name, r, K, row_f.data());
+                            else              loras.apply_row_matches(lidxs, gt.name, r, K, row_f.data());
+                        }
                         for (int g = 0; g < ng32; ++g)
                             quant32_s8(row_f.data() + (g << 5), qd + (size_t)r * K + (g << 5), sd + (size_t)r * s_str + g);
                     }
@@ -466,7 +485,10 @@ public:
                         if (!gguf::read_exact(f, raw.data(), rb) || !gguf::dequant_ggml_row(raw.data(), gt.type, K, row_f.data())) {
                             pack_err.store(true); break;
                         }
-                        if (hl) loras.apply_row_gguf(gt.name, r, K, row_f.data());
+                        if (hl) {
+                            if (is_fused_qkv) loras.apply_row_fused_plan(fplan, gt.name, r, K, row_f.data());
+                            else              loras.apply_row_matches(lidxs, gt.name, r, K, row_f.data());
+                        }
                         for (int g = 0; g < ng128; ++g)
                             quant128_s4_magic(row_f.data() + (g << 7), qd + (size_t)r * (K / 8) + (g << 4), sd + (size_t)r * s_str + g);
                     }
@@ -500,6 +522,7 @@ public:
                (double)host_f32.size() * 4.0 / 1048576.0,
                use_idp ? "ON" : "FALLBACK",
                lora_summary.empty() ? "" : ", LoRA=", lora_summary.c_str());
+        if (!loras.empty()) loras.report_fusion_telemetry("Z-IMAGE DIT");
         fflush(stdout);
         return true;
     }
