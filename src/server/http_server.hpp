@@ -2305,8 +2305,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                                             bool think, int rs) -> std::vector<int> {
         DenseVulkanEngine& eng = *eng_ptr;
         const BpeTokenizer& tok = *tok_ptr;
+        auto norm_tc = [](const std::string& s) -> std::string {
+            std::string m = cf_minify_json_ws(s);
+            return (m.empty() || m == "null") ? std::string("\"auto\"") : m;
+        };
         if (!cached_rich_msgs.empty() &&
-            cached_tools_raw == t_raw && cached_tool_choice_raw == tc_raw &&
+            cf_minify_json_ws(cached_tools_raw) == cf_minify_json_ws(t_raw) &&
+            norm_tc(cached_tool_choice_raw) == norm_tc(tc_raw) &&
             cached_think == think && cached_rs == rs &&
             !cached_tok_ids.empty() && cached_tok_ids.size() == eng.kv_tok_ids.size() &&
             chat_messages_match_for_cache(rmsgs, cached_rich_msgs)) {
@@ -3763,11 +3768,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     return true;
                 };
 
+                Utf8StreamBuffer utf8_buf;
                 auto send_tok_chunk = [&](int tid) -> bool {
                     std::string piece = tok.decode_token(tid);
                     final_raw += piece;
                     n_gen++;
-                    std::string safe = stop_flt.push(piece);
+                    std::string utf8_piece = utf8_buf.push(piece);
+                    if (utf8_piece.empty()) return true;
+                    std::string safe = stop_flt.push(utf8_piece);
                     if (split_think) {
                         StreamDelta sd = stream_parser.push(safe);
                         return send_split_delta(sd.reasoning, sd.content, sd.tool_calls);
@@ -3844,7 +3852,10 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     }
                 }
                 if (alive) {
-                    std::string tail_s = stop_flt.finish();
+                    std::string utf8_tail = utf8_buf.finish();
+                    std::string tail_s;
+                    if (!utf8_tail.empty()) tail_s = stop_flt.push(utf8_tail);
+                    if (!stop_flt.hit) tail_s += stop_flt.finish();
                     if (split_think) {
                         StreamDelta f1 = stream_parser.push(tail_s);
                         StreamDelta f2 = stream_parser.finish();
