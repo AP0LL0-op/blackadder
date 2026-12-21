@@ -61,6 +61,10 @@ test_agent_tools: tests/test_agent_tools.cpp src/bpe_tokenizer.hpp src/server/ch
 	$(CXX) -O2 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-missing-field-initializers -Isrc tests/test_agent_tools.cpp -o $(BUILD)/test_agent_tools -lpthread
 	./$(BUILD)/test_agent_tools
 
+test_lora_api: $(BUILD)/embedded_spv.hpp tests/test_lora_api.cpp src/server/http_server.hpp src/chat_ui.hpp src/lora_jit.hpp src/dit_flux3_engine.hpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_lora_api.cpp -o $(BUILD)/test_lora_api $(LDFLAGS)
+	./$(BUILD)/test_lora_api
+
 test_qsa_256k: $(BUILD)/embedded_spv.hpp tests/test_qsa_256k.cpp src/engine/kv_vault.hpp src/server/bouncer_compat.hpp
 	$(CXX) -O2 -g -std=c++17 $(ARCH_FLAGS) -pthread -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined -fno-omit-frame-pointer -I$(BUILD) -Isrc tests/test_qsa_256k.cpp -o $(BUILD)/test_qsa_256k -lpthread
 	./$(BUILD)/test_qsa_256k
@@ -105,9 +109,9 @@ test_vision_mmproj: src/vision_encoder.hpp tests/test_vision_mmproj.cpp | $(BUIL
 	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_vision_mmproj.cpp -o $(BUILD)/test_vision_mmproj -lpthread
 	./$(BUILD)/test_vision_mmproj
 
-test_all: test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj
+test_all: test_agent_tools test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_all clean
+.PHONY: all windows verify test_agent_tools test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_all clean
