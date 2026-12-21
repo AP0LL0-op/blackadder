@@ -1,0 +1,258 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// BLACKADDER v2.3 Pure Vulkan 1.2 — Register-Resident Batched Mamba-2 SSM Prefill (nemotron_h_moe)
+// Bit-exact match with mamba2_step.comp across B=1..256 tokens!
+//   mode 0: Batched causal depthwise Conv1d (K=4) + Bias + SiLU over B tokens (1 load + 1 store of conv_st)
+//           Dispatch: ((conv_dim + 255) / 256, 1, 1) x 256
+//   mode 1: Register-resident batched Mamba-2 SSM scan + D-skip + SiLU(z) gate (1 load + 1 store of S!)
+//           8 Wave32 subgroups/WG x 8 p-rows x 4 n-elems = 32 scalar state VGPRs/thread, 0 LDS, 0 barriers in b-loop!
+//           Dispatch: (n_head, 1, 1) x 256
+//   mode 2: Batched grouped RMSNorm in-place across (n_group, B)
+//           Dispatch: (n_group, B, 1) x 256
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer          StateBuf { float S[]; };        // [n_mamba2, n_head, head_dim, d_state]
+layout(std430, binding = 1) buffer          ConvSt   { float conv_st[]; };  // [n_mamba2, conv_dim, 4]
+layout(std430, binding = 2) readonly buffer InProj   { float zxBCdt[]; };   // [B, in_proj_stride]
+layout(std430, binding = 3) buffer          XbcAct   { float xBC_act[]; };  // [B, conv_dim]
+layout(std430, binding = 4) readonly buffer Misc     { float misc[]; };
+layout(std430, binding = 5) buffer          OutBuf   { float y_out[]; };    // [B, aout_stride]
+
+layout(push_constant) uniform PC {
+    uint mode;           // 0=Conv1d+Bias+SiLU, 1=SSM Scan+D-skip+SiLU(z), 2=Grouped RMSNorm in-place
+    uint mamba_idx;      // 0..22
+    uint n_head;         // 64
+    uint head_dim;       // 64
+    uint d_state;        // 128
+    uint n_group;        // 8
+    uint B;              // 1..256
+    uint in_proj_stride; // 10304
+    uint conv_dim;       // 6144
+    uint aout_stride;    // >= 4096
+    uint conv_w_off;     // float off in misc: [conv_dim, 4]
+    uint conv_b_off;     // float off in misc: [conv_dim] (0xFFFFFFFFu = none)
+    uint dt_bias_off;    // float off in misc: [n_head]
+    uint ssm_a_off;      // float off in misc: [n_head] (already negative!)
+    uint ssm_d_off;      // float off in misc: [n_head]
+    uint ssm_norm_off;   // float off in misc: [d_inner]
+    float rms_eps;       // 1e-5
+    uint flags;          // 0
+} pc;
+
+shared float s_red[16];
+
+float wg_sum_256(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_red[i];
+    barrier();
+    return tot;
+}
+
+float red32(float v) {
+    if (gl_SubgroupSize == 32u) {
+        return subgroupAdd(v);
+    }
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint d_inner = pc.n_head * pc.head_dim;
+
+    if (pc.mode == 0u) {
+        uint c = gl_GlobalInvocationID.x;
+        if (c >= pc.conv_dim || pc.B == 0u) return;
+
+        uint sb = (pc.mamba_idx * pc.conv_dim + c) * 4u;
+        uint wb = pc.conv_w_off + c * 4u;
+
+        float w0   = misc[wb + 0u];
+        float w1   = misc[wb + 1u];
+        float w2   = misc[wb + 2u];
+        float w3   = misc[wb + 3u];
+        float bias = (pc.conv_b_off != 0xFFFFFFFFu) ? misc[pc.conv_b_off + c] : 0.0;
+
+        float s0 = conv_st[sb + 0u];
+        float s1 = conv_st[sb + 1u];
+        float s2 = conv_st[sb + 2u];
+        float s3 = conv_st[sb + 3u];
+
+        for (uint b = 0u; b < pc.B; ++b) {
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = zxBCdt[b * pc.in_proj_stride + d_inner + c];
+            float acc = fma(s0, w0, fma(s1, w1, fma(s2, w2, fma(s3, w3, bias))));
+            xBC_act[b * pc.conv_dim + c] = acc / (1.0 + exp(-acc));
+        }
+
+        conv_st[sb + 0u] = s0;
+        conv_st[sb + 1u] = s1;
+        conv_st[sb + 2u] = s2;
+        conv_st[sb + 3u] = s3;
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint h = gl_WorkGroupID.x;
+        if (h >= pc.n_head || pc.B == 0u) return;
+
+        uint heads_per_group = pc.n_head / pc.n_group;
+        uint g = h / heads_per_group;
+
+        float ssm_a   = misc[pc.ssm_a_off + h];
+        float ssm_d   = misc[pc.ssm_d_off + h];
+        float dt_bias = misc[pc.dt_bias_off + h];
+
+        // Fast register-resident Wave32/Wave64 path for canonical Mamba-2 (head_dim=64, d_state=128):
+        // Loads S[h, 64, 128] ONCE into 8 explicit vec4s (32 scalar VGPRs, 0 dynamic indexing, 0 spills),
+        // scans all b = 0..B-1 tokens with 0 LDS and 0 barriers, writes S ONCE at the end.
+        if (pc.head_dim == 64u && pc.d_state == 128u && gl_SubgroupSize >= 32u) {
+            uint lane = tid & 31u;
+            uint pg   = tid >> 5u;
+            uint p0   = pg * 8u;
+            uint n0   = lane * 4u;
+
+            uint s_base = ((pc.mamba_idx * pc.n_head + h) * 64u + p0) * 128u + n0;
+
+            vec4 h0 = vec4(S[s_base + 0u * 128u + 0u], S[s_base + 0u * 128u + 1u], S[s_base + 0u * 128u + 2u], S[s_base + 0u * 128u + 3u]);
+            vec4 h1 = vec4(S[s_base + 1u * 128u + 0u], S[s_base + 1u * 128u + 1u], S[s_base + 1u * 128u + 2u], S[s_base + 1u * 128u + 3u]);
+            vec4 h2 = vec4(S[s_base + 2u * 128u + 0u], S[s_base + 2u * 128u + 1u], S[s_base + 2u * 128u + 2u], S[s_base + 2u * 128u + 3u]);
+            vec4 h3 = vec4(S[s_base + 3u * 128u + 0u], S[s_base + 3u * 128u + 1u], S[s_base + 3u * 128u + 2u], S[s_base + 3u * 128u + 3u]);
+            vec4 h4 = vec4(S[s_base + 4u * 128u + 0u], S[s_base + 4u * 128u + 1u], S[s_base + 4u * 128u + 2u], S[s_base + 4u * 128u + 3u]);
+            vec4 h5 = vec4(S[s_base + 5u * 128u + 0u], S[s_base + 5u * 128u + 1u], S[s_base + 5u * 128u + 2u], S[s_base + 5u * 128u + 3u]);
+            vec4 h6 = vec4(S[s_base + 6u * 128u + 0u], S[s_base + 6u * 128u + 1u], S[s_base + 6u * 128u + 2u], S[s_base + 6u * 128u + 3u]);
+            vec4 h7 = vec4(S[s_base + 7u * 128u + 0u], S[s_base + 7u * 128u + 1u], S[s_base + 7u * 128u + 2u], S[s_base + 7u * 128u + 3u]);
+
+            uint h_p0   = h * 64u + p0;
+            uint dt_rel = d_inner + pc.conv_dim + h;
+            uint B_rel  = d_inner + g * 128u + n0;
+            uint C_rel  = d_inner + pc.n_group * 128u + g * 128u + n0;
+
+            for (uint b = 0u; b < pc.B; ++b) {
+                uint in_base  = b * pc.in_proj_stride;
+                uint act_base = b * pc.conv_dim;
+                uint out_off  = b * pc.aout_stride + h_p0;
+                uint x_off    = act_base + h_p0;
+                uint z_off    = in_base + h_p0;
+
+                float dt_in = zxBCdt[in_base + dt_rel] + dt_bias;
+                float dt    = (dt_in > 20.0) ? dt_in : log(1.0 + exp(dt_in));
+                float dA    = exp(dt * ssm_a);
+
+                uint B_off = act_base + B_rel;
+                uint C_off = act_base + C_rel;
+                vec4 b_v = vec4(xBC_act[B_off + 0u], xBC_act[B_off + 1u], xBC_act[B_off + 2u], xBC_act[B_off + 3u]);
+                vec4 c_v = vec4(xBC_act[C_off + 0u], xBC_act[C_off + 1u], xBC_act[C_off + 2u], xBC_act[C_off + 3u]);
+
+                #define MAMBA2_BATCH_STEP(HV, K) { \
+                    float xk = xBC_act[x_off + (K)]; \
+                    HV = fma(b_v, vec4(dt * xk), HV * dA); \
+                    float pd = fma(HV.x, c_v.x, fma(HV.y, c_v.y, fma(HV.z, c_v.z, HV.w * c_v.w))); \
+                    float y_ssm = red32(pd); \
+                    if (lane == 0u) { \
+                        float zk = zxBCdt[z_off + (K)]; \
+                        float sz = zk / (1.0 + exp(-zk)); \
+                        y_out[out_off + (K)] = fma(xk, ssm_d, y_ssm) * sz; \
+                    } \
+                }
+
+                MAMBA2_BATCH_STEP(h0, 0u)
+                MAMBA2_BATCH_STEP(h1, 1u)
+                MAMBA2_BATCH_STEP(h2, 2u)
+                MAMBA2_BATCH_STEP(h3, 3u)
+                MAMBA2_BATCH_STEP(h4, 4u)
+                MAMBA2_BATCH_STEP(h5, 5u)
+                MAMBA2_BATCH_STEP(h6, 6u)
+                MAMBA2_BATCH_STEP(h7, 7u)
+                #undef MAMBA2_BATCH_STEP
+            }
+
+            S[s_base + 0u * 128u + 0u] = h0.x; S[s_base + 0u * 128u + 1u] = h0.y; S[s_base + 0u * 128u + 2u] = h0.z; S[s_base + 0u * 128u + 3u] = h0.w;
+            S[s_base + 1u * 128u + 0u] = h1.x; S[s_base + 1u * 128u + 1u] = h1.y; S[s_base + 1u * 128u + 2u] = h1.z; S[s_base + 1u * 128u + 3u] = h1.w;
+            S[s_base + 2u * 128u + 0u] = h2.x; S[s_base + 2u * 128u + 1u] = h2.y; S[s_base + 2u * 128u + 2u] = h2.z; S[s_base + 2u * 128u + 3u] = h2.w;
+            S[s_base + 3u * 128u + 0u] = h3.x; S[s_base + 3u * 128u + 1u] = h3.y; S[s_base + 3u * 128u + 2u] = h3.z; S[s_base + 3u * 128u + 3u] = h3.w;
+            S[s_base + 4u * 128u + 0u] = h4.x; S[s_base + 4u * 128u + 1u] = h4.y; S[s_base + 4u * 128u + 2u] = h4.z; S[s_base + 4u * 128u + 3u] = h4.w;
+            S[s_base + 5u * 128u + 0u] = h5.x; S[s_base + 5u * 128u + 1u] = h5.y; S[s_base + 5u * 128u + 2u] = h5.z; S[s_base + 5u * 128u + 3u] = h5.w;
+            S[s_base + 6u * 128u + 0u] = h6.x; S[s_base + 6u * 128u + 1u] = h6.y; S[s_base + 6u * 128u + 2u] = h6.z; S[s_base + 6u * 128u + 3u] = h6.w;
+            S[s_base + 7u * 128u + 0u] = h7.x; S[s_base + 7u * 128u + 1u] = h7.y; S[s_base + 7u * 128u + 2u] = h7.z; S[s_base + 7u * 128u + 3u] = h7.w;
+            return;
+        }
+
+        // Generic fallback for arbitrary head_dim / d_state / subgroup size
+        uint s_head_base = (pc.mamba_idx * pc.n_head + h) * pc.head_dim * pc.d_state;
+        uint h_base      = h * pc.head_dim;
+
+        for (uint b = 0u; b < pc.B; ++b) {
+            uint in_base  = b * pc.in_proj_stride;
+            uint act_base = b * pc.conv_dim;
+            uint out_base = b * pc.aout_stride + h_base;
+            uint B_base   = act_base + d_inner + g * pc.d_state;
+            uint C_base   = act_base + d_inner + pc.n_group * pc.d_state + g * pc.d_state;
+
+            float dt_in = zxBCdt[in_base + d_inner + pc.conv_dim + h] + dt_bias;
+            float dt    = (dt_in > 20.0) ? dt_in : log(1.0 + exp(dt_in));
+            float dA    = exp(dt * ssm_a);
+
+            for (uint p = 0u; p < pc.head_dim; ++p) {
+                float xp  = xBC_act[act_base + h_base + p];
+                float dtx = dt * xp;
+                uint row_off = s_head_base + p * pc.d_state;
+                float partial = 0.0;
+                for (uint n = tid; n < pc.d_state; n += 256u) {
+                    float s_new = fma(xBC_act[B_base + n], dtx, S[row_off + n] * dA);
+                    S[row_off + n] = s_new;
+                    partial = fma(s_new, xBC_act[C_base + n], partial);
+                }
+                float y_ssm = wg_sum_256(partial);
+                if (tid == 0u) {
+                    float zp = zxBCdt[in_base + h_base + p];
+                    float silu_z = zp / (1.0 + exp(-zp));
+                    y_out[out_base + p] = fma(xp, ssm_d, y_ssm) * silu_z;
+                }
+            }
+        }
+        return;
+    }
+
+    // mode 2: Batched grouped RMSNorm in-place across (n_group, B)
+    {
+        uint g = gl_WorkGroupID.x;
+        uint b = gl_WorkGroupID.y;
+        if (g >= pc.n_group || b >= pc.B) return;
+
+        uint group_size = d_inner / pc.n_group;
+        uint base       = b * pc.aout_stride + g * group_size;
+        uint w_base     = pc.ssm_norm_off + g * group_size;
+
+        if (group_size == 512u) {
+            float v0 = y_out[base + tid];
+            float v1 = y_out[base + tid + 256u];
+            float ss = fma(v0, v0, v1 * v1);
+            float inv_rms = inversesqrt(wg_sum_256(ss) / 512.0 + pc.rms_eps);
+            y_out[base + tid]        = (v0 * inv_rms) * misc[w_base + tid];
+            y_out[base + tid + 256u] = (v1 * inv_rms) * misc[w_base + tid + 256u];
+        } else {
+            float ss = 0.0;
+            for (uint i = tid; i < group_size; i += 256u) {
+                float v = y_out[base + i];
+                ss = fma(v, v, ss);
+            }
+            float inv_rms = inversesqrt(wg_sum_256(ss) / float(group_size) + pc.rms_eps);
+            for (uint i = tid; i < group_size; i += 256u) {
+                y_out[base + i] = (y_out[base + i] * inv_rms) * misc[w_base + i];
+            }
+        }
+    }
+}

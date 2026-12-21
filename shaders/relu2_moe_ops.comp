@@ -1,0 +1,148 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BLACKADDER v2.3 Pure Vulkan 1.2 — Non-Gated ReLU^2 MoE Activation & Sigmoid+Bias Top-K Router (nemotron_h_moe)
+//   mode 0: ReLU^2 elementwise activation: out_a[i] = max(0, in_a[i])^2 (supports in-place!)
+//           Dispatch: ((N + 255) / 256, 1, 1) x 256
+//   mode 1: Sigmoid+Bias (or Softmax) Top-K Router (N <= 256, top_k <= 16):
+//           Bias is added ONLY for top-K selection; final weights use unbiased probs,
+//           optionally normalized by max(sum_k probs[idx[k]], norm_eps), scaled by pc.scale.
+//           Dispatch: (B, 1, 1) x 256
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InA    { float in_a[]; };    // mode 0: up[N]; mode 1: logits[B * n_exp]
+layout(std430, binding = 1) readonly buffer InB    { float in_b[]; };    // mode 1: misc[] (bias at bias_off)
+layout(std430, binding = 2) buffer          OutA   { float out_a[]; };   // mode 0: h[N]; mode 1: out_weights[B * top_k]
+layout(std430, binding = 3) buffer          OutIdx { uint  out_idx[]; }; // mode 1: out_ids[B * top_k]
+
+layout(push_constant) uniform PC {
+    uint  mode;      // 0=ReLU^2, 1=Sigmoid+Bias Top-K Router
+    uint  N;         // mode 0: count; mode 1: n_exp (<=256)
+    uint  top_k;     // mode 1: K (<=16)
+    uint  bias_off;  // mode 1: float off in InB (0xFFFFFFFFu = none)
+    uint  B;         // mode 1: batch size
+    uint  flags;     // mode 1: bit0=norm_topk_prob, bit1=use_sigmoid
+    float scale;     // mode 1: routed_scaling_factor (2.5)
+    float norm_eps;  // mode 1: sum clamp floor (6.103515625e-5)
+} pc;
+
+shared float s_sg_val[16];
+shared uint  s_sg_idx[16];
+shared uint  s_top_idx[16];
+shared float s_top_raw[16];
+
+float wg_max_256(float v) {
+    float sg = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg_val[gl_SubgroupID] = sg;
+    barrier();
+    float m = -3.4028234e+38;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) m = max(m, s_sg_val[i]);
+    barrier();
+    return m;
+}
+
+float wg_sum_256(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg_val[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg_val[i];
+    barrier();
+    return tot;
+}
+
+void wg_argmax_256(float v, uint idx, out float out_v, out uint out_i) {
+    float sg_m = subgroupMax(v);
+    uint  cand = (v == sg_m) ? idx : 0xFFFFFFFFu;
+    uint  sg_i = subgroupMin(cand);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg_val[gl_SubgroupID] = sg_m;
+        s_sg_idx[gl_SubgroupID] = sg_i;
+    }
+    barrier();
+    float bv = -3.4028234e+38;
+    uint  bi = 0xFFFFFFFFu;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        float cv = s_sg_val[i];
+        uint  ci = s_sg_idx[i];
+        if (cv > bv || (cv == bv && ci < bi)) {
+            bv = cv;
+            bi = ci;
+        }
+    }
+    barrier();
+    out_v = bv;
+    out_i = bi;
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= pc.N) return;
+        float v = max(in_a[i], 0.0);
+        out_a[i] = v * v;
+        return;
+    }
+
+    // mode 1: Sigmoid+Bias (or Softmax) Top-K Router
+    uint b   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (b >= pc.B) return;
+
+    uint ne = min(pc.N, 256u);
+    uint tk = min(min(pc.top_k, ne), 16u);
+    if (tk == 0u) return;
+
+    bool norm_top = (pc.flags & 1u) != 0u;
+    bool use_sig  = (pc.flags & 2u) != 0u;
+    bool has_bias = (pc.bias_off != 0xFFFFFFFFu);
+
+    uint log_base = b * pc.N;
+    bool alive    = (tid < ne);
+
+    float my_raw = 0.0;
+    float my_sel = -3.4028234e+38;
+
+    if (use_sig) {
+        if (alive) {
+            float l = in_a[log_base + tid];
+            my_raw = 1.0 / (1.0 + exp(-l));
+            my_sel = has_bias ? (my_raw + in_b[pc.bias_off + tid]) : my_raw;
+        }
+    } else {
+        float lv   = alive ? in_a[log_base + tid] : -3.4028234e+38;
+        float lmax = wg_max_256(lv);
+        float ev   = alive ? exp(lv - lmax) : 0.0;
+        float esum = wg_sum_256(ev);
+        if (alive) {
+            my_raw = ev / max(esum, 1e-30);
+            my_sel = has_bias ? (my_raw + in_b[pc.bias_off + tid]) : my_raw;
+        }
+    }
+
+    for (uint k = 0u; k < tk; ++k) {
+        float cand_v = alive ? my_sel : -3.4028234e+38;
+        uint  cand_i = alive ? tid : 0xFFFFFFFFu;
+        float bv;
+        uint  bi;
+        wg_argmax_256(cand_v, cand_i, bv, bi);
+        if (tid == bi) {
+            s_top_idx[k] = tid;
+            s_top_raw[k] = my_raw;
+            alive = false;
+        }
+    }
+    barrier();
+
+    if (tid < tk) {
+        float top_sum = 0.0;
+        for (uint k = 0u; k < tk; ++k) top_sum += s_top_raw[k];
+        float eps   = (pc.norm_eps > 0.0) ? pc.norm_eps : 1e-12;
+        float denom = max(top_sum, eps);
+        float rw    = s_top_raw[tid];
+        float wt    = (norm_top ? (rw / denom) : rw) * pc.scale;
+        out_idx[b * pc.top_k + tid] = s_top_idx[tid];
+        out_a[b * pc.top_k + tid]   = wt;
+    }
+}
