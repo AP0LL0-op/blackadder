@@ -3,8 +3,8 @@
 
   <h1>BLACKADDER v2.2</h1>
 
-  <p><strong>The 4.5 MB Zero-ROCm Omnimodal Bare-Metal C++17 + Vulkan 1.2 Engine for AMD RDNA2 / RDNA3 / Mesa RADV</strong><br />
-  <strong>4 Modalities · 1 Static Binary · 42 Validated SPIR-V Shaders · 12 ASan+UBSan Suites · 0% CUDA · 0% ROCm · 0% Python</strong><br />
+  <p><strong>The 4.6 MB Zero-ROCm Omnimodal Bare-Metal C++17 + Vulkan 1.2 Engine for AMD RDNA2 / RDNA3 / Mesa RADV</strong><br />
+  <strong>4 Modalities · 1 Static Binary · 42 Validated SPIR-V Shaders · 14 ASan+UBSan Suites · 0% CUDA · 0% ROCm · 0% Python</strong><br />
   <strong>Agent-Ready LLMs &amp; 256K QSA:</strong> Native OpenAI <code>tools</code> / <code>tool_calls</code> (streaming SSE + multi-turn <code>role:"tool"</code> for <strong>Muse Harmony/Atem</strong> &amp; <strong>Qwen3/Qwen4</strong>) · <strong><code>14/14</code> bit-exact GPT-4o BPE</strong> (<code>heretic-q8</code> <strong>15/16</strong> bakeoff) · <code>Qwen4-35B-A3B</code> at <strong>74.5–83.3 tok/s native <code>blk.40</code> MTP</strong> &amp; <strong>256K QSA (`103K` dual-needle exact, `14.83 GiB`)</strong> · <code>Muse-Glimmer-1.5-30B</code> up to <strong>512K exact VRAM KV</strong> / <strong>1M KV-Vault</strong> · <strong>Phoenix Bouncer Drop-In (`199 ms` SIGTERM teardown)</strong><br />
   <strong>Native Vision (<code>--mmproj</code>):</strong> GPU 27L Qwen3-VL/Qwen4 ViT w/ Wave32 Flash-Attention 2 (<strong>1.03 s</strong> for 1,008 HD tokens, exact OCR, OpenAI <code>image_url</code> &amp; XSS-safe Web UI upload)<br />
   <strong>Native Image Gen &amp; I2I (<code>imagine</code>):</strong> <strong><code>FLUX.3-Image-Klein</code> + Flux2/MOSS VAE</strong> (<strong>2.35 s</strong> DiT @ 512&times;512 4-step <code>2.86 GiB</code> · <strong>44.22 s</strong> DiT @ 1024&times;1024 16-step <code>3.42 GiB</code> · Diffusers+Comfy <code>--lora</code> · <code>--ref</code> I2I) <strong>+ <code>Qwen-Image-2.1</code> + 64-ch RGBA VAE</strong> (<strong>16.90 s</strong> @ 512&times;512 · <strong>97.53 s</strong> @ 1024&times;1024 · DoRA <code>--lora</code>) <strong>+ <code>Z-Image-Turbo</code></strong> (<strong>6.80 s</strong> / <strong>36.03 s</strong>, all auto-detected)<br />
@@ -28,9 +28,9 @@
 
 ---
 
-## What's New in BLACKADDER v2.2 (Agent-Ready Tool Calling + 256K QSA & Bouncer Drop-In + `FLUX.3-Image-Klein`)
+## What's New in BLACKADDER v2.2 (Agent-Ready Tool Calling + 256K QSA & Bouncer Drop-In + `FLUX.3-Image-Klein` + Universal C++ LoRA)
 
-Everything compiles into **one 4.5 MB native C++17 + Vulkan 1.2 binary** (`42 / 42` `spirv-val` Vulkan 1.2 shaders, **`12 / 12` ASan+UBSan unit test suites**, **`0` warnings**, **`0` spilled VGPRs / `0 B` scratch**, **`0` VUID errors**, **`0.0000 GiB` VRAM leak** across all modalities):
+Everything compiles into **one 4.6 MB native C++17 + Vulkan 1.2 binary** (`42 / 42` `spirv-val` Vulkan 1.2 shaders, **`14 / 14` ASan+UBSan unit test suites**, **`0` warnings**, **`0` spilled VGPRs / `0 B` scratch**, **`0` VUID errors**, **`0.0000 GiB` VRAM leak** across all modalities):
 
 1. **Agent-Ready Native OpenAI `tools`/`tool_calls` + Muse GPT-4o BPE Multi-Digit Fix (`src/bpe_tokenizer.hpp`, `src/server/chat_format.hpp`, `src/server/http_server.hpp`):**
    - **Exact `LLAMA_VOCAB_PRE_TYPE_GPT4O` Pre-Tokenizer (`\p{N}{1,3}` + Unicode case/contractions):** **`14/14` BIT-EXACT** parity vs `llama-tokenize` on `Muse-Glimmer-1.5` (`llama4` Q8 & `inkling2` INT4), `Qwen4-35B-A3B`, and `Qwen3-VL-8B-Heretic` — eliminates token corruption on `sha256_file`, `drop_04`, `CVE-2025-55182`, and `0xdeadbeef1234`.
@@ -42,7 +42,10 @@ Everything compiles into **one 4.5 MB native C++17 + Vulkan 1.2 binary** (`42 / 
 3. **Native Vulkan 1.2 `FLUX.3-Image-Klein` DiT + Parameterized Flux2/MOSS VAE (`shaders/flux3_dit_ops.comp`, `shaders/vae_flux2_down.comp`, `src/dit_flux3_engine.hpp`, `src/vae_flux2_2d.hpp`):**
    - Auto-detected in `blackadder imagine` (`sd-Q4_K_M`, `sd-Q8_0`, Base `Q8_0` 2-slab `S8` + early-block `COND` cache + `CFG=4.0`), `Qwen3-VL-4B` TE, exact `16,384 B` LDS (4 WGs/CU, `MaxVGPR=128`, `0` spills, `0` VUID), parameterized `Flux2Vae` (`dec_ch=128` Flux2 & `dec_ch=96` MOSS-Image), stacked Diffusers+Comfy FP32 JIT `--lora`, and native `--ref` `image_cond` I2I.
    - **Live RX 6800 XT Receipts:** **`512×512` `SD-Q4_K_M` 4-step:** DiT **`2.35 s`** (`587.3 ms/step`), VAE `510.4 ms`, **`2.86 GiB`** · **`1024×1024` `SD-Q4_K_M` 16-step:** DiT **`44.22 s`** (`2.76 s/step`), VAE `2.61 s`, **`3.42 GiB`** · **`512×512` `--ref` I2I + LoRA (`258t` fused, 8-step):** DiT **`8.73 s`**, **`3.07 GiB`** · **`512×512` Base `Q8_0` (`CFG=4.0`, 6-step):** DiT **`6.55 s`**, **`5.59 GiB`**.
-4. **All v2.0 + v2.1 Omnimodal & v1.1–v1.2 LLM Pillars Retained:** `Qwen-Image-2.1` + Heretic 8B + 64-ch RGBA VAE + DoRA (`16.90 s` @ 512² / `97.53 s` @ 1024²), `Z-Image-Turbo` (`6.80 s` / `36.03 s`), `ACE-Step v1.5 Turbo` 48 kHz Stereo Music (`749.2 ms` = `20.1×` RT), `27L` ViT Vision (`1.03 s` HD OCR), `Qwen4-35B-A3B` `blk.40` MTP (`74.5–83.3 tok/s`), 6 bit-exact `IQ1/2/3` dequants, `Muse-Glimmer` `512K` VRAM / `1M` KV-Vault, `OROCHIB` v11 multi-slab, Radeon 780M iGPU (`35.27 tok/s`), and zero-overhead `--lora`.
+4. **Universal Pure-C++17 LoRA Engine, HTTP API & Web UI Stack Picker (`src/lora_jit.hpp`, `src/server/http_server.hpp`, `src/chat_ui.hpp`):**
+   - **Zero-Python FP32 JIT Adapter Fusion Across All Modalities:** Supports **LoRA**, **DoRA** (Comfy/LyCORIS `.dora_scale` & PEFT `.lora_magnitude_vector`), **LyCORIS LoHa**, **LyCORIS LoKr** (full & factorized), **rsLoRA**, **LoCon**, **full/bias `diff`**, **FP8 (`F8_E4M3`/`F8_E5M2`)** safetensors, PEFT adapter directories, and **GGUF LoRAs** (`F32`/`F16`/`BF16`/`Q8_0`) with cross-architecture key canonicalization & fused projection slicing across **LLMs**, **FLUX.3-Image-Klein**, **Qwen-Image-2.1**, **Z-Image-Turbo**, **ACE-Step 1.5**, and **MOSS-Image** (`140/140` ASan+UBSan `test_universal_lora` checks).
+   - **Safe Discovery, Per-Request Stacking & Hot-Swap (`--loras-dir`):** `GET /v1/loras` exposes sanitized adapter metadata (`name`, `format`, `arch`, `algo`, `rank`, `alpha`, `bytes`) with strict canonical path/symlink containment (`403` on escape); `POST /v1/images/generations` adds native **`FLUX.3-Image-Klein`** + in-memory `data:image/*` I2I + per-request stacked `"loras"`; `POST /v1/models/load` hot-swaps LLM multi-LoRA stacks; and the embedded Web UI adds an XSS-safe **LoRA Stack Picker** + **Image Studio** (`118/118` ASan+UBSan `test_lora_api` checks).
+5. **All v2.0 + v2.1 Omnimodal & v1.1–v1.2 LLM Pillars Retained:** `Qwen-Image-2.1` + Heretic 8B + 64-ch RGBA VAE + DoRA (`16.90 s` @ 512² / `97.53 s` @ 1024²), `Z-Image-Turbo` (`6.80 s` / `36.03 s`), `ACE-Step v1.5 Turbo` 48 kHz Stereo Music (`749.2 ms` = `20.1×` RT), `27L` ViT Vision (`1.03 s` HD OCR), `Qwen4-35B-A3B` `blk.40` MTP (`74.5–83.3 tok/s`), 6 bit-exact `IQ1/2/3` dequants, `Muse-Glimmer` `512K` VRAM / `1M` KV-Vault, `OROCHIB` v11 multi-slab, Radeon 780M iGPU (`35.27 tok/s`), and zero-overhead `--lora`.
 
 <div align="center">
   <img src="./assets/blackadder_v2_1_qwen21_1024.jpg" alt="1024x1024 Native Vulkan 1.2 Image Generated by BLACKADDER v2.1 (Qwen-Image-2.1 Q4_K_M + Qwen3-VL-8B-Heretic + 64-ch RGBA VAE on RX 6800 XT, 5.33 GiB VRAM, 1.18s VAE)" width="48%" />
@@ -113,7 +116,7 @@ ln -sf orochi build/blackadder
 ./build/blackadder probe
 ```
 
-### Run All 4 Modalities From One Single 4.5 MB Binary
+### Run All 4 Modalities From One Single 4.6 MB Binary
 
 ```bash
 # 0. Native FLUX.3-Image-Klein + Flux2 VAE (auto-detected; supports --lora & --ref I2I)
@@ -155,15 +158,15 @@ ln -sf orochi build/blackadder
   --mmproj /path/to/mmproj-BF16.gguf --image /path/to/image.jpg \
   --gpu 1 --ctx 8192 --temp 0.0 --max-tokens 256 --prompt "Read all text in this image."
 
-# 5. Drop-In Omnimodal Server (Web UI + Vision image_url + /v1/images/generations + OpenAI + Ollama + llama-server)
+# 5. Drop-In Omnimodal Server (Web UI + LoRA Stack Picker + Vision image_url + /v1/images/generations + OpenAI + Ollama + llama-server)
 ./build/blackadder run /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --mmproj /path/to/mmproj-BF16.gguf \
-  --dit /path/to/qwen-image-2.1-Q4_K_M.gguf --vae /path/to/qwen_image_2.1_vae_bf16.safetensors --te /path/to/qwen3vl_8b_heretic-Q4_K_M.gguf \
-  --host 0.0.0.0 --port 8099 --gpu 1 --ctx 65536 --models-dir /path/to/models
+  --dit /path/to/flux3_image_klein_sd-Q4_K_M.gguf --vae /path/to/flux2-vae.safetensors --te /path/to/Qwen3VL-4B-Q8_0.gguf \
+  --host 0.0.0.0 --port 8099 --gpu 1 --ctx 65536 --models-dir /path/to/models --loras-dir /path/to/loras
 ```
 
-- **Web Chat UI (with Vision drag-and-drop/paste & Hot Switcher):** `http://127.0.0.1:8099/`
-- **OpenAI Clients (`Open WebUI`, `Cline`, `Roo Code`, `Continue`, `Aider`, `Cursor`):** `http://127.0.0.1:8099/v1` (`/v1/chat/completions` incl. `image_url`, `/v1/images/generations` incl. base64 `data:image/*` `ref`, `/v1/completions`, `/v1/models`)
+- **Web Chat UI (with Vision drag-and-drop/paste, Hot Switcher, LoRA Stack Picker & Image Studio):** `http://127.0.0.1:8099/`
+- **OpenAI Clients (`Open WebUI`, `Cline`, `Roo Code`, `Continue`, `Aider`, `Cursor`, `OMP`):** `http://127.0.0.1:8099/v1` (`/v1/chat/completions` incl. `tools`/`tool_calls` & `image_url`, `/v1/images/generations` incl. `FLUX.3` / `Qwen-Image-2.1` / `Z-Image`, per-request `loras` & base64 `data:image/*` `ref`, `/v1/loras`, `/v1/models`, `/v1/models/load`, `/v1/completions`)
 - **Ollama Clients:** `http://127.0.0.1:8099` (`/api/tags`, `/api/ps`, `/api/show`, `/api/chat`, `/api/generate`, `/api/version`)
 - **`llama-server` / Bouncer Health & Introspection:** `/health` (`status:"ok"`, `vision:true|false`, `spec_mode:"mtp"|"ngram"|"off"`), `/props` (`vision`, `loras`, `build_info`), `/slots`
 

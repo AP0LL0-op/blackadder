@@ -696,6 +696,7 @@ static inline std::string detect_lora_arch(const std::vector<std::string>& keys,
         if (k.find("content_mode_blocks.") != std::string::npos ||
             k.find("mode_blocks.image") != std::string::npos ||
             k.find("txt_mode_blocks.") != std::string::npos ||
+            k.find("image_blocks.") != std::string::npos ||
             (k.find("single_transformer_blocks.") != std::string::npos && k.find("ff.linear_") != std::string::npos) ||
             (k.find("single_blocks.") != std::string::npos && k.find("mlp_in") != std::string::npos)) {
             has_flux3 = true;
@@ -744,7 +745,12 @@ static inline std::string detect_lora_arch(const std::vector<std::string>& keys,
         }
         if (starts_with(k, "blk.") ||
             k.find(".self_attn.q_proj") != std::string::npos ||
+            k.find(".self_attn.k_proj") != std::string::npos ||
+            k.find(".self_attn.v_proj") != std::string::npos ||
+            k.find(".self_attn.o_proj") != std::string::npos ||
             k.find(".mlp.gate_proj") != std::string::npos ||
+            k.find(".mlp.up_proj") != std::string::npos ||
+            k.find(".mlp.down_proj") != std::string::npos ||
             k.find(".linear_attn.in_proj_qkv") != std::string::npos) {
             has_llm = true;
         }
@@ -1367,7 +1373,8 @@ static inline LoraMeta inspect_lora_header(const std::string& path) {
                             break;
                         case detail::ParsedRole::HadaW1B:
                             has_loha = true;
-                            if (!sh.empty() && meta.rank == 0) meta.rank = (int)sh[0];
+                            if (sh.size() >= 2 && meta.rank == 0) meta.rank = (int)std::min(sh[0], sh[1]);
+                            else if (!sh.empty() && meta.rank == 0) meta.rank = (int)sh[0];
                             break;
                         case detail::ParsedRole::HadaW1A:
                         case detail::ParsedRole::HadaW2A:
@@ -1507,12 +1514,12 @@ static inline bool resolve_lora_in_dir(const std::string& dir, const std::string
     }
 
     // Strict single-component relative filename validation (no traversal, no slashes, no hidden/dot names)
-    if (raw_name.empty() || raw_name == "." || raw_name == ".." ||
+    if (raw_name.empty() || raw_name[0] == '.' || raw_name == "." || raw_name == ".." ||
         raw_name.find("..") != std::string::npos ||
         raw_name.find('/') != std::string::npos ||
         raw_name.find('\\') != std::string::npos ||
         raw_name.find(':') != std::string::npos) {
-        out_err = "Invalid LoRA name (path traversal or separators rejected)";
+        out_err = "Invalid LoRA name (path traversal, hidden dot-name, or separators rejected)";
         return false;
     }
 

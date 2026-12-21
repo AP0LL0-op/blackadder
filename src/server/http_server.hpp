@@ -1008,7 +1008,8 @@ static inline bool resolve_lora_name_in_dir(const fs::path& loras_root, const st
         elow.find("traversal") != std::string::npos || elow.find("symlink") != std::string::npos ||
         elow.find("invalid") != std::string::npos || elow.find("reject") != std::string::npos ||
         elow.find("forbidden") != std::string::npos || elow.find("extension") != std::string::npos ||
-        elow.find("non-lora") != std::string::npos) {
+        elow.find("non-lora") != std::string::npos || elow.find("not a valid") != std::string::npos ||
+        elow.find("not a peft") != std::string::npos || elow.find("not allowed") != std::string::npos) {
         out_forbidden = true;
     }
     return false;
