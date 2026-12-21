@@ -261,6 +261,16 @@ int main(int argc, char** argv) {
     int threads = std::min(8, std::max(1, (int)std::thread::hardware_concurrency()));
     float temp = 0.0f;
     bool has_cli_temp = false;
+    float top_p = 0.95f;
+    bool has_cli_top_p = false;
+    int top_k = 40;
+    bool has_cli_top_k = false;
+    float min_p = 0.05f;
+    bool has_cli_min_p = false;
+    float rep_pen = 1.0f;
+    bool has_cli_rep_pen = false;
+    float pres_pen = 0.0f;
+    bool has_cli_pres_pen = false;
     bool use_cache = true;
     bool default_think = false;
     bool has_cli_reasoning = false;
@@ -325,6 +335,11 @@ int main(int argc, char** argv) {
     if (bouncer_opt.ctx_size > 0 && ctx == 0) ctx = bouncer_opt.ctx_size;
     if (bouncer_opt.threads > 0) threads = bouncer_opt.threads;
     if (bouncer_opt.has_temp && !has_cli_temp) { temp = bouncer_opt.temp; has_cli_temp = true; }
+    if (bouncer_opt.has_top_p && !has_cli_top_p) { top_p = bouncer_opt.top_p; has_cli_top_p = true; }
+    if (bouncer_opt.has_top_k && !has_cli_top_k) { top_k = bouncer_opt.top_k; has_cli_top_k = true; }
+    if (bouncer_opt.has_min_p && !has_cli_min_p) { min_p = bouncer_opt.min_p; has_cli_min_p = true; }
+    if (bouncer_opt.has_repeat_penalty && !has_cli_rep_pen) { rep_pen = bouncer_opt.repeat_penalty; has_cli_rep_pen = true; }
+    if (bouncer_opt.has_presence_penalty && !has_cli_pres_pen) { pres_pen = bouncer_opt.presence_penalty; has_cli_pres_pen = true; }
     if (!bouncer_opt.models_dir.empty() && models_dir.empty()) models_dir = bouncer_opt.models_dir;
     if (!bouncer_opt.mmproj_path.empty() && mmproj_path.empty()) mmproj_path = bouncer_opt.mmproj_path;
     if (bouncer_opt.no_mmproj) mmproj_path.clear();
@@ -435,6 +450,16 @@ int main(int argc, char** argv) {
         scfg.api_key = api_key;
         scfg.has_default_temp = has_cli_temp;
         scfg.default_temp = temp;
+        scfg.has_default_top_p = has_cli_top_p;
+        scfg.default_top_p = top_p;
+        scfg.has_default_top_k = has_cli_top_k;
+        scfg.default_top_k = top_k;
+        scfg.has_default_min_p = has_cli_min_p;
+        scfg.default_min_p = min_p;
+        scfg.has_default_rep_pen = has_cli_rep_pen;
+        scfg.default_rep_pen = rep_pen;
+        scfg.has_default_pres_pen = has_cli_pres_pen;
+        scfg.default_pres_pen = pres_pen;
         scfg.has_default_think = has_cli_reasoning;
         scfg.default_think = default_think;
         scfg.initial_model_spec = spec;
@@ -459,7 +484,14 @@ int main(int argc, char** argv) {
 
     if (prompt.empty()) prompt = "Write a clean TypeScript class RingBuffer<T> with push and pop.";
     eng.reset();
-    eng.samp_temp = temp;
+    eng.samp_temp = std::max(0.0f, std::min(2.5f, temp));
+    if (has_cli_top_p) eng.samp_top_p = std::max(0.01f, std::min(1.0f, top_p));
+    else if (eng.model.cfg.default_top_p > 0.0f) eng.samp_top_p = std::max(0.01f, std::min(1.0f, eng.model.cfg.default_top_p));
+    if (has_cli_top_k) eng.samp_top_k = std::max(1, std::min(2048, top_k));
+    else if (eng.model.cfg.default_top_k > 0) eng.samp_top_k = std::max(1, std::min(2048, eng.model.cfg.default_top_k));
+    if (has_cli_min_p) eng.samp_min_p = std::max(0.0f, std::min(1.0f, min_p));
+    if (has_cli_rep_pen) eng.samp_rep_pen = std::max(1.0f, std::min(2.0f, rep_pen));
+    if (has_cli_pres_pen) eng.samp_pres_pen = std::max(0.0f, std::min(2.0f, pres_pen));
     std::string chat = format_chat(tok, eng.model.cfg, prompt);
     std::vector<int> ids = tok.encode(chat);
 

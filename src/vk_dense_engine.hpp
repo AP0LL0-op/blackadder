@@ -367,6 +367,11 @@ public:
     std::mt19937_64 rng{0x9e3779b97f4a7c15ULL};
     std::vector<int> recent_toks;
     std::vector<int> kv_tok_ids; // Exact token prefix currently resident in GPU KV + DeltaNet state!
+    // Host-RAM Recurrent State Checkpoint Ring (0 MiB persistent VRAM)
+    std::vector<RecurrentCheckpoint> ckpt_ring;
+    VkBuf b_ckpt_stg{};
+    uint64_t ckpt_clock = 0;
+    uint64_t kv_high_water = 0;
 
 
     // Cooperative cancellation flag for aborting long prefills cleanly between layers
@@ -376,8 +381,16 @@ public:
     int capture_layer_idx = -1;
     std::vector<float> captured_hidden;
 
+    void free_ckpt_resources() {
+        ckpt_ring.clear();
+        ckpt_clock = 0;
+        kv_high_water = 0;
+        if (dev) free_buf(b_ckpt_stg);
+    }
+
     // [v1.2-turbo] Idempotent cleanup hook for v1.2-turbo pipes; call from teardown_vulkan_engine() before destroying dev.
     void free_v12_turbo_resources() {
+        free_ckpt_resources();
         if (!dev) return;
         free_pipe(p_is8_q); free_pipe(p_is8_k); free_pipe(p_is8_v); free_pipe(p_is8_o);
         free_pipe(p_is8_g); free_pipe(p_is8_u); free_pipe(p_is8_d); free_pipe(p_is8_qkv); free_pipe(p_is8_z);

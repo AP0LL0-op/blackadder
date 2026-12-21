@@ -109,6 +109,7 @@
                     B, max_b, (int)all_gpu_batch_active, (int)skip_lm);
             std::exit(1);
         }
+        ckpt_ring_invalidate_diverged(ckpt_ring, pos0, tok_ids, B, kv_high_water);
         if (pos0 == 0) { kv_tok_ids.clear(); kv_vault.reset(); }
         for (int b = 0; b < B; ++b) {
             int tid = (tok_ids[b] >= 0 && tok_ids[b] < V) ? tok_ids[b] : 0;
@@ -1085,6 +1086,7 @@
         int H = C.hidden_size, I = C.intermediate_size, V = C.vocab_size;
         int NE = C.num_experts, TK = C.num_experts_per_tok, MI = C.moe_intermediate_size;
         int SI = C.shared_expert_intermediate_size;
+        ckpt_ring_invalidate_diverged(ckpt_ring, pos0, tok_ids, B, kv_high_water);
         if (pos0 == 0) { kv_tok_ids.clear(); kv_vault.reset(); }
         for (int b = 0; b < B; ++b) {
             bool is_img = (opt_img_embd && opt_embd_slot && opt_embd_slot[b] >= 0);

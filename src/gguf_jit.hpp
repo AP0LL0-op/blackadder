@@ -1104,6 +1104,60 @@ static bool open_ple_mmap_from_gguf(const GgufIndex& idx, JitPackedModel& out) {
     return true;
 }
 
+static inline uint64_t bucket_vram_budget(uint64_t vram_budget_bytes) {
+    if (vram_budget_bytes < (256ULL << 20)) return vram_budget_bytes;
+    const uint64_t step = (vram_budget_bytes >= (4ULL << 30)) ? (512ULL << 20) : (256ULL << 20);
+    return (vram_budget_bytes / step) * step;
+}
+
+static inline bool is_stale_oro_cache_sibling(const std::string& candidate_name,
+                                              const std::string& base_filename,
+                                              const std::string& mode_suffix,
+                                              const std::string& active_cache_name) {
+    if (candidate_name == active_cache_name) return false;
+    const std::string prefix = base_filename + ".orochi_s4.v1";
+    const std::string tail = mode_suffix + ".cache";
+    if (candidate_name.size() <= prefix.size() + 3u + tail.size()) return false;
+    if (candidate_name.compare(0, prefix.size(), prefix) != 0) return false;
+    size_t pos = prefix.size();
+    if (candidate_name[pos] != '0' && candidate_name[pos] != '1') return false;
+    ++pos;
+    if (candidate_name[pos] != '.') return false;
+    ++pos;
+    const size_t digits_start = pos;
+    while (pos < candidate_name.size() && candidate_name[pos] >= '0' && candidate_name[pos] <= '9') {
+        ++pos;
+    }
+    if (pos == digits_start || pos >= candidate_name.size() || candidate_name[pos] != 'M') return false;
+    ++pos;
+    return candidate_name.size() - pos == tail.size() &&
+           candidate_name.compare(pos, tail.size(), tail) == 0;
+}
+
+static inline size_t prune_stale_oro_cache_siblings(const std::string& cache_path,
+                                                    const std::string& base_filename,
+                                                    const std::string& mode_suffix) {
+    std::error_code ec;
+    const std::filesystem::path active_path(cache_path);
+    const std::filesystem::path dir = active_path.parent_path().empty() ? std::filesystem::path(".") : active_path.parent_path();
+    const std::string active_name = active_path.filename().string();
+    size_t pruned = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        std::error_code fec;
+        if (!entry.is_regular_file(fec) || fec) continue;
+        const std::string name = entry.path().filename().string();
+        if (!is_stale_oro_cache_sibling(name, base_filename, mode_suffix, active_name)) continue;
+        std::error_code rec;
+        if (std::filesystem::remove(entry.path(), rec) && !rec) {
+            printf("[OROCHI CACHE PRUNED] Removed stale sibling %s\n", name.c_str());
+            fflush(stdout);
+            ++pruned;
+        }
+    }
+    return pruned;
+}
+
 static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
                           int n_threads, bool use_cache, JitPackedModel& out,
                           uint64_t max_slab_bytes = 3850ULL * 1024 * 1024,
@@ -1114,6 +1168,18 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     if (!open_gguf_index(spec, false, idx)) return false;
     if (!build_config_from_gguf(idx, out.cfg)) return false;
     out.raw_model_bytes = idx.total_file_bytes;
+
+    // Deterministic VRAM cache bucketing (512 MiB >= 4 GiB, else 256 MiB)
+    {
+        const uint64_t orig_budget = vram_budget_bytes;
+        vram_budget_bytes = bucket_vram_budget(vram_budget_bytes);
+        if (vram_budget_bytes != orig_budget) {
+            printf("[OROCHI CACHE BUCKET] Snapped VRAM budget %.2f GiB -> %.2f GiB (%llu MiB boundary)\n",
+                   (double)orig_budget / 1073741824.0, (double)vram_budget_bytes / 1073741824.0,
+                   (unsigned long long)((orig_budget >= (4ULL << 30)) ? 512ULL : 256ULL));
+            fflush(stdout);
+        }
+    }
 
     // [v1.2-turbo] S8 backbone promotion mode for qwen4exp (C.has_hc): backbone (default) | selective | hc | 0
     // Optional diagnostic bitmask override: OROCHI_S8_MASK=<hex>
@@ -2609,7 +2675,11 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
            (double)curc / 1073741824.0, out.jit_compress_sec);
     fflush(stdout);
 
-    if (use_cache) try_save_oro_cache(cache_path, vram_budget_bytes, out);
+    const std::string cache_mode_sfx = s8_cache_sfx + mtp_cache_sfx + nh_cache_sfx + lora_sfx;
+    if (use_cache && try_save_oro_cache(cache_path, vram_budget_bytes, out)) {
+        const std::string base_fn = std::filesystem::path(idx.files[0]).filename().string();
+        prune_stale_oro_cache_siblings(cache_path, base_fn, cache_mode_sfx);
+    }
     return true;
 }
 

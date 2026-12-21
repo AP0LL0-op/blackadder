@@ -930,4 +930,122 @@ public:
     }
 };
 
+// Host-RAM Recurrent State Checkpoint Ring (0 MiB persistent VRAM)
+struct RecurrentCheckpoint {
+    std::vector<int> tok_ids;
+    std::vector<uint8_t> state_bytes;
+    std::vector<uint8_t> conv_bytes;
+    std::vector<uint8_t> ple_conv_bytes;
+    std::vector<uint8_t> qsa_acc_bytes;
+    std::vector<uint8_t> qsa_tail_pool_bytes;
+    uint32_t qsa_valid_pools = 0;
+    uint32_t qsa_n_full_alloc = 0;
+    uint32_t qsa_max_pools = 0;
+    uint32_t qsa_d2 = 0;
+    bool pinned = false;
+    uint64_t last_used = 0;
+};
+
+static constexpr size_t MAX_CKPT_SLOTS = 6u;
+
+static inline bool ckpt_ring_insert(std::vector<RecurrentCheckpoint>& ring,
+                                    RecurrentCheckpoint&& ck,
+                                    uint64_t& clock,
+                                    size_t max_slots = MAX_CKPT_SLOTS) {
+    if (ck.tok_ids.empty() || max_slots == 0u) return false;
+    const size_t nbytes = ck.tok_ids.size() * sizeof(int);
+    for (auto& e : ring) {
+        if (e.tok_ids.size() == ck.tok_ids.size() &&
+            std::memcmp(e.tok_ids.data(), ck.tok_ids.data(), nbytes) == 0) {
+            e.last_used = ++clock;
+            if (ck.pinned) e.pinned = true;
+            return false;
+        }
+    }
+    if (ring.empty() && ck.tok_ids.size() >= 2048u) ck.pinned = true;
+    while (ring.size() >= max_slots) {
+        size_t victim = ring.size();
+        uint64_t best_lru = UINT64_MAX;
+        // Prefer evicting the oldest unpinned entry
+        for (size_t i = 0; i < ring.size(); ++i) {
+            if (!ring[i].pinned && ring[i].last_used < best_lru) {
+                best_lru = ring[i].last_used;
+                victim = i;
+            }
+        }
+        // Fallback if all slots are pinned: protect slot 0 when >= 2048 tokens
+        if (victim == ring.size()) {
+            const size_t start_i = (ring.size() > 1u && ring[0].pinned && ring[0].tok_ids.size() >= 2048u) ? 1u : 0u;
+            for (size_t i = start_i; i < ring.size(); ++i) {
+                if (ring[i].last_used < best_lru) {
+                    best_lru = ring[i].last_used;
+                    victim = i;
+                }
+            }
+        }
+        if (victim >= ring.size()) break;
+        ring.erase(ring.begin() + (std::ptrdiff_t)victim);
+    }
+    ck.last_used = ++clock;
+    ring.push_back(std::move(ck));
+    return true;
+}
+
+static inline int ckpt_ring_find_deepest(const std::vector<RecurrentCheckpoint>& ring,
+                                         const std::vector<int>& new_ids,
+                                         bool has_swa,
+                                         uint32_t swa_window,
+                                         uint32_t swa_slots,
+                                         uint64_t kv_high_water) {
+    if (ring.empty() || new_ids.size() <= 1u) return -1;
+    int best_idx = -1;
+    size_t best_len = 0u;
+    for (size_t i = 0; i < ring.size(); ++i) {
+        const auto& c = ring[i];
+        const size_t clen = c.tok_ids.size();
+        if (clen == 0u || clen >= new_ids.size() || clen <= best_len) continue;
+        if (has_swa) {
+            if (swa_slots == 0u) continue;
+            if (kv_high_water > (uint64_t)swa_slots) {
+                if ((uint64_t)swa_slots <= (uint64_t)swa_window) continue;
+                if ((kv_high_water - (uint64_t)clen) > ((uint64_t)swa_slots - (uint64_t)swa_window)) continue;
+            }
+        }
+        if (std::memcmp(c.tok_ids.data(), new_ids.data(), clen * sizeof(int)) == 0) {
+            best_len = clen;
+            best_idx = (int)i;
+        }
+    }
+    return best_idx;
+}
+
+static inline void ckpt_ring_invalidate_diverged(std::vector<RecurrentCheckpoint>& ring,
+                                                 int pos0,
+                                                 const int* tok_ids,
+                                                 int B,
+                                                 uint64_t& kv_high_water) {
+    if (B <= 0 || !tok_ids) return;
+    const uint64_t write_end = (uint64_t)std::max(0, pos0) + (uint64_t)B;
+    if (pos0 >= 0) {
+        size_t w = 0u;
+        for (size_t i = 0u; i < ring.size(); ++i) {
+            const auto& c = ring[i];
+            bool diverged = false;
+            if ((size_t)pos0 < c.tok_ids.size()) {
+                const size_t overlap = std::min<size_t>((size_t)B, c.tok_ids.size() - (size_t)pos0);
+                if (std::memcmp(c.tok_ids.data() + pos0, tok_ids, overlap * sizeof(int)) != 0) {
+                    diverged = true;
+                }
+            }
+            if (!diverged) {
+                if (w != i) ring[w] = std::move(ring[i]);
+                ++w;
+            }
+        }
+        ring.resize(w);
+    }
+    if (ring.empty() && pos0 == 0) kv_high_water = write_end;
+    else if (write_end > kv_high_water) kv_high_water = write_end;
+}
+
 } // namespace orochi

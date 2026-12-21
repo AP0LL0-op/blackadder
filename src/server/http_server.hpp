@@ -81,6 +81,16 @@ struct HttpServerConfig {
     std::string api_key;
     bool has_default_temp = false;
     float default_temp = 0.0f;
+    bool has_default_top_p = false;
+    float default_top_p = 0.95f;
+    bool has_default_top_k = false;
+    int default_top_k = 40;
+    bool has_default_min_p = false;
+    float default_min_p = 0.05f;
+    bool has_default_rep_pen = false;
+    float default_rep_pen = 1.0f;
+    bool has_default_pres_pen = false;
+    float default_pres_pen = 0.0f;
     bool has_default_think = false;
     bool default_think = false;
     std::string display_name;
@@ -98,6 +108,54 @@ struct HttpServerConfig {
     bool no_mtp = false;                 // [v1.2-mtp]
     std::string dit_path, vae_path, te_path; // [v2.0-image]
 };
+
+struct SamplerInputs {
+    bool has_req_temp = false;     double req_temp = 0.0;
+    bool has_req_top_p = false;    double req_top_p = 0.0;
+    bool has_req_top_k = false;    int    req_top_k = 0;
+    bool has_req_min_p = false;    double req_min_p = 0.0;
+    bool has_req_rep_pen = false;  double req_rep_pen = 1.0;
+    bool has_req_pres_pen = false; double req_pres_pen = 0.0;
+};
+
+struct ResolvedSampler {
+    float temp = 0.6f;
+    float top_p = 0.95f;
+    int   top_k = 40;
+    float min_p = 0.05f;
+    float rep_pen = 1.0f;
+    float pres_pen = 0.0f;
+};
+
+// Fallback order: per-request JSON -> CLI server flag (HttpServerConfig) -> GGUF model.cfg.default_* -> sane defaults.
+static inline ResolvedSampler resolve_sampler_params(const SamplerInputs& in,
+                                                     const HttpServerConfig& cfg,
+                                                     const ModelConfig& mcfg) {
+    ResolvedSampler out;
+    const double t = in.has_req_temp ? in.req_temp
+                   : (cfg.has_default_temp ? (double)cfg.default_temp
+                   : (mcfg.default_temp > 0.0f ? (double)mcfg.default_temp : 0.6));
+    const double tp = in.has_req_top_p ? in.req_top_p
+                    : (cfg.has_default_top_p ? (double)cfg.default_top_p
+                    : (mcfg.default_top_p > 0.0f ? (double)mcfg.default_top_p : 0.95));
+    const int tk = in.has_req_top_k ? in.req_top_k
+                 : (cfg.has_default_top_k ? cfg.default_top_k
+                 : (mcfg.default_top_k > 0 ? mcfg.default_top_k : 40));
+    const double mp = in.has_req_min_p ? in.req_min_p
+                    : (cfg.has_default_min_p ? (double)cfg.default_min_p : 0.05);
+    const double rp = in.has_req_rep_pen ? in.req_rep_pen
+                    : (cfg.has_default_rep_pen ? (double)cfg.default_rep_pen : 1.0);
+    const double pp = in.has_req_pres_pen ? in.req_pres_pen
+                    : (cfg.has_default_pres_pen ? (double)cfg.default_pres_pen : 0.0);
+
+    out.temp     = (float)std::max(0.0, std::min(2.5, t));
+    out.top_p    = (float)std::max(0.01, std::min(1.0, tp));
+    out.top_k    = std::max(1, std::min(2048, tk));
+    out.min_p    = (float)std::max(0.0, std::min(1.0, mp));
+    out.rep_pen  = (float)std::max(1.0, std::min(2.0, rp));
+    out.pres_pen = (float)std::max(0.0, std::min(2.0, pp));
+    return out;
+}
 
 static const char* http_reason(int code) {
     switch (code) {
@@ -2233,9 +2291,12 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             hs.loras_enabled = !loras_root.empty();
             hs.image_gen_enabled = image_gen_enabled;
             hs.image_arch = image_arch_label;
-            hs.default_temp = eng_ptr->model.cfg.default_temp > 0.0f ? eng_ptr->model.cfg.default_temp : 0.6f;
-            hs.default_top_p = eng_ptr->model.cfg.default_top_p > 0.0f ? eng_ptr->model.cfg.default_top_p : 0.95f;
-            hs.default_top_k = eng_ptr->model.cfg.default_top_k > 0 ? eng_ptr->model.cfg.default_top_k : 20;
+            hs.default_temp = cfg.has_default_temp ? cfg.default_temp
+                            : (eng_ptr->model.cfg.default_temp > 0.0f ? eng_ptr->model.cfg.default_temp : 0.6f);
+            hs.default_top_p = cfg.has_default_top_p ? cfg.default_top_p
+                             : (eng_ptr->model.cfg.default_top_p > 0.0f ? eng_ptr->model.cfg.default_top_p : 0.95f);
+            hs.default_top_k = cfg.has_default_top_k ? cfg.default_top_k
+                             : (eng_ptr->model.cfg.default_top_k > 0 ? eng_ptr->model.cfg.default_top_k : 40);
             const char* sm = "off";
             read_spec_stats(*eng_ptr, hs.spec_enabled, sm, hs.spec_acc, hs.spec_draft);
             hs.spec_mode = sm;
@@ -3083,10 +3144,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             parse_reasoning_params(body_str, think, rs);
             int max_tok_req = 0;
             bool has_max_tok = parse_json_int_field(body_str, "max_tokens", max_tok_req);
-            double temp_req = 0.0;
-            bool has_temp = parse_json_double_field(body_str, "temperature", temp_req);
-            double top_p_req = 0.0;
-            bool has_top_p = parse_json_double_field(body_str, "top_p", top_p_req);
+            SamplerInputs bg_si;
+            bg_si.has_req_temp = parse_json_double_field(body_str, "temperature", bg_si.req_temp);
+            bg_si.has_req_top_p = parse_json_double_field(body_str, "top_p", bg_si.req_top_p);
+            bg_si.has_req_top_k = parse_json_int_field(body_str, "top_k", bg_si.req_top_k);
+            bg_si.has_req_min_p = parse_json_double_field(body_str, "min_p", bg_si.req_min_p);
+            bg_si.has_req_rep_pen = parse_json_double_field(body_str, "repeat_penalty", bg_si.req_rep_pen);
+            bg_si.has_req_pres_pen = parse_json_double_field(body_str, "presence_penalty", bg_si.req_pres_pen);
 
             uint64_t jid = next_job_id++;
             {
@@ -3102,7 +3166,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 bg.cancel_req.store(false);
             }
 
-            bg_worker = std::thread([&, msgs, req_images, max_tok_req, has_max_tok, temp_req, has_temp, top_p_req, has_top_p, think, rs, jid]() {
+            bg_worker = std::thread([&, msgs, req_images, max_tok_req, has_max_tok, bg_si, think, rs, jid]() {
                 (void)jid;
                 std::lock_guard<std::mutex> glk(gpu_mu);
                 if (!eng_ptr || !tok_ptr) {
@@ -3114,11 +3178,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 auto t_all = std::chrono::steady_clock::now();
 
                 int max_tok = has_max_tok ? std::max(1, std::min(eng.max_ctx, max_tok_req)) : eng.max_ctx;
-                double def_t = (think && eng.model.cfg.default_temp > 0.0f) ? (double)eng.model.cfg.default_temp : 0.6;
-                double temp = has_temp ? std::max(0.0, std::min(2.5, temp_req)) : def_t;
-                double def_tp = eng.model.cfg.default_top_p > 0.0f ? (double)eng.model.cfg.default_top_p : 0.95;
-                eng.samp_temp = (float)temp;
-                eng.samp_top_p = (float)(has_top_p ? std::max(0.01, std::min(1.0, top_p_req)) : def_tp);
+                ResolvedSampler rsamp = resolve_sampler_params(bg_si, cfg, eng.model.cfg);
+                eng.samp_temp     = rsamp.temp;
+                eng.samp_top_p    = rsamp.top_p;
+                eng.samp_top_k    = rsamp.top_k;
+                eng.samp_min_p    = rsamp.min_p;
+                eng.samp_rep_pen  = rsamp.rep_pen;
+                eng.samp_pres_pen = rsamp.pres_pen;
 
                 const bool saved_mtp_bg = eng.mtp_active; // [v2.0-vision]
                 struct BgMtpGuard { bool& f; bool v; ~BgMtpGuard() { f = v; } } bg_mtp_guard{eng.mtp_active, saved_mtp_bg};
@@ -3155,7 +3221,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     if (drop > 0 && drop < (int)ids.size()) ids.erase(ids.begin(), ids.begin() + drop);
                 }
                 size_t pf_start = has_mm ? 0 : eng.match_prefix(ids);
-                if (pf_start == 0) eng.reset();
+                if (pf_start == 0) eng.reset(/*keep_checkpoints=*/!has_mm);
                 else printf("[OROCHI PREFIX CACHE HIT] Reused %zu/%zu cached KV+DeltaNet tokens (0s re-prefill!)\n", pf_start, ids.size());
                 fflush(stdout);
                 update_bg_engine_telemetry(eng);
@@ -3261,11 +3327,12 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 }
                 if (do_probe && !bg.cancel_req.load()) eng.maybe_recycle_from_probe();
                 if (bg.cancel_req.load()) {
-                    eng.reset();
+                    eng.reset(/*keep_checkpoints=*/!has_mm);
                     clear_prompt_cache();
                     std::lock_guard<std::mutex> lk(bg.state_mu);
                     bg.phase = "stopped"; return;
                 }
+                if (!has_mm) eng.save_recurrent_checkpoint(/*pinned=*/(pf_start == 0 && ids.size() >= 2048));
                 int nxt = 0;
                 if (eng.dual_brain_active && eng.spec_k > 0 && !eng.kv_vault.active) {
                     int last_id = ids.back();
@@ -3423,9 +3490,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             bool is_raw_mode = is_oai_comp;
             std::vector<std::string> stop_seqs;
             int max_tok_req = 0; bool has_max_tok = false;
-            double temp_req = cfg.has_default_temp ? (double)cfg.default_temp : 0.2;
-            bool has_temp = cfg.has_default_temp;
-            double top_p_req = 0.95; bool has_top_p = false;
+            SamplerInputs samp_in;
             bool think = cfg.has_default_think ? cfg.default_think : false;
             int rs = -1;
             bool stream = (is_oll_chat || is_oll_gen); // Ollama defaults stream=true; OpenAI defaults stream=false
@@ -3441,8 +3506,12 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             parse_json_string_array_field(body, "stop", stop_seqs);
             if (parse_json_int_field(body, "max_completion_tokens", max_tok_req)) has_max_tok = true;
             else if (parse_json_int_field(body, "max_tokens", max_tok_req)) has_max_tok = true;
-            { double tv = 0.0; if (parse_json_double_field(body, "temperature", tv)) { temp_req = tv; has_temp = true; } }
-            { double tpv = 0.0; if (parse_json_double_field(body, "top_p", tpv)) { top_p_req = tpv; has_top_p = true; } }
+            samp_in.has_req_temp     = parse_json_double_field(body, "temperature",      samp_in.req_temp);
+            samp_in.has_req_top_p    = parse_json_double_field(body, "top_p",            samp_in.req_top_p);
+            samp_in.has_req_top_k    = parse_json_int_field   (body, "top_k",            samp_in.req_top_k);
+            samp_in.has_req_min_p    = parse_json_double_field(body, "min_p",            samp_in.req_min_p);
+            samp_in.has_req_rep_pen  = parse_json_double_field(body, "repeat_penalty",   samp_in.req_rep_pen);
+            samp_in.has_req_pres_pen = parse_json_double_field(body, "presence_penalty", samp_in.req_pres_pen);
             parse_reasoning_params(body, think, rs);
             {
                 size_t dummy_vp = 0;
@@ -3455,12 +3524,16 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 }
             }
 
-            // Ollama nested "options": { temperature, top_p, num_predict, stop }
+            // Ollama nested "options": { temperature, top_p, top_k, min_p, repeat_penalty, presence_penalty, num_predict, stop }
             if (is_oll_chat || is_oll_gen) {
                 std::string opts_raw;
                 if (parse_json_raw_field(body, "options", opts_raw) && !opts_raw.empty() && opts_raw[0] == '{') {
-                    double tv = 0.0; if (parse_json_double_field(opts_raw, "temperature", tv)) { temp_req = tv; has_temp = true; }
-                    double tpv = 0.0; if (parse_json_double_field(opts_raw, "top_p", tpv)) { top_p_req = tpv; has_top_p = true; }
+                    { double v = 0.0; if (parse_json_double_field(opts_raw, "temperature", v))      { samp_in.req_temp = v;     samp_in.has_req_temp = true; } }
+                    { double v = 0.0; if (parse_json_double_field(opts_raw, "top_p", v))            { samp_in.req_top_p = v;    samp_in.has_req_top_p = true; } }
+                    { int    v = 0;   if (parse_json_int_field   (opts_raw, "top_k", v))            { samp_in.req_top_k = v;    samp_in.has_req_top_k = true; } }
+                    { double v = 0.0; if (parse_json_double_field(opts_raw, "min_p", v))            { samp_in.req_min_p = v;    samp_in.has_req_min_p = true; } }
+                    { double v = 1.0; if (parse_json_double_field(opts_raw, "repeat_penalty", v))   { samp_in.req_rep_pen = v;  samp_in.has_req_rep_pen = true; } }
+                    { double v = 0.0; if (parse_json_double_field(opts_raw, "presence_penalty", v)) { samp_in.req_pres_pen = v; samp_in.has_req_pres_pen = true; } }
                     int np = 0; if (parse_json_int_field(opts_raw, "num_predict", np) && np > 0) { max_tok_req = np; has_max_tok = true; }
                     std::vector<std::string> ostops;
                     if (parse_json_string_array_field(opts_raw, "stop", ostops) && !ostops.empty()) stop_seqs = std::move(ostops);
@@ -3521,9 +3594,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             const BpeTokenizer& tok = *tok_ptr;
 
             int max_tok = has_max_tok ? std::max(1, std::min(eng.max_ctx, max_tok_req)) : eng.max_ctx;
-            double def_tp = eng.model.cfg.default_top_p > 0.0f ? (double)eng.model.cfg.default_top_p : 0.95;
-            eng.samp_temp = (float)(has_temp ? std::max(0.0, std::min(2.5, temp_req)) : 0.2);
-            eng.samp_top_p = (float)(has_top_p ? std::max(0.01, std::min(1.0, top_p_req)) : def_tp);
+            ResolvedSampler rsamp = resolve_sampler_params(samp_in, cfg, eng.model.cfg);
+            eng.samp_temp     = rsamp.temp;
+            eng.samp_top_p    = rsamp.top_p;
+            eng.samp_top_k    = rsamp.top_k;
+            eng.samp_min_p    = rsamp.min_p;
+            eng.samp_rep_pen  = rsamp.rep_pen;
+            eng.samp_pres_pen = rsamp.pres_pen;
 
             const bool is_muse_model = is_muse_template(tok);
             const bool tools_active = !is_raw_mode && !parsed_tools.empty() && parsed_tool_choice.mode != ToolChoiceMode::None;
@@ -3570,9 +3647,27 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (drop > 0 && drop < (int)ids.size()) ids.erase(ids.begin(), ids.begin() + drop);
             }
             size_t pf_start = has_mm_oai ? 0 : eng.match_prefix(ids);
-            if (pf_start == 0) eng.reset();
+            if (pf_start == 0) eng.reset(/*keep_checkpoints=*/!has_mm_oai);
             else printf("[OROCHI PREFIX CACHE HIT] Reused %zu/%zu cached KV+DeltaNet tokens (0s re-prefill!)\n", pf_start, ids.size());
             fflush(stdout);
+
+            size_t sys_ckpt_pos = 0;
+            if (!has_mm_oai && pf_start == 0 && ids.size() >= 4096 &&
+                (eng.model.cfg.has_deltanet || eng.model.cfg.has_mamba2)) {
+                std::string sys_txt;
+                if (uses_rich_tools && rich_msgs.size() >= 2) {
+                    sys_txt = format_chat_msgs_ex(tok, eng.model.cfg, {rich_msgs[0]}, parsed_tools, parsed_tool_choice, think, rs);
+                } else if (!uses_rich_tools && msgs.size() >= 2) {
+                    sys_txt = format_chat_msgs(tok, eng.model.cfg, {msgs[0]}, think, rs);
+                }
+                if (!sys_txt.empty()) {
+                    std::vector<int> sys_ids = tok.encode(sys_txt);
+                    size_t lcp = 0;
+                    const size_t lim = std::min(sys_ids.size(), ids.size());
+                    while (lcp < lim && sys_ids[lcp] == ids[lcp]) ++lcp;
+                    if (lcp >= 2048 && lcp + 64 < ids.size()) sys_ckpt_pos = lcp;
+                }
+            }
 
             auto prefill_prompt = [&](oro_sock_t sock, const std::vector<int>& tok_ids, size_t start_pos, bool& cancelled) {
                 cancelled = false;
@@ -3590,9 +3685,10 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                                                           &mm_plan_oai.embd_slot[i], &mm_plan_oai.mrope[i], bs, (int)i, true);
                         i += (size_t)bs;
                     }
-                    if (cancelled) { eng.reset(); clear_prompt_cache(); }
+                    if (cancelled) { eng.reset(/*keep_checkpoints=*/false); clear_prompt_cache(); }
                     return;
                 }
+                bool sys_ckpt_saved = (sys_ckpt_pos == 0 || sys_ckpt_pos <= start_pos);
                 size_t pf_new = (tok_ids.size() > start_pos + 1) ? (tok_ids.size() - 1 - start_pos) : 0;
                 bool do_probe = (eng.dual_brain_active && !eng.gpu_s2_active && !eng.pcie_cold_active && pf_new >= 64 && (!eng.prompt_recycled_once || start_pos == 0));
                 int p_target = (pf_new >= 256) ? 24 : 12;
@@ -3611,10 +3707,15 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
                             i++;
                         } else {
-                            int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), batch_end - i);
+                            size_t cap_end = (!sys_ckpt_saved && i < sys_ckpt_pos && sys_ckpt_pos < batch_end) ? sys_ckpt_pos : batch_end;
+                            int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), cap_end - i);
                             if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                             else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
                             i += (size_t)bs;
+                        }
+                        if (!sys_ckpt_saved && i == sys_ckpt_pos) {
+                            eng.save_recurrent_checkpoint(/*pinned=*/true);
+                            sys_ckpt_saved = true;
                         }
                     }
                     if (!cancelled && i < pf_end) {
@@ -3628,10 +3729,15 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         } else {
                             while (i < pf_end) {
                                 if (oro_client_disconnected(sock)) { cancelled = true; break; }
-                                int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), pf_end - i);
+                                size_t cap_end = (!sys_ckpt_saved && i < sys_ckpt_pos && sys_ckpt_pos < pf_end) ? sys_ckpt_pos : pf_end;
+                                int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), cap_end - i);
                                 if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                                 else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
                                 i += (size_t)bs;
+                                if (!sys_ckpt_saved && i == sys_ckpt_pos) {
+                                    eng.save_recurrent_checkpoint(/*pinned=*/true);
+                                    sys_ckpt_saved = true;
+                                }
                             }
                         }
                     }
@@ -3641,16 +3747,21 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         if (do_probe && (i % p_stride == 0) && eng.prompt_hm_toks < p_target) {
                             eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
                         } else { eng.step(tok_ids[i], (int)i, true); }
+                        if (!sys_ckpt_saved && i + 1 == sys_ckpt_pos) {
+                            eng.save_recurrent_checkpoint(/*pinned=*/true);
+                            sys_ckpt_saved = true;
+                        }
                     }
                 }
                 if (cancelled) {
                     printf("[OROCHI CANCEL] Client disconnected mid-prefill — releasing GPU cleanly!\n");
                     fflush(stdout);
-                    eng.reset();
+                    eng.reset(/*keep_checkpoints=*/true);
                     clear_prompt_cache();
                     return;
                 }
                 if (do_probe) eng.maybe_recycle_from_probe();
+                eng.save_recurrent_checkpoint(/*pinned=*/(start_pos == 0 && tok_ids.size() >= 2048));
             };
 
             const std::string created_at = iso_now_utc();

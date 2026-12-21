@@ -122,9 +122,13 @@ test_mamba2_nemotron: $(BUILD)/embedded_spv.hpp tests/test_mamba2_nemotron.cpp |
 	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_mamba2_nemotron.cpp -o $(BUILD)/test_mamba2_nemotron $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/test_mamba2_nemotron
 
-test_all: test_agent_tools test_nemotron_chat test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron
+test_v231_ckpt_cache: $(BUILD)/embedded_spv.hpp tests/test_v231_ckpt_cache.cpp src/gguf_jit.hpp src/engine/kv_vault.hpp src/server/http_server.hpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_v231_ckpt_cache.cpp -o $(BUILD)/test_v231_ckpt_cache $(LDFLAGS)
+	./$(BUILD)/test_v231_ckpt_cache
+
+test_all: test_agent_tools test_nemotron_chat test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_nemotron_chat test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_all clean
+.PHONY: all windows verify test_agent_tools test_nemotron_chat test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_all clean

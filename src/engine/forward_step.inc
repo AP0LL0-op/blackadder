@@ -1,4 +1,183 @@
 // forward_step.inc — Single-token autoregressive decode step and SWA-safe LCP KV prefix matching
+    void ensure_ckpt_staging(VkDeviceSize need_bytes) {
+        if (b_ckpt_stg.buf && b_ckpt_stg.size >= need_bytes) return;
+        free_buf(b_ckpt_stg);
+        b_ckpt_stg = make_host_cached_buf(need_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
+
+    bool save_recurrent_checkpoint(bool pinned = false) {
+        const auto& C = model.cfg;
+        if ((!C.has_deltanet && !C.has_mamba2) || kv_tok_ids.empty() || !dev || kv_vault.active) return false;
+        if (!b_state.buf || !b_conv.buf) return false;
+        // Skip duplicate before GPU copy
+        const size_t nbytes_ids = kv_tok_ids.size() * sizeof(int);
+        for (auto& e : ckpt_ring) {
+            if (e.tok_ids.size() == kv_tok_ids.size() &&
+                std::memcmp(e.tok_ids.data(), kv_tok_ids.data(), nbytes_ids) == 0) {
+                e.last_used = ++ckpt_clock;
+                if (pinned) e.pinned = true;
+                return false;
+            }
+        }
+        RecurrentCheckpoint ck;
+        ck.tok_ids = kv_tok_ids;
+        ck.pinned = pinned;
+
+        const bool has_ple_buf = C.has_ple && b_ple_conv.buf != VK_NULL_HANDLE && b_ple_conv.size > 0;
+        const bool has_qsa_buf = C.has_sparse_indexer && C.indexer_compress_ratio > 0 &&
+                                 b_idx_pool_acc.buf != VK_NULL_HANDLE && b_idx_pool_acc.size > 0;
+        uint32_t kpool = has_qsa_buf ? (uint32_t)std::max(1, C.indexer_compress_ratio) : 1u;
+        uint32_t idim = has_qsa_buf ? (uint32_t)std::max(2, C.indexer_key_length) : 2u;
+        uint32_t d2 = idim >> 1u;
+        uint32_t n_full_alloc = has_qsa_buf ? (uint32_t)(b_idx_pool_acc.size / ((uint64_t)idim * 4ULL)) : 0u;
+        uint32_t valid_pools = has_qsa_buf ? (uint32_t)(kv_tok_ids.size() / kpool) : 0u;
+        bool has_tail_pool = has_qsa_buf && b_idx_pool_k.buf != VK_NULL_HANDLE && idx_max_pools > 0 &&
+                             n_full_alloc > 0u && valid_pools < (uint32_t)idx_max_pools &&
+                             (kv_tok_ids.size() % kpool) != 0u;
+
+        const VkDeviceSize off_state = 0;
+        const VkDeviceSize off_conv  = off_state + b_state.size;
+        const VkDeviceSize off_ple   = off_conv + b_conv.size;
+        const VkDeviceSize sz_ple    = has_ple_buf ? b_ple_conv.size : 0ULL;
+        const VkDeviceSize off_qacc  = off_ple + sz_ple;
+        const VkDeviceSize sz_qacc   = has_qsa_buf ? b_idx_pool_acc.size : 0ULL;
+        const VkDeviceSize off_qtail = off_qacc + sz_qacc;
+        const VkDeviceSize pool_row_bytes = (VkDeviceSize)d2 * 4ULL;
+        const VkDeviceSize sz_qtail  = has_tail_pool ? ((VkDeviceSize)n_full_alloc * pool_row_bytes) : 0ULL;
+        const VkDeviceSize total_sz  = off_qtail + sz_qtail;
+
+        ensure_ckpt_staging(total_sz);
+        begin_cmd();
+        VkBufferCopy c_st{0, off_state, b_state.size};
+        VkBufferCopy c_cv{0, off_conv,  b_conv.size};
+        vkCmdCopyBuffer(cmd, b_state.buf, b_ckpt_stg.buf, 1, &c_st);
+        vkCmdCopyBuffer(cmd, b_conv.buf,  b_ckpt_stg.buf, 1, &c_cv);
+        if (has_ple_buf) {
+            VkBufferCopy c_pl{0, off_ple, sz_ple};
+            vkCmdCopyBuffer(cmd, b_ple_conv.buf, b_ckpt_stg.buf, 1, &c_pl);
+        }
+        if (has_qsa_buf) {
+            VkBufferCopy c_qa{0, off_qacc, sz_qacc};
+            vkCmdCopyBuffer(cmd, b_idx_pool_acc.buf, b_ckpt_stg.buf, 1, &c_qa);
+        }
+        if (has_tail_pool) {
+            for (uint32_t fi = 0; fi < n_full_alloc; ++fi) {
+                VkDeviceSize src_off = ((VkDeviceSize)fi * (VkDeviceSize)idx_max_pools + (VkDeviceSize)valid_pools) * pool_row_bytes;
+                if (src_off + pool_row_bytes <= b_idx_pool_k.size) {
+                    VkBufferCopy c_qt{src_off, off_qtail + (VkDeviceSize)fi * pool_row_bytes, pool_row_bytes};
+                    vkCmdCopyBuffer(cmd, b_idx_pool_k.buf, b_ckpt_stg.buf, 1, &c_qt);
+                }
+            }
+        }
+        submit_and_wait();
+
+        const uint8_t* mp = (const uint8_t*)b_ckpt_stg.mapped;
+        ck.state_bytes.assign(mp + off_state, mp + off_state + b_state.size);
+        ck.conv_bytes.assign(mp + off_conv, mp + off_conv + b_conv.size);
+        if (has_ple_buf) ck.ple_conv_bytes.assign(mp + off_ple, mp + off_ple + sz_ple);
+        if (has_qsa_buf) {
+            ck.qsa_acc_bytes.assign(mp + off_qacc, mp + off_qacc + sz_qacc);
+            ck.qsa_valid_pools = valid_pools;
+            ck.qsa_n_full_alloc = n_full_alloc;
+            ck.qsa_max_pools = (uint32_t)idx_max_pools;
+            ck.qsa_d2 = d2;
+            if (has_tail_pool) {
+                ck.qsa_tail_pool_bytes.assign(mp + off_qtail, mp + off_qtail + sz_qtail);
+            }
+        }
+        kv_high_water = std::max<uint64_t>(kv_high_water, (uint64_t)kv_tok_ids.size());
+        return ckpt_ring_insert(ckpt_ring, std::move(ck), ckpt_clock, MAX_CKPT_SLOTS);
+    }
+
+    size_t try_restore_recurrent_checkpoint(const std::vector<int>& new_ids) {
+        const auto& C = model.cfg;
+        if (ckpt_ring.empty() || !dev || kv_vault.active) return 0u;
+        bool has_swa = false;
+        uint32_t swa_slots = 0u;
+        if (C.sliding_window > 0) {
+            for (int li = 0; li < C.num_hidden_layers && li < (int)kv_layer_max_slots.size(); ++li) {
+                if (C.has_kv_cache_layer(li) && C.is_sliding_layer(li)) {
+                    has_swa = true;
+                    swa_slots = (swa_slots == 0u)
+                        ? kv_layer_max_slots[(size_t)li]
+                        : std::min(swa_slots, kv_layer_max_slots[(size_t)li]);
+                }
+            }
+        }
+        const int idx = ckpt_ring_find_deepest(ckpt_ring, new_ids, has_swa, (uint32_t)std::max(0, C.sliding_window), swa_slots, kv_high_water);
+        if (idx < 0) return 0u;
+        auto& ck = ckpt_ring[(size_t)idx];
+        if (ck.state_bytes.size() != b_state.size || ck.conv_bytes.size() != b_conv.size) return 0u;
+        const bool has_ple = !ck.ple_conv_bytes.empty() && b_ple_conv.buf != VK_NULL_HANDLE && ck.ple_conv_bytes.size() == b_ple_conv.size;
+        const bool has_qsa = !ck.qsa_acc_bytes.empty() && b_idx_pool_acc.buf != VK_NULL_HANDLE && ck.qsa_acc_bytes.size() == b_idx_pool_acc.size;
+        const bool has_qtail = has_qsa && !ck.qsa_tail_pool_bytes.empty() && b_idx_pool_k.buf != VK_NULL_HANDLE;
+
+        const VkDeviceSize off_state = 0;
+        const VkDeviceSize off_conv  = off_state + ck.state_bytes.size();
+        const VkDeviceSize off_ple   = off_conv + ck.conv_bytes.size();
+        const VkDeviceSize off_qacc  = off_ple + (has_ple ? ck.ple_conv_bytes.size() : 0ULL);
+        const VkDeviceSize off_qtail = off_qacc + (has_qsa ? ck.qsa_acc_bytes.size() : 0ULL);
+        const VkDeviceSize total_sz  = off_qtail + (has_qtail ? ck.qsa_tail_pool_bytes.size() : 0ULL);
+
+        ensure_ckpt_staging(total_sz);
+        uint8_t* mp = (uint8_t*)b_ckpt_stg.mapped;
+        std::memcpy(mp + off_state, ck.state_bytes.data(), ck.state_bytes.size());
+        std::memcpy(mp + off_conv,  ck.conv_bytes.data(),  ck.conv_bytes.size());
+        if (has_ple)   std::memcpy(mp + off_ple,   ck.ple_conv_bytes.data(),      ck.ple_conv_bytes.size());
+        if (has_qsa)   std::memcpy(mp + off_qacc,  ck.qsa_acc_bytes.data(),       ck.qsa_acc_bytes.size());
+        if (has_qtail) std::memcpy(mp + off_qtail, ck.qsa_tail_pool_bytes.data(), ck.qsa_tail_pool_bytes.size());
+
+        begin_cmd();
+        VkBufferCopy c_st{off_state, 0, ck.state_bytes.size()};
+        VkBufferCopy c_cv{off_conv,  0, ck.conv_bytes.size()};
+        vkCmdCopyBuffer(cmd, b_ckpt_stg.buf, b_state.buf, 1, &c_st);
+        vkCmdCopyBuffer(cmd, b_ckpt_stg.buf, b_conv.buf,  1, &c_cv);
+        if (has_ple) {
+            VkBufferCopy c_pl{off_ple, 0, ck.ple_conv_bytes.size()};
+            vkCmdCopyBuffer(cmd, b_ckpt_stg.buf, b_ple_conv.buf, 1, &c_pl);
+        }
+        if (has_qsa) {
+            VkBufferCopy c_qa{off_qacc, 0, ck.qsa_acc_bytes.size()};
+            vkCmdCopyBuffer(cmd, b_ckpt_stg.buf, b_idx_pool_acc.buf, 1, &c_qa);
+            if (b_idx_pool_k.buf && ck.qsa_n_full_alloc > 0u && ck.qsa_max_pools > 0u && ck.qsa_d2 > 0u) {
+                const VkDeviceSize pool_row_bytes = (VkDeviceSize)ck.qsa_d2 * 4ULL;
+                if (has_qtail && ck.qsa_valid_pools < ck.qsa_max_pools) {
+                    for (uint32_t fi = 0; fi < ck.qsa_n_full_alloc; ++fi) {
+                        VkDeviceSize dst_off = ((VkDeviceSize)fi * (VkDeviceSize)ck.qsa_max_pools + (VkDeviceSize)ck.qsa_valid_pools) * pool_row_bytes;
+                        if (dst_off + pool_row_bytes <= b_idx_pool_k.size &&
+                            (VkDeviceSize)(fi + 1u) * pool_row_bytes <= ck.qsa_tail_pool_bytes.size()) {
+                            VkBufferCopy c_qt{off_qtail + (VkDeviceSize)fi * pool_row_bytes, dst_off, pool_row_bytes};
+                            vkCmdCopyBuffer(cmd, b_ckpt_stg.buf, b_idx_pool_k.buf, 1, &c_qt);
+                        }
+                    }
+                }
+                const uint32_t new_pool_end = ck.qsa_valid_pools + (has_qtail ? 1u : 0u);
+                if (new_pool_end < ck.qsa_max_pools) {
+                    for (uint32_t fi = 0; fi < ck.qsa_n_full_alloc; ++fi) {
+                        VkDeviceSize z_off = ((VkDeviceSize)fi * (VkDeviceSize)ck.qsa_max_pools + (VkDeviceSize)new_pool_end) * pool_row_bytes;
+                        VkDeviceSize z_len = (VkDeviceSize)(ck.qsa_max_pools - new_pool_end) * pool_row_bytes;
+                        if (z_off < b_idx_pool_k.size) {
+                            z_len = std::min(z_len, b_idx_pool_k.size - z_off);
+                            vkCmdFillBuffer(cmd, b_idx_pool_k.buf, z_off, z_len, 0);
+                        }
+                    }
+                }
+            }
+        }
+        transfer_barrier();
+        submit_and_wait();
+
+        ck.last_used = ++ckpt_clock;
+        kv_tok_ids = ck.tok_ids;
+        recent_toks.clear();
+        ngram_cooldown = 0;
+        ngram_zero_streak = 0;
+        mrope_pos_delta = 0;
+        for (auto& v : stp_trace) std::fill(v.begin(), v.end(), 0.0f);
+        reset_mtp_state();
+        return ck.tok_ids.size();
+    }
+
     size_t match_prefix(const std::vector<int>& ids) {
         const auto& C = model.cfg;
         uint32_t swa_slots = 0u;
@@ -12,20 +191,35 @@
         const size_t old_len = kv_tok_ids.size();
         const size_t lcp = KvVault::compute_safe_prefix_reuse(
             C, kv_tok_ids, ids, swa_slots, kv_vault.active, mtp_active);
-        if (lcp > 0u && lcp < old_len) {
-            kv_tok_ids.resize(lcp);
-            recent_toks.clear();
-            ngram_cooldown = 0;
-            ngram_zero_streak = 0;
-            mrope_pos_delta = 0;
+        if (lcp > 0u) {
+            if (lcp < old_len) {
+                kv_tok_ids.resize(lcp);
+                recent_toks.clear();
+                ngram_cooldown = 0;
+                ngram_zero_streak = 0;
+                mrope_pos_delta = 0;
+            }
+            return lcp;
         }
-        return lcp;
+        if (!ckpt_ring.empty()) {
+            auto t_ck0 = std::chrono::steady_clock::now();
+            const size_t restored = try_restore_recurrent_checkpoint(ids);
+            if (restored > 0u) {
+                double ck_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ck0).count();
+                printf("[OROCHI CHECKPOINT HIT] Restored %zu/%zu cached recurrent+KV tokens in %.1f ms (0s re-prefill!)\n",
+                       restored, ids.size(), ck_ms);
+                fflush(stdout);
+                return restored;
+            }
+        }
+        return 0u;
     }
 
     int step(int tok_id, int pos, bool skip_lm = false) {
         const auto& C = model.cfg;
         int H = C.hidden_size, I = C.intermediate_size, V = C.vocab_size;
         if (tok_id < 0 || tok_id >= V) tok_id = 0;
+        ckpt_ring_invalidate_diverged(ckpt_ring, pos, &tok_id, 1, kv_high_water);
         if (pos == 0) { kv_tok_ids.clear(); kv_vault.reset(); }
         if (pos == (int)kv_tok_ids.size()) kv_tok_ids.push_back(tok_id);
 

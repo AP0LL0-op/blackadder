@@ -311,13 +311,17 @@
         return true;
     }
 
-    void reset() {
+    void reset(bool keep_checkpoints = false) {
         recent_toks.clear();
         kv_tok_ids.clear();
         kv_vault.reset();
         ngram_cooldown = 0;
         ngram_zero_streak = 0;
         mrope_pos_delta = 0; // [v2.0-vision]
+        if (!keep_checkpoints) {
+            ckpt_ring.clear();
+            kv_high_water = 0;
+        }
         for (auto& v : stp_trace) std::fill(v.begin(), v.end(), 0.0f);
         if (model.cfg.has_deltanet || model.cfg.has_mamba2 || model.cfg.has_ple || model.cfg.has_sparse_indexer) {
             begin_cmd();
