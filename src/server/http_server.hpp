@@ -2078,7 +2078,9 @@ static inline void read_spec_stats(const DenseVulkanEngine& eng, bool& out_en, c
 }
 
 static inline const char* read_kv_mode(const DenseVulkanEngine& eng) {
-    return eng.kv_vault.active ? "kv_vault_vram" : (eng.kv_on_host ? "host_pcie_4bit" : "gpu_vram_4bit");
+    if (eng.kv_vault.active) return "kv_vault_vram";
+    if (eng.kv_s8_active) return eng.kv_on_host ? "host_pcie_8bit" : "gpu_vram_8bit";
+    return eng.kv_on_host ? "host_pcie_4bit" : "gpu_vram_4bit";
 }
 
 static inline const char* read_quant_label(const DenseVulkanEngine& eng) {

@@ -192,9 +192,9 @@
         const size_t lcp = KvVault::compute_safe_prefix_reuse(
             C, kv_tok_ids, ids, swa_slots, kv_vault.active, mtp_active);
         if (lcp > 0u) {
+            recent_toks.clear();
             if (lcp < old_len) {
                 kv_tok_ids.resize(lcp);
-                recent_toks.clear();
                 ngram_cooldown = 0;
                 ngram_zero_streak = 0;
                 mrope_pos_delta = 0;
@@ -412,7 +412,7 @@
                     };
                     uint32_t n_splits = pick_splits_nh((uint32_t)pos + 1u);
                     AttnPC apc{0u, kv_layer_base_u32[li], (uint32_t)pos, kv_layer_max_slots[li],
-                               (uint32_t)C.num_attention_heads, lnkv, lhd, 0u, 0u,
+                               (uint32_t)C.num_attention_heads, lnkv, lhd, 0u, kv_s8_active ? 512u : 0u,
                                0u, 0u, 0u, 0u, 0u,
                                C.rms_norm_eps, C.rope_theta, l_asc, n_splits, 0u,
                                kv_wslot, kv_hlen, kv_vault.hot_limit, 0u, 0};

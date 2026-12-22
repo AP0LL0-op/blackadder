@@ -2639,7 +2639,33 @@ static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
                 std::string fn_name;
                 if (!cf_find_xml_kv_tag(inner, fpos, "function", fs, gt, fn_name)) break;
                 size_t fe = 0, fe_end = 0;
-                if (!cf_find_xml_close_tag(inner, gt + 1, "function", fe, fe_end)) return false;
+                bool has_full = cf_find_xml_close_tag(inner, gt + 1, "function", fe, fe_end);
+                size_t next_fn_pos = 0, next_fn_gt = 0;
+                std::string next_fn_name;
+                bool has_next_fn = cf_find_xml_kv_tag(inner, gt + 1, "function", next_fn_pos, next_fn_gt, next_fn_name);
+                // Prefer canonical </function> unless missing or belonging to a later <function=...> block;
+                // fall back to abbreviated </func> / </fn> close tags emitted by Nemotron/Qwen models.
+                if (!has_full || (has_next_fn && next_fn_pos < fe)) {
+                    static constexpr const char* kAltFnClose[] = {"func", "fn"};
+                    bool found_alt = false;
+                    size_t alt_s = std::string::npos, alt_e = std::string::npos;
+                    for (const char* nm : kAltFnClose) {
+                        size_t cs = 0, ce = 0;
+                        if (cf_find_xml_close_tag(inner, gt + 1, nm, cs, ce)) {
+                            if ((!has_next_fn || cs < next_fn_pos) && (!found_alt || cs < alt_s)) {
+                                found_alt = true;
+                                alt_s = cs;
+                                alt_e = ce;
+                            }
+                        }
+                    }
+                    if (found_alt) {
+                        fe = alt_s;
+                        fe_end = alt_e;
+                        has_full = true;
+                    }
+                }
+                if (!has_full) return false;
                 if (fn_name.empty()) return false;
 
                 std::string fbody = inner.substr(gt + 1, fe - (gt + 1));
@@ -2701,11 +2727,28 @@ static bool cf_parse_qwen_tool_call_inner_multi(const std::string& inner_raw,
                         next_pp = first_pe_end;
                     }
                     std::string pval = fbody.substr(pgt + 1, val_end - (pgt + 1));
-                    // Template wraps parameter values with one leading \n and one trailing \n
-                    if (pval.size() >= 2 && pval[0] == '\r' && pval[1] == '\n') pval.erase(0, 2);
-                    else if (!pval.empty() && pval[0] == '\n') pval.erase(0, 1);
-                    if (pval.size() >= 2 && pval[pval.size() - 2] == '\r' && pval.back() == '\n') pval.resize(pval.size() - 2);
-                    else if (!pval.empty() && pval.back() == '\n') pval.pop_back();
+                    // Template wraps parameter values with one leading \n and one trailing \n;
+                    // strip at most one leading [ \t]*\r?\n and one trailing \r?\n[ \t]* so indented
+                    // closing tags (e.g. "\n        </parameter>") never leak whitespace into paths/args
+                    // while preserving intentional interior indentation and single-line inline spaces.
+                    {
+                        size_t lp = 0;
+                        while (lp < pval.size() && (pval[lp] == ' ' || pval[lp] == '\t')) ++lp;
+                        if (lp + 1 < pval.size() && pval[lp] == '\r' && pval[lp + 1] == '\n') {
+                            pval.erase(0, lp + 2);
+                        } else if (lp < pval.size() && pval[lp] == '\n') {
+                            pval.erase(0, lp + 1);
+                        }
+                    }
+                    {
+                        size_t rp = pval.size();
+                        while (rp > 0 && (pval[rp - 1] == ' ' || pval[rp - 1] == '\t')) --rp;
+                        if (rp >= 2 && pval[rp - 2] == '\r' && pval[rp - 1] == '\n') {
+                            pval.resize(rp - 2);
+                        } else if (rp >= 1 && pval[rp - 1] == '\n') {
+                            pval.resize(rp - 1);
+                        }
+                    }
                     if (!pname.empty()) params.push_back({std::move(pname), std::move(pval)});
                     pp = next_pp;
                 }
@@ -2776,8 +2819,15 @@ static ParsedAssistantOutput parse_qwen_assistant_output(const std::string& raw,
         if (best == p_tc) {
             size_t te = raw.find("</tool_call>", best + 11);
             if (te == std::string::npos) {
-                // Unclosed <tool_call> -> preserve as text, do not emit partial tool call
-                rem.append(raw, best, raw.size() - best);
+                // Unclosed <tool_call> at EOF: recover ONLY if inner already contains complete
+                // closed <function=...>...</function> (or complete JSON) call(s); otherwise preserve raw text.
+                std::string tail = strip_trailing_ctl_tags(raw.substr(best + 11));
+                std::vector<ToolCall> batch;
+                if (cf_parse_qwen_tool_call_inner_multi(tail, tools, batch)) {
+                    for (auto& tc : batch) out.tool_calls.push_back(std::move(tc));
+                } else {
+                    rem.append(raw, best, raw.size() - best);
+                }
                 break;
             }
             std::vector<ToolCall> batch;
@@ -3226,10 +3276,18 @@ struct ChatStreamParser {
                     continue;
                 }
                 if (eof) {
-                    // Unclosed <tool_call> at EOF -> flush raw text as content
-                    emit_qwen_text("<tool_call>" + strip_trailing_ctl_tags(std::move(qwen_buf)), out);
+                    // Unclosed <tool_call> at EOF: recover ONLY if inner already contains complete
+                    // closed <function=...>...</function> (or complete JSON) call(s); otherwise flush raw text.
+                    std::string tail = strip_trailing_ctl_tags(std::move(qwen_buf));
                     qwen_buf.clear();
                     qwen_in_tc = false;
+                    std::vector<ToolCall> batch;
+                    if (cf_parse_qwen_tool_call_inner_multi(tail, tools, batch)) {
+                        qwen_ws_hold.clear();
+                        for (auto& tc : batch) out.tool_calls.push_back(std::move(tc));
+                    } else {
+                        emit_qwen_text("<tool_call>" + tail, out);
+                    }
                     break;
                 }
                 break;

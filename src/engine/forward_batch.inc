@@ -1275,7 +1275,7 @@
                         int32_t  mrope_delta;
                     };
                     AttnPrefillPC pfpc{0u, kv_layer_base_u32[li], (uint32_t)pos0, (uint32_t)B, kv_layer_max_slots[li],
-                                       (uint32_t)C.num_attention_heads, lnkv, lhd, 0u, 0u,
+                                       (uint32_t)C.num_attention_heads, lnkv, lhd, 0u, kv_s8_active ? 512u : 0u,
                                        0u, 0u, 0u, 0u, 0u,
                                        (uint32_t)q_proj_out, (uint32_t)kv_dim, (uint32_t)aout_dim,
                                        C.rms_norm_eps, C.rope_theta, l_asc, 0u, batch_slot0, 0u, 0u, 0};

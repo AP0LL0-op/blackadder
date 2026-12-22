@@ -29,6 +29,7 @@ public:
     JitPackedModel model;
     int max_ctx = 4096;
     bool kv_on_host = false;
+    bool kv_s8_active = false;
     KvVault kv_vault;
     static constexpr uint32_t MAX_ATTN_SPLITS = 64u;
     CpuPool pool;

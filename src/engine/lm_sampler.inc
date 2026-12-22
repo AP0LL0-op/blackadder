@@ -195,59 +195,58 @@
                     }
                 }
             }
-            // Always-on micro-stutter guard (AAA and ABABAB)
-            if (n_rec >= 3) {
-                for (size_t i = 0; i < top.size(); ++i) {
-                    int tid = top[i].second;
-                    if (recent_toks[n_rec - 1] == tid && recent_toks[n_rec - 2] == tid && recent_toks[n_rec - 3] == tid) {
-                        exact_sc[i] -= 100.0f;
+            // Code/Path/Tekken-Digit-Safe Degenerate Runaway Loop Guard:
+            // Never penalizes legitimate 4-digit runs (0000, 0x00000000), copying paths/code from <think>
+            // into <tool_call>, or repeating paths 2-3x. Only breaks genuine infinite loops:
+            //   - >=16 identical tokens back-to-back, or >=8 back-to-back AB cycles (16 tokens)
+            //   - >=4 exact back-to-back periods for P=4..48, or >=3 exact back-to-back periods for P=49..256
+            static const bool no_loop_guard = (std::getenv("OROCHI_NO_LOOP_GUARD") != nullptr &&
+                                               std::atoi(std::getenv("OROCHI_NO_LOOP_GUARD")) != 0);
+            if (!no_loop_guard) {
+                if (n_rec >= 16) {
+                    bool all16 = true;
+                    int t_last = recent_toks[n_rec - 1];
+                    for (size_t k = 2; k <= 16; ++k) {
+                        if (recent_toks[n_rec - k] != t_last) { all16 = false; break; }
                     }
-                    if (n_rec >= 6 && recent_toks[n_rec - 2] == tid && recent_toks[n_rec - 4] == tid && recent_toks[n_rec - 6] == tid &&
-                        recent_toks[n_rec - 1] == recent_toks[n_rec - 3] && recent_toks[n_rec - 3] == recent_toks[n_rec - 5]) {
-                        exact_sc[i] -= 50.0f;
-                    }
-                }
-            }
-            // Strict Periodic Runaway Loop Guard ONLY:
-            // ONLY fires when the EXACT same 12..128-token span repeats >=3 times BACK-TO-BACK with identical period!
-            if (n_rec >= 40) {
-                for (int P = 12; P <= 128; ++P) {
-                    if ((size_t)(3 * P) > n_rec) break;
-                    // Allow up to ~4% differing tokens per period (e.g. incrementing digits/timestamps!)
-                    int tol = std::max(2, P / 24);
-                    int miss = 0;
-                    for (int k = 0; k < P; ++k) {
-                        int t0 = recent_toks[n_rec - 1 - k];
-                        if (recent_toks[n_rec - 1 - k - P] != t0 || recent_toks[n_rec - 1 - k - 2 * P] != t0) {
-                            if (++miss > tol) break;
-                        }
-                    }
-                    if (miss <= tol) {
-                        int ban_t = recent_toks[n_rec - P];
+                    if (all16) {
                         for (size_t i = 0; i < top.size(); ++i) {
-                            if (top[i].second == ban_t) { exact_sc[i] -= 45.0f; break; }
+                            if (top[i].second == t_last) { exact_sc[i] -= 100.0f; break; }
                         }
-                        break;
+                    }
+                    bool ab8 = (recent_toks[n_rec - 1] != recent_toks[n_rec - 2]);
+                    if (ab8) {
+                        int tb = recent_toks[n_rec - 1], ta = recent_toks[n_rec - 2];
+                        for (size_t k = 1; k < 8; ++k) {
+                            if (recent_toks[n_rec - 1 - 2 * k] != tb || recent_toks[n_rec - 2 - 2 * k] != ta) {
+                                ab8 = false;
+                                break;
+                            }
+                        }
+                        if (ab8) {
+                            for (size_t i = 0; i < top.size(); ++i) {
+                                if (top[i].second == ta) { exact_sc[i] -= 50.0f; break; }
+                            }
+                        }
                     }
                 }
-            }
-            // Code-Safe Global Verbatim Loop Guard (window 768, span >=48 tokens — closes 49..95 token blind spot!)
-            if (n_rec >= 64) {
-                size_t lws = (n_rec > 768) ? (n_rec - 768) : 0;
-                int last_t = recent_toks[n_rec - 1];
-                int mpos96[32]; int n_mp96 = 0;
-                for (size_t q = lws + 47; q + 1 < n_rec; ++q) {
-                    if (recent_toks[q] != last_t) continue;
-                    int ml = 1;
-                    while (ml < 48 && q >= (size_t)ml && n_rec > (size_t)ml &&
-                           recent_toks[q - ml] == recent_toks[n_rec - 1 - ml]) ++ml;
-                    if (ml >= 48 && n_mp96 < 32) mpos96[n_mp96++] = (int)q;
-                }
-                if (n_mp96 > 0) {
-                    for (size_t i = 0; i < top.size(); ++i) {
-                        int tid = top[i].second;
-                        for (int m = 0; m < n_mp96; ++m) {
-                            if (recent_toks[mpos96[m] + 1] == tid) { exact_sc[i] -= 60.0f; break; }
+                if (n_rec >= 16) {
+                    for (int P = 4; P <= 256; ++P) {
+                        const int reps = (P <= 48) ? 4 : 3;
+                        if ((size_t)(reps * P) > n_rec) continue;
+                        bool exact_loop = true;
+                        for (int k = 0; k < P && exact_loop; ++k) {
+                            int t0 = recent_toks[n_rec - 1 - k];
+                            for (int r = 1; r < reps; ++r) {
+                                if (recent_toks[n_rec - 1 - k - r * P] != t0) { exact_loop = false; break; }
+                            }
+                        }
+                        if (exact_loop) {
+                            int ban_t = recent_toks[n_rec - P];
+                            for (size_t i = 0; i < top.size(); ++i) {
+                                if (top[i].second == ban_t) { exact_sc[i] -= 45.0f; break; }
+                            }
+                            break;
                         }
                     }
                 }

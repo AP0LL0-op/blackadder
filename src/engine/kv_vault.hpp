@@ -90,6 +90,7 @@ public:
     uint32_t max_s4_str   = 0;
 
     static inline uint32_t s4_head_stride(uint32_t D) { return (D >> 3u) + (D >> 6u); }
+    static inline uint32_t s8_head_stride(uint32_t D) { return (D >> 2u) + (D >> 6u); }
     static inline uint32_t s2_head_stride(uint32_t D) { return (D >> 4u) + (D >> 5u); }
 
     void configure_from_env(int max_ctx) {
@@ -226,11 +227,12 @@ public:
         bool     ssbo_overflow   = false;
     };
 
-    // Exact 64-bit 4-bit S4 KV cache layout builder + overflow / Vulkan SSBO limit verifier.
+    // Exact 64-bit 4-bit S4 / 8-bit S8 KV cache layout builder + overflow / Vulkan SSBO limit verifier.
     // Includes optional extra FullAttn slot (blk.<L>) when include_mtp is true.
     static KvLayerLayout build_kv_layer_layout(const ModelConfig& C, uint32_t full_slots,
                                                bool include_mtp, uint64_t max_ssbo_bytes,
-                                               int mtp_head_dim_override = 0, int mtp_n_kv_override = 0) {
+                                               int mtp_head_dim_override = 0, int mtp_n_kv_override = 0,
+                                               bool kv_s8 = false) {
         KvLayerLayout out;
         const int n_slots_vec = C.num_hidden_layers + (include_mtp ? 1 : 0);
         out.base_u32.assign((size_t)std::max(0, n_slots_vec), 0u);
@@ -243,7 +245,7 @@ public:
             uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
                            ? swa_ring_slots((uint32_t)C.sliding_window, full_slots)
                            : full_slots;
-            uint64_t hs = (uint64_t)s4_head_stride(d);
+            uint64_t hs = (uint64_t)((kv_s8 && d == 128u) ? s8_head_stride(d) : s4_head_stride(d));
             uint64_t layer_u32 = (uint64_t)nkv * (uint64_t)slots * hs;
             if (tot_u32 > (uint64_t)UINT32_MAX || tot_u32 + layer_u32 > (uint64_t)UINT32_MAX) {
                 out.u32_overflow = true;

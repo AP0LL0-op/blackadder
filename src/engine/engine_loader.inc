@@ -1100,7 +1100,32 @@
         const uint32_t full_kv_slots = kv_vault.active ? kv_vault.hot_cap : (uint32_t)max_ctx;
         const int mtp_d_ov   = mtp_active_plan ? model.mtp.layer.head_dim : 0;
         const int mtp_nkv_ov = mtp_active_plan ? model.mtp.layer.n_kv     : 0;
-        const KvVault::KvLayerLayout kv_lay = KvVault::build_kv_layer_layout(C, full_kv_slots, mtp_active_plan, max_ssbo, mtp_d_ov, mtp_nkv_ov);
+        // Nemotron-H has only 6 NoPE attention layers (no QK-norm); 4-bit KV degrades exact retrieval.
+        // Auto-activate lossless 8-bit S8 KV (Q8_K32, 34 u32/head) whenever SSBO & VRAM budget fit.
+        kv_s8_active = false;
+        if (C.is_nemotron_h && !kv_vault.active && !std::getenv("OROCHI_KV_S4")) {
+            bool all_d128 = true;
+            for (int li = 0; li < C.num_hidden_layers; ++li)
+                if (C.has_kv_cache_layer(li) && C.layer_head_dim(li) != 128) { all_d128 = false; break; }
+            if (all_d128) {
+                const KvVault::KvLayerLayout s8_try = KvVault::build_kv_layer_layout(
+                    C, full_kv_slots, mtp_active_plan, max_ssbo, mtp_d_ov, mtp_nkv_ov, true);
+                if (!s8_try.u32_overflow && !s8_try.ssbo_overflow) {
+                    if (kv_on_host) {
+                        kv_s8_active = true;
+                    } else {
+                        uint64_t live_raw = 0, live_avail = 0;
+                        query_vram_budget(live_raw, live_avail);
+                        uint64_t vram_cur_b = (uint64_t)(vram_used_gib * 1073741824.0);
+                        uint64_t cap_free_b = (total_vram_bytes > vram_cur_b) ? (total_vram_bytes - vram_cur_b) : 0ULL;
+                        uint64_t free_b = std::min(live_avail, cap_free_b);
+                        if (free_b >= s8_try.total_kv_bytes + (320ULL << 20)) kv_s8_active = true;
+                    }
+                }
+            }
+        }
+        const KvVault::KvLayerLayout kv_lay = KvVault::build_kv_layer_layout(
+            C, full_kv_slots, mtp_active_plan, max_ssbo, mtp_d_ov, mtp_nkv_ov, kv_s8_active);
         if (kv_lay.u32_overflow || kv_lay.ssbo_overflow) {
             fprintf(stderr, "[OROCHI ERR] KV cache layout overflow (tot_u32=%llu, per_buf=%.1f MiB, max_ssbo=%.1f MiB, ctx=%d)!\n",
                     (unsigned long long)kv_lay.total_u32, (double)kv_lay.per_buf_bytes / 1048576.0,
@@ -1130,7 +1155,8 @@
                    kv_vault.hot_limit, (double)(kv_sz * 2ULL) / 1048576.0,
                    kv_vault.v_bits, kv_vault.page_size, kv_vault.recall_top_k, max_ctx, kv_vault.recall_stride);
         } else {
-            printf("[OROCHI KV-CACHE] 4-bit S4 KV: ctx=%d -> %.2f GiB (%s)\n",
+            printf("[OROCHI KV-CACHE] %s KV: ctx=%d -> %.2f GiB (%s)\n",
+                   kv_s8_active ? "8-bit S8 (Q8_K32)" : "4-bit S4",
                    max_ctx, (double)(kv_sz * 2ULL) / 1073741824.0,
                    kv_on_host ? "Zero-Copy Host-Mapped PCIe · 0.00 GiB VRAM stolen from weights!" : "100% GPU VRAM Resident");
         }
@@ -1331,7 +1357,8 @@
                     p_bl_t_z[s]   = make_pipe_mem(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len, {sb, sb, b_xn_b,   b_z_b},    32, false);
                 }
             }
-            idp_gemm_active = has_int_dot_4x8_signed && !std::getenv("OROCHI_NO_IDP") && (H % 128 == 0);
+            const bool nh_skip_idp = C.is_nemotron_h && !std::getenv("OROCHI_NEMOTRON_IDP");
+            idp_gemm_active = has_int_dot_4x8_signed && !std::getenv("OROCHI_NO_IDP") && !nh_skip_idp && (H % 128 == 0);
             if (idp_gemm_active) {
                 int max_k_idp = std::max({H, max_hot_kh, (int)aout_dim});
                 if (C.has_hc)  max_k_idp = std::max({max_k_idp, C.hc_width(), (C.hc_low_rank + 127) & ~127}); // [v1.2-turbo]
@@ -1356,6 +1383,9 @@
                 }
                 printf("[OROCHI IDP] VK_KHR_shader_integer_dot_product v_dot4c_i32_i8 prefill active (B>=32, Q8_K32, %.2f MiB scratch)\n",
                        (double)(b_xq_b.size + b_xs_b.size) / 1048576.0);
+                fflush(stdout);
+            } else if (nh_skip_idp && has_int_dot_4x8_signed && !std::getenv("OROCHI_NO_IDP")) {
+                printf("[OROCHI S8-FP32] Nemotron-H exact FP32-activation gemm_s8_batch prefill active (Mamba-2 state stability; set OROCHI_NEMOTRON_IDP=1 to override)\n");
                 fflush(stdout);
             }
             p_b0_q = p_bl_q[0]; p_b0_k = p_bl_k[0]; p_b0_v = p_bl_v[0]; p_b0_o = p_bl_o[0];

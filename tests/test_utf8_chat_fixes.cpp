@@ -389,9 +389,79 @@ static void test_nemotron_xml_hardening() {
         check_xml_parse(tools, bad1, 0, bad1);
         std::string bad2 = "Oops <tool_call>\n<function=read\n</function>\n</tool_call>";
         check_xml_parse(tools, bad2, 0, bad2);
+        std::string bad3 = "Halfway <tool_call>\n<function=read>\n<parameter=path>\n/tmp/x";
+        check_xml_parse(tools, bad3, 0, bad3);
     }
 
-    printf("[PASS] Suite 3: Nemotron XML hardening (quotes/spaces, unclosed </parameter>, Turn 2 [22])\n");
+    // 8. Indented closing </parameter> (trailing spaces/tabs after wrapper \n — Cascade T@20..T@55)
+    //    must strip wrapper line indentation while preserving interior indentation & single-line inline spaces.
+    {
+        std::string raw1 =
+            "<tool_call>\n<function=read>\n<parameter=path>\n/work/dir_8.3.11\n        </parameter>\n</function>\n</tool_call>";
+        check_xml_parse(tools, raw1, 1);
+        auto p1 = parse_qwen_assistant_output(raw1, tools, false);
+        std::string path;
+        assert(parse_json_string_field(p1.tool_calls[0].arguments, "path", path) && path == "/work/dir_8.3.11");
+
+        std::string raw2 =
+            "<tool_call>\n<function=write_file>\n<parameter=path>  \r\n/tmp/indented.py\r\n\t  </parameter>\n"
+            "<parameter=content>\n    def f():\n        return 1\n    </parameter>\n</function>\n</tool_call>";
+        check_xml_parse(tools, raw2, 1);
+        auto p2 = parse_qwen_assistant_output(raw2, tools, false);
+        std::string wp, wc;
+        assert(parse_json_string_field(p2.tool_calls[0].arguments, "path", wp) && wp == "/tmp/indented.py");
+        assert(parse_json_string_field(p2.tool_calls[0].arguments, "content", wc) && wc == "    def f():\n        return 1");
+
+        // Single-line inline spaces without wrapper newlines stay untouched
+        std::string raw3 =
+            "<tool_call>\n<function=read>\n<parameter=i>  keep spaces  </parameter>\n</function>\n</tool_call>";
+        check_xml_parse(tools, raw3, 1);
+        auto p3 = parse_qwen_assistant_output(raw3, tools, false);
+        std::string iv;
+        assert(parse_json_string_field(p3.tool_calls[0].arguments, "i", iv) && iv == "  keep spaces  ");
+    }
+
+    // 9. Abbreviated </func> and </fn> close tags (Cascade T@06), while preserving literal </func> inside content
+    {
+        std::string raw_func =
+            "<tool_call>\n<function=read>\n<parameter=path>\n/tmp/t06\n</parameter>\n</func>\n</tool_call>";
+        check_xml_parse(tools, raw_func, 1);
+        auto pf = parse_qwen_assistant_output(raw_func, tools, false);
+        std::string path;
+        assert(pf.tool_calls[0].name == "read" &&
+               parse_json_string_field(pf.tool_calls[0].arguments, "path", path) && path == "/tmp/t06");
+
+        std::string raw_fn =
+            "<tool_call>\n<function=read>\n<parameter=path>\n/tmp/fn1\n</parameter>\n</fn>\n"
+            "<function=read>\n<parameter=path>\n/tmp/fn2\n</parameter>\n</function>\n</tool_call>";
+        check_xml_parse(tools, raw_fn, 2);
+        auto pfn = parse_qwen_assistant_output(raw_fn, tools, false);
+        std::string p1, p2;
+        assert(parse_json_string_field(pfn.tool_calls[0].arguments, "path", p1) && p1 == "/tmp/fn1");
+        assert(parse_json_string_field(pfn.tool_calls[1].arguments, "path", p2) && p2 == "/tmp/fn2");
+
+        // Literal </func> inside a properly closed </function> parameter value stays intact
+        std::string raw_lit =
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/x.xml\n</parameter>\n"
+            "<parameter=content>\n<func>body</func>\n</parameter>\n</function>\n</tool_call>";
+        check_xml_parse(tools, raw_lit, 1);
+        auto pl = parse_qwen_assistant_output(raw_lit, tools, false);
+        std::string content;
+        assert(parse_json_string_field(pl.tool_calls[0].arguments, "content", content) && content == "<func>body</func>");
+    }
+
+    // 10. Missing </tool_call> at EOF when inner </function> is complete (Cascade T@19)
+    {
+        std::string raw_eof =
+            "<tool_call>\n<function=read>\n<parameter=path>\n/tmp/t19\n </parameter>\n</function><|im_end|>";
+        check_xml_parse(tools, raw_eof, 1);
+        auto pe = parse_qwen_assistant_output(raw_eof, tools, false);
+        std::string path;
+        assert(pe.tool_calls[0].name == "read" &&
+               parse_json_string_field(pe.tool_calls[0].arguments, "path", path) && path == "/tmp/t19");
+    }
+
+    printf("[PASS] Suite 3: Nemotron XML hardening (quotes/spaces, indented </parameter>, </func>, unclosed </tool_call> at EOF, Turn 2 [22])\n");
 }
 
 static void test_cache_replay_matching() {

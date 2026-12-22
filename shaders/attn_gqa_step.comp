@@ -93,13 +93,25 @@ vec4 dec4(uint hw) {
     );
 }
 
+// Exact signed 8-bit KV decode (Q8_K32, flags bit 9): 4 signed int8 channels packed per uint32.
+vec4 dec4_i8(uint w) {
+    int iw = int(w);
+    return vec4(
+        float(bitfieldExtract(iw,  0, 8)),
+        float(bitfieldExtract(iw,  8, 8)),
+        float(bitfieldExtract(iw, 16, 8)),
+        float(bitfieldExtract(iw, 24, 8))
+    );
+}
+
 void main() {
     uint blk = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     uint D   = pc.head_dim;
     uint n_nib_w = D >> 3u;
     uint n_sc_w  = D >> 6u;
-    uint head_stride = n_nib_w + n_sc_w; // 18 uint32 for D=128, 36 for D=256, 72 for D=512
+    bool kv_s8   = ((pc.flags & 512u) != 0u) && (D == 128u);
+    uint head_stride = kv_s8 ? 34u : (n_nib_w + n_sc_w); // 34 u32 for S8 D=128; 18/36/72 u32 for S4 D=128/256/512
 
     if (pc.phase == 0u) {
         bool is_q = (blk < pc.n_q);
@@ -189,11 +201,17 @@ void main() {
                 if (e < D) vv = vv_reg[pass];
                 float kamax = subgroupMax(abs(out_v));
                 float vamax = subgroupMax(abs(vv));
-                float ksc = clamp(kamax / 7.0, 1e-7, 65504.0);
-                float vsc = clamp(vamax / 7.0, 1e-7, 65504.0);
+                float qmax  = kv_s8 ? 127.0 : 7.0;
+                float ksc = clamp(kamax / qmax, 1e-7, 65504.0);
+                float vsc = clamp(vamax / qmax, 1e-7, 65504.0);
                 if (e < D) {
-                    s_tile_k[e] = uint(clamp(int(round(out_v / ksc)), -8, 7) + 8);
-                    s_tile_v[e] = uint(clamp(int(round(vv    / vsc)), -8, 7) + 8);
+                    if (kv_s8) {
+                        s_tile_k[e] = uint(clamp(int(round(out_v / ksc)), -127, 127)) & 0xFFu;
+                        s_tile_v[e] = uint(clamp(int(round(vv    / vsc)), -127, 127)) & 0xFFu;
+                    } else {
+                        s_tile_k[e] = uint(clamp(int(round(out_v / ksc)), -8, 7) + 8);
+                        s_tile_v[e] = uint(clamp(int(round(vv    / vsc)), -8, 7) + 8);
+                    }
                 }
                 if (gl_SubgroupInvocationID == 0u) {
                     uint sg_idx = pass * 4u + gl_SubgroupID;
@@ -207,18 +225,30 @@ void main() {
             uint slot = (pc.win_len > 0u) ? (pc.pos % pc.max_slots) : pc.write_slot;
             if (slot < pc.max_slots) {
                 uint kv_base = pc.kv_base_u32 + (h * pc.max_slots + slot) * head_stride;
-                if (tid < n_nib_w) {
-                    uint o = tid << 3u;
-                    uint kw = s_tile_k[o] | (s_tile_k[o+1u]<<4u) | (s_tile_k[o+2u]<<8u) | (s_tile_k[o+3u]<<12u)
-                            | (s_tile_k[o+4u]<<16u) | (s_tile_k[o+5u]<<20u) | (s_tile_k[o+6u]<<24u) | (s_tile_k[o+7u]<<28u);
-                    uint vw = s_tile_v[o] | (s_tile_v[o+1u]<<4u) | (s_tile_v[o+2u]<<8u) | (s_tile_v[o+3u]<<12u)
-                            | (s_tile_v[o+4u]<<16u) | (s_tile_v[o+5u]<<20u) | (s_tile_v[o+6u]<<24u) | (s_tile_v[o+7u]<<28u);
-                    k_cache[kv_base + tid] = kw;
-                    v_cache[kv_base + tid] = vw;
-                }
-                if (tid < n_sc_w) {
-                    k_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_ksc[tid * 2u], s_ksc[tid * 2u + 1u]));
-                    v_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_vsc[tid * 2u], s_vsc[tid * 2u + 1u]));
+                if (kv_s8) {
+                    if (tid < 32u) {
+                        uint o = tid << 2u;
+                        k_cache[kv_base + tid] = s_tile_k[o] | (s_tile_k[o+1u]<<8u) | (s_tile_k[o+2u]<<16u) | (s_tile_k[o+3u]<<24u);
+                        v_cache[kv_base + tid] = s_tile_v[o] | (s_tile_v[o+1u]<<8u) | (s_tile_v[o+2u]<<16u) | (s_tile_v[o+3u]<<24u);
+                    }
+                    if (tid < 2u) {
+                        k_cache[kv_base + 32u + tid] = packHalf2x16(vec2(s_ksc[tid * 2u], s_ksc[tid * 2u + 1u]));
+                        v_cache[kv_base + 32u + tid] = packHalf2x16(vec2(s_vsc[tid * 2u], s_vsc[tid * 2u + 1u]));
+                    }
+                } else {
+                    if (tid < n_nib_w) {
+                        uint o = tid << 3u;
+                        uint kw = s_tile_k[o] | (s_tile_k[o+1u]<<4u) | (s_tile_k[o+2u]<<8u) | (s_tile_k[o+3u]<<12u)
+                                | (s_tile_k[o+4u]<<16u) | (s_tile_k[o+5u]<<20u) | (s_tile_k[o+6u]<<24u) | (s_tile_k[o+7u]<<28u);
+                        uint vw = s_tile_v[o] | (s_tile_v[o+1u]<<4u) | (s_tile_v[o+2u]<<8u) | (s_tile_v[o+3u]<<12u)
+                                | (s_tile_v[o+4u]<<16u) | (s_tile_v[o+5u]<<20u) | (s_tile_v[o+6u]<<24u) | (s_tile_v[o+7u]<<28u);
+                        k_cache[kv_base + tid] = kw;
+                        v_cache[kv_base + tid] = vw;
+                    }
+                    if (tid < n_sc_w) {
+                        k_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_ksc[tid * 2u], s_ksc[tid * 2u + 1u]));
+                        v_cache[kv_base + n_nib_w + tid] = packHalf2x16(vec2(s_vsc[tid * 2u], s_vsc[tid * 2u + 1u]));
+                    }
                 }
             }
         }
@@ -272,7 +302,8 @@ void main() {
 
             uint sc_w   = l16 >> 3u;
             bool sc_hi  = (((l16 >> 2u) & 1u) != 0u);
-            uint base_h = pc.kv_base_u32 + kvh * pc.max_slots * 18u;
+            uint kv_str = kv_s8 ? 34u : 18u;
+            uint base_h = pc.kv_base_u32 + kvh * pc.max_slots * kv_str;
 
             #define KDF(kw, ks, sv) { \
                 vec4 ka = dec4(kw), kb = dec4((kw) >> 16u); \
@@ -285,6 +316,22 @@ void main() {
                 vec2 vp = unpackHalf2x16(vs); \
                 vec4 pv = (pp) * (sc_hi ? vp.y : vp.x); \
                 vec4 va = dec4(vw), vb = dec4((vw) >> 16u); \
+                o0a = fma(vec4(pv.x), va, o0a); o0b = fma(vec4(pv.x), vb, o0b); \
+                o1a = fma(vec4(pv.y), va, o1a); o1b = fma(vec4(pv.y), vb, o1b); \
+                o2a = fma(vec4(pv.z), va, o2a); o2b = fma(vec4(pv.z), vb, o2b); \
+                o3a = fma(vec4(pv.w), va, o3a); o3b = fma(vec4(pv.w), vb, o3b); \
+            }
+            #define KDF8(kwa, kwb, ks, sv) { \
+                vec4 ka = dec4_i8(kwa), kb = dec4_i8(kwb); \
+                vec2 kp = unpackHalf2x16(ks); \
+                float c = sc_hi ? kp.y : kp.x; \
+                sv = vec4(sum16((dot(ka, q0a) + dot(kb, q0b)) * c), sum16((dot(ka, q1a) + dot(kb, q1b)) * c), \
+                          sum16((dot(ka, q2a) + dot(kb, q2b)) * c), sum16((dot(ka, q3a) + dot(kb, q3b)) * c)); \
+            }
+            #define VAF8(vwa, vwb, vs, pp) { \
+                vec2 vp = unpackHalf2x16(vs); \
+                vec4 pv = (pp) * (sc_hi ? vp.y : vp.x); \
+                vec4 va = dec4_i8(vwa), vb = dec4_i8(vwb); \
                 o0a = fma(vec4(pv.x), va, o0a); o0b = fma(vec4(pv.x), vb, o0b); \
                 o1a = fma(vec4(pv.y), va, o1a); o1b = fma(vec4(pv.y), vb, o1b); \
                 o2a = fma(vec4(pv.z), va, o2a); o2b = fma(vec4(pv.z), vb, o2b); \
@@ -315,57 +362,111 @@ void main() {
                 uint seg_len = seg_e - seg_s;
                 uint n_full  = seg_len / (n_hw << 2u);
                 uint step4   = n_hw << 2u;
-                for (uint it = 0u; it < n_full; ++it) {
-                    uint t   = seg_s + it * step4 + (hw_id << 2u);
-                    uint kb0 = base_h + t * 18u, kb1 = kb0 + 18u, kb2 = kb0 + 36u, kb3 = kb0 + 54u;
-                    uint kw0 = k_cache[kb0 + l16], ks0 = k_cache[kb0 + 16u + sc_w];
-                    uint kw1 = k_cache[kb1 + l16], ks1 = k_cache[kb1 + 16u + sc_w];
-                    uint kw2 = k_cache[kb2 + l16], ks2 = k_cache[kb2 + 16u + sc_w];
-                    uint kw3 = k_cache[kb3 + l16], ks3 = k_cache[kb3 + 16u + sc_w];
-                    uint vw0 = v_cache[kb0 + l16], vs0 = v_cache[kb0 + 16u + sc_w];
-                    uint vw1 = v_cache[kb1 + l16], vs1 = v_cache[kb1 + 16u + sc_w];
-                    uint vw2 = v_cache[kb2 + l16], vs2 = v_cache[kb2 + 16u + sc_w];
-                    uint vw3 = v_cache[kb3 + l16], vs3 = v_cache[kb3 + 16u + sc_w];
-                    vec4 s0, s1, s2, s3;
-                    KDF(kw0, ks0, s0); KDF(kw1, ks1, s1); KDF(kw2, ks2, s2); KDF(kw3, ks3, s3);
-                    vec4 mn = max(mm, max(max(s0, s1), max(s2, s3)));
-                    vec4 al = exp2(mm - mn);
-                    mm = mn;
-                    ll *= al;
-                    o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
-                    o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
-                    vec4 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
-                    ll += p0 + p1 + p2 + p3;
-                    VAF(vw0, vs0, p0); VAF(vw1, vs1, p1); VAF(vw2, vs2, p2); VAF(vw3, vs3, p3);
-                }
-
-                // Exact tail for any remaining 1..(n_hw*4-1) tokens (uniform sum16 before tv guard).
-                uint t_tail0    = seg_s + n_full * step4;
-                uint tail_iters = (seg_e - t_tail0 + n_hw - 1u) / n_hw;
-                for (uint ti = 0u; ti < tail_iters; ++ti) {
-                    uint t   = t_tail0 + ti * n_hw + hw_id;
-                    bool tv  = (t < seg_e);
-                    uint kb  = base_h + (tv ? t : seg_s) * 18u;
-                    uint kw  = tv ? k_cache[kb + l16] : 0u;
-                    uint ks  = tv ? k_cache[kb + 16u + sc_w] : 0u;
-                    uint vw  = tv ? v_cache[kb + l16] : 0u;
-                    uint vs  = tv ? v_cache[kb + 16u + sc_w] : 0u;
-                    vec4 s;
-                    KDF(kw, ks, s);
-                    if (tv) {
-                        vec4 mn = max(mm, s);
+                if (kv_s8) {
+                    uint l16_2 = l16 << 1u;
+                    for (uint it = 0u; it < n_full; ++it) {
+                        uint t   = seg_s + it * step4 + (hw_id << 2u);
+                        uint kb0 = base_h + t * 34u, kb1 = kb0 + 34u, kb2 = kb0 + 68u, kb3 = kb0 + 102u;
+                        uint kwa0 = k_cache[kb0 + l16_2], kwb0 = k_cache[kb0 + l16_2 + 1u], ks0 = k_cache[kb0 + 32u + sc_w];
+                        uint kwa1 = k_cache[kb1 + l16_2], kwb1 = k_cache[kb1 + l16_2 + 1u], ks1 = k_cache[kb1 + 32u + sc_w];
+                        uint kwa2 = k_cache[kb2 + l16_2], kwb2 = k_cache[kb2 + l16_2 + 1u], ks2 = k_cache[kb2 + 32u + sc_w];
+                        uint kwa3 = k_cache[kb3 + l16_2], kwb3 = k_cache[kb3 + l16_2 + 1u], ks3 = k_cache[kb3 + 32u + sc_w];
+                        uint vwa0 = v_cache[kb0 + l16_2], vwb0 = v_cache[kb0 + l16_2 + 1u], vs0 = v_cache[kb0 + 32u + sc_w];
+                        uint vwa1 = v_cache[kb1 + l16_2], vwb1 = v_cache[kb1 + l16_2 + 1u], vs1 = v_cache[kb1 + 32u + sc_w];
+                        uint vwa2 = v_cache[kb2 + l16_2], vwb2 = v_cache[kb2 + l16_2 + 1u], vs2 = v_cache[kb2 + 32u + sc_w];
+                        uint vwa3 = v_cache[kb3 + l16_2], vwb3 = v_cache[kb3 + l16_2 + 1u], vs3 = v_cache[kb3 + 32u + sc_w];
+                        vec4 s0, s1, s2, s3;
+                        KDF8(kwa0, kwb0, ks0, s0); KDF8(kwa1, kwb1, ks1, s1); KDF8(kwa2, kwb2, ks2, s2); KDF8(kwa3, kwb3, ks3, s3);
+                        vec4 mn = max(mm, max(max(s0, s1), max(s2, s3)));
                         vec4 al = exp2(mm - mn);
-                        vec4 p  = exp2(s - mn);
                         mm = mn;
-                        ll = ll * al + p;
+                        ll *= al;
                         o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
                         o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
-                        VAF(vw, vs, p);
+                        vec4 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
+                        ll += p0 + p1 + p2 + p3;
+                        VAF8(vwa0, vwb0, vs0, p0); VAF8(vwa1, vwb1, vs1, p1); VAF8(vwa2, vwb2, vs2, p2); VAF8(vwa3, vwb3, vs3, p3);
+                    }
+                    uint t_tail0    = seg_s + n_full * step4;
+                    uint tail_iters = (seg_e - t_tail0 + n_hw - 1u) / n_hw;
+                    for (uint ti = 0u; ti < tail_iters; ++ti) {
+                        uint t   = t_tail0 + ti * n_hw + hw_id;
+                        bool tv  = (t < seg_e);
+                        uint kb  = base_h + (tv ? t : seg_s) * 34u;
+                        uint kwa = tv ? k_cache[kb + l16_2] : 0u;
+                        uint kwb = tv ? k_cache[kb + l16_2 + 1u] : 0u;
+                        uint ks  = tv ? k_cache[kb + 32u + sc_w] : 0u;
+                        uint vwa = tv ? v_cache[kb + l16_2] : 0u;
+                        uint vwb = tv ? v_cache[kb + l16_2 + 1u] : 0u;
+                        uint vs  = tv ? v_cache[kb + 32u + sc_w] : 0u;
+                        vec4 s;
+                        KDF8(kwa, kwb, ks, s);
+                        if (tv) {
+                            vec4 mn = max(mm, s);
+                            vec4 al = exp2(mm - mn);
+                            vec4 p  = exp2(s - mn);
+                            mm = mn;
+                            ll = ll * al + p;
+                            o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                            o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
+                            VAF8(vwa, vwb, vs, p);
+                        }
+                    }
+                } else {
+                    for (uint it = 0u; it < n_full; ++it) {
+                        uint t   = seg_s + it * step4 + (hw_id << 2u);
+                        uint kb0 = base_h + t * 18u, kb1 = kb0 + 18u, kb2 = kb0 + 36u, kb3 = kb0 + 54u;
+                        uint kw0 = k_cache[kb0 + l16], ks0 = k_cache[kb0 + 16u + sc_w];
+                        uint kw1 = k_cache[kb1 + l16], ks1 = k_cache[kb1 + 16u + sc_w];
+                        uint kw2 = k_cache[kb2 + l16], ks2 = k_cache[kb2 + 16u + sc_w];
+                        uint kw3 = k_cache[kb3 + l16], ks3 = k_cache[kb3 + 16u + sc_w];
+                        uint vw0 = v_cache[kb0 + l16], vs0 = v_cache[kb0 + 16u + sc_w];
+                        uint vw1 = v_cache[kb1 + l16], vs1 = v_cache[kb1 + 16u + sc_w];
+                        uint vw2 = v_cache[kb2 + l16], vs2 = v_cache[kb2 + 16u + sc_w];
+                        uint vw3 = v_cache[kb3 + l16], vs3 = v_cache[kb3 + 16u + sc_w];
+                        vec4 s0, s1, s2, s3;
+                        KDF(kw0, ks0, s0); KDF(kw1, ks1, s1); KDF(kw2, ks2, s2); KDF(kw3, ks3, s3);
+                        vec4 mn = max(mm, max(max(s0, s1), max(s2, s3)));
+                        vec4 al = exp2(mm - mn);
+                        mm = mn;
+                        ll *= al;
+                        o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                        o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
+                        vec4 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
+                        ll += p0 + p1 + p2 + p3;
+                        VAF(vw0, vs0, p0); VAF(vw1, vs1, p1); VAF(vw2, vs2, p2); VAF(vw3, vs3, p3);
+                    }
+
+                    // Exact tail for any remaining 1..(n_hw*4-1) tokens (uniform sum16 before tv guard).
+                    uint t_tail0    = seg_s + n_full * step4;
+                    uint tail_iters = (seg_e - t_tail0 + n_hw - 1u) / n_hw;
+                    for (uint ti = 0u; ti < tail_iters; ++ti) {
+                        uint t   = t_tail0 + ti * n_hw + hw_id;
+                        bool tv  = (t < seg_e);
+                        uint kb  = base_h + (tv ? t : seg_s) * 18u;
+                        uint kw  = tv ? k_cache[kb + l16] : 0u;
+                        uint ks  = tv ? k_cache[kb + 16u + sc_w] : 0u;
+                        uint vw  = tv ? v_cache[kb + l16] : 0u;
+                        uint vs  = tv ? v_cache[kb + 16u + sc_w] : 0u;
+                        vec4 s;
+                        KDF(kw, ks, s);
+                        if (tv) {
+                            vec4 mn = max(mm, s);
+                            vec4 al = exp2(mm - mn);
+                            vec4 p  = exp2(s - mn);
+                            mm = mn;
+                            ll = ll * al + p;
+                            o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                            o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
+                            VAF(vw, vs, p);
+                        }
                     }
                 }
             }
             #undef KDF
             #undef VAF
+            #undef KDF8
+            #undef VAF8
 
             // Intra-warp merge across half_w = 0 and half_w = 1 (zero LDS, zero barriers).
             vec4 om = max(mm, subgroupShuffleXor(mm, 16u));
