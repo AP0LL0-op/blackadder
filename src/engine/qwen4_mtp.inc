@@ -1135,6 +1135,7 @@
         mtp_defer_sample = false;
         mtp_in_verify = false;
         ngram_spec_saving = false;
+        if (cancel_requested.load(std::memory_order_relaxed)) { out_emitted.clear(); return; }
 
         if (is_sampled) {
             const int H = C.hidden_size, V = C.vocab_size;
