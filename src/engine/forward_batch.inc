@@ -1207,6 +1207,17 @@
                         return;
                     }
                 }
+                if (B >= 32 && m.K >= 32 && (m.K & 31) == 0 && (x_str_f32 & 3u) == 0u) {
+                    const VkPipe& s8tp = (bl == p_bl_q) ? p_bs8_t_q : (bl == p_bl_k) ? p_bs8_t_k : (bl == p_bl_v) ? p_bs8_t_v
+                                       : (bl == p_bl_o) ? p_bs8_t_o : (bl == p_bl_g) ? p_bs8_t_g : (bl == p_bl_u) ? p_bs8_t_u
+                                       : (bl == p_bl_d) ? p_bs8_t_d : (bl == p_bl_qkv) ? p_bs8_t_qkv : p_bs8_t_z;
+                    if (s8tp.pipe) {
+                        GemmBatchPC pc{(uint32_t)(m.off_q >> 4), (uint32_t)(m.off_s >> 2),
+                                       x_str_f32 >> 2, y_str_f32, (uint32_t)m.M, (uint32_t)m.K, (uint32_t)B, 1.0f};
+                        dispatch2d(s8tp, &pc, sizeof(pc), ((uint32_t)m.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+                        return;
+                    }
+                }
                 const VkPipe& s8p = (bl == p_bl_q) ? p_bs8_q : (bl == p_bl_k) ? p_bs8_k : (bl == p_bl_v) ? p_bs8_v
                                   : (bl == p_bl_o) ? p_bs8_o : (bl == p_bl_g) ? p_bs8_g : (bl == p_bl_u) ? p_bs8_u
                                   : (bl == p_bl_d) ? p_bs8_d : (bl == p_bl_qkv) ? p_bs8_qkv : p_bs8_z;
@@ -1350,7 +1361,11 @@
                         dispatch(p_relu2_sh_b, &r2sb, sizeof(r2sb), (n_sh + 255u) / 256u);
                         barrier();
                         // Exact FP32 activation down_proj for ReLU^2 shared expert (avoids 7-bit Q8_K32 loss at B>=32!)
-                        if (L.wdown.fmt == FMT_S8 && p_bs8_d.pipe) {
+                        if (L.wdown.fmt == FMT_S8 && B >= 32 && L.wdown.K >= 32 && (L.wdown.K & 31) == 0 && (SI & 3) == 0 && p_bs8_t_d.pipe) {
+                            GemmBatchPC pcd{(uint32_t)(L.wdown.off_q >> 4), (uint32_t)(L.wdown.off_s >> 2),
+                                            (uint32_t)SI >> 2, (uint32_t)H, (uint32_t)L.wdown.M, (uint32_t)L.wdown.K, (uint32_t)B, 1.0f};
+                            dispatch2d(p_bs8_t_d, &pcd, sizeof(pcd), ((uint32_t)L.wdown.M + 63u) / 64u, ((uint32_t)B + 63u) / 64u);
+                        } else if (L.wdown.fmt == FMT_S8 && p_bs8_d.pipe) {
                             GemmBatchPC pcd{(uint32_t)(L.wdown.off_q >> 4), (uint32_t)(L.wdown.off_s >> 2),
                                             (uint32_t)SI >> 2, (uint32_t)H, (uint32_t)L.wdown.M, (uint32_t)L.wdown.K, (uint32_t)B, 1.0f};
                             dispatch2d(p_bs8_d, &pcd, sizeof(pcd), ((uint32_t)L.wdown.M + 15u) / 16u, ((uint32_t)B + 15u) / 16u);
@@ -1510,7 +1525,12 @@
                                     uint32_t d_gu[2] = {(uint32_t)((size_t)grp.off * H * 4ULL), (uint32_t)((size_t)grp.off * MI * 4ULL)};
                                     GemmBatchPC pu{(uint32_t)((eb + model.exp_off_uq) >> 4), (uint32_t)((eb + model.exp_off_us) >> 2),
                                                    (uint32_t)(H >> 2), (uint32_t)MI, (uint32_t)MI, (uint32_t)H, (uint32_t)grp.nh, 1.0f};
-                                    dispatch2d_dyn(grp.is_pcie ? p_pcie_eu_dyn : p_bl_eu_dyn[eslab], &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                                    const VkPipe& put = grp.is_pcie ? p_pcie_eu_dyn_t : p_bl_eu_dyn_t[eslab];
+                                    if (grp.nh >= 32 && put.pipe) {
+                                        dispatch2d_dyn(put, &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 63u) / 64u, ((uint32_t)grp.nh + 63u) / 64u);
+                                    } else {
+                                        dispatch2d_dyn(grp.is_pcie ? p_pcie_eu_dyn : p_bl_eu_dyn[eslab], &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                                    }
                                 }
                             }
                             barrier();
@@ -1529,7 +1549,12 @@
                                     uint32_t d_dn[2] = {(uint32_t)((size_t)grp.off * MI * 4ULL), (uint32_t)((size_t)grp.off * H * 4ULL)};
                                     GemmBatchPC pd{(uint32_t)((eb + model.exp_off_dq) >> 4), (uint32_t)((eb + model.exp_off_ds) >> 2),
                                                    (uint32_t)(MI >> 2), (uint32_t)H, (uint32_t)H, (uint32_t)MI, (uint32_t)grp.nh, 1.0f};
-                                    dispatch2d_dyn(grp.is_pcie ? p_pcie_ed_dyn : p_bl_ed_dyn[eslab], &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                                    const VkPipe& pdt = grp.is_pcie ? p_pcie_ed_dyn_t : p_bl_ed_dyn_t[eslab];
+                                    if (grp.nh >= 32 && pdt.pipe) {
+                                        dispatch2d_dyn(pdt, &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 63u) / 64u, ((uint32_t)grp.nh + 63u) / 64u);
+                                    } else {
+                                        dispatch2d_dyn(grp.is_pcie ? p_pcie_ed_dyn : p_bl_ed_dyn[eslab], &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                                    }
                                 }
                             }
                             barrier();
@@ -2164,8 +2189,13 @@
                                            (uint32_t)(H >> 2), (uint32_t)MI, (uint32_t)MI, (uint32_t)H, (uint32_t)grp.nh, 1.0f};
                             GemmBatchPC pu{(uint32_t)((eb + model.exp_off_uq) >> 4), (uint32_t)((eb + model.exp_off_us) >> 2),
                                            (uint32_t)(H >> 2), (uint32_t)MI, (uint32_t)MI, (uint32_t)H, (uint32_t)grp.nh, 1.0f};
-                            dispatch2d_dyn(p_bl_eg_dyn[eslab], &pg, sizeof(pg), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
-                            dispatch2d_dyn(p_bl_eu_dyn[eslab], &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                            if (grp.nh >= 32 && p_bl_eg_dyn_t[eslab].pipe && p_bl_eu_dyn_t[eslab].pipe) {
+                                dispatch2d_dyn(p_bl_eg_dyn_t[eslab], &pg, sizeof(pg), d_gu, 2, ((uint32_t)MI + 63u) / 64u, ((uint32_t)grp.nh + 63u) / 64u);
+                                dispatch2d_dyn(p_bl_eu_dyn_t[eslab], &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 63u) / 64u, ((uint32_t)grp.nh + 63u) / 64u);
+                            } else {
+                                dispatch2d_dyn(p_bl_eg_dyn[eslab], &pg, sizeof(pg), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                                dispatch2d_dyn(p_bl_eu_dyn[eslab], &pu, sizeof(pu), d_gu, 2, ((uint32_t)MI + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                            }
                         }
                     }
                     barrier();
@@ -2183,7 +2213,11 @@
                             uint32_t d_dn[2] = {(uint32_t)((size_t)grp.off * MI * 4ULL), (uint32_t)((size_t)grp.off * H * 4ULL)};
                             GemmBatchPC pd{(uint32_t)((eb + model.exp_off_dq) >> 4), (uint32_t)((eb + model.exp_off_ds) >> 2),
                                            (uint32_t)(MI >> 2), (uint32_t)H, (uint32_t)H, (uint32_t)MI, (uint32_t)grp.nh, 1.0f};
-                            dispatch2d_dyn(p_bl_ed_dyn[eslab], &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                            if (grp.nh >= 32 && p_bl_ed_dyn_t[eslab].pipe) {
+                                dispatch2d_dyn(p_bl_ed_dyn_t[eslab], &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 63u) / 64u, ((uint32_t)grp.nh + 63u) / 64u);
+                            } else {
+                                dispatch2d_dyn(p_bl_ed_dyn[eslab], &pd, sizeof(pd), d_dn, 2, ((uint32_t)H + 15u) / 16u, ((uint32_t)grp.nh + 15u) / 16u);
+                            }
                         }
                     }
                     barrier();

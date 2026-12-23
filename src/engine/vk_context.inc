@@ -181,7 +181,24 @@
 
         uint32_t qc = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &qc, nullptr);
         std::vector<VkQueueFamilyProperties> qp(qc); vkGetPhysicalDeviceQueueFamilyProperties(phys, &qc, qp.data());
-        for (uint32_t i = 0; i < qc; ++i) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfamily = i; break; }
+        // [v2.3.3] Explicitly prefer universal graphics+compute queue (avoids async-compute penalty
+        // documented in llama.cpp PR #20599 / commit 740a447); opt-in OROCHI_COMPUTE_QUEUE=1 overrides.
+        const bool want_compute_only = (std::getenv("OROCHI_COMPUTE_QUEUE") != nullptr &&
+                                        std::atoi(std::getenv("OROCHI_COMPUTE_QUEUE")) != 0);
+        uint32_t q_gfx_comp = UINT32_MAX, q_comp_only = UINT32_MAX, q_any_comp = UINT32_MAX;
+        for (uint32_t i = 0; i < qc; ++i) {
+            if (!(qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+            if (q_any_comp == UINT32_MAX) q_any_comp = i;
+            if (qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+                if (q_gfx_comp == UINT32_MAX) q_gfx_comp = i;
+            } else if (q_comp_only == UINT32_MAX) {
+                q_comp_only = i;
+            }
+        }
+        if (want_compute_only && q_comp_only != UINT32_MAX) qfamily = q_comp_only;
+        else if (q_gfx_comp != UINT32_MAX) qfamily = q_gfx_comp;
+        else if (q_any_comp != UINT32_MAX) qfamily = q_any_comp;
+        else { fprintf(stderr, "[OROCHI ERR] No Vulkan compute queue family found!\n"); return false; }
         float prio = 1.0f;
         VkDeviceQueueCreateInfo dqci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         dqci.queueFamilyIndex = qfamily; dqci.queueCount = 1; dqci.pQueuePriorities = &prio;
@@ -221,6 +238,7 @@
         cbai.commandPool = cmd_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
         ORO_VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; ORO_VK_CHECK(vkCreateFence(dev, &fci, nullptr, &sync_fence));
+        init_pipeline_cache(props);
 
         const char* dtype = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? "dGPU"
                           : (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? "iGPU" : "GPU";
@@ -417,6 +435,113 @@
         free_buf(stg);
     }
 
+    // [v2.3.3] Persistent disk VkPipelineCache keyed on (vendorID, deviceID, driverVersion, pipelineCacheUUID).
+    // Fail-open to VK_NULL_HANDLE on any I/O or driver rejection; atomic temp+rename on save.
+    static void mkdir_p_cache(const std::string& dir) {
+#ifndef _WIN32
+        std::string cur;
+        for (size_t i = 0; i < dir.size(); ++i) {
+            cur.push_back(dir[i]);
+            if (dir[i] == '/' || i + 1 == dir.size()) {
+                if (!cur.empty() && cur != "/") ::mkdir(cur.c_str(), 0700);
+            }
+        }
+#else
+        (void)dir;
+#endif
+    }
+
+    void init_pipeline_cache(const VkPhysicalDeviceProperties& props) {
+        pipeline_cache = VK_NULL_HANDLE;
+        pipeline_cache_path.clear();
+        pipeline_cache_saved_bytes = 0;
+        pipeline_cache_dirty = false;
+#ifndef _WIN32
+        if (const char* noc = std::getenv("OROCHI_NO_PIPELINE_CACHE"); noc && std::atoi(noc) != 0) return;
+        std::string base;
+        if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
+            base = std::string(xdg) + "/blackadder";
+        } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+            base = std::string(home) + "/.cache/blackadder";
+        }
+        std::vector<uint8_t> init_data;
+        if (!base.empty()) {
+            char uuid_hex[VK_UUID_SIZE * 2 + 1];
+            for (size_t i = 0; i < VK_UUID_SIZE; ++i)
+                std::snprintf(uuid_hex + i * 2, 3, "%02x", (unsigned)props.pipelineCacheUUID[i]);
+            uuid_hex[VK_UUID_SIZE * 2] = '\0';
+            char fname[160];
+            std::snprintf(fname, sizeof(fname), "/vk_pc_%04x_%04x_%08x_%s.bin",
+                          (unsigned)props.vendorID, (unsigned)props.deviceID,
+                          (unsigned)props.driverVersion, uuid_hex);
+            pipeline_cache_path = base + fname;
+            if (FILE* f = std::fopen(pipeline_cache_path.c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                long sz = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                if (sz > 0 && sz <= 64L * 1024L * 1024L) {
+                    init_data.resize((size_t)sz);
+                    if (std::fread(init_data.data(), 1, (size_t)sz, f) != (size_t)sz) init_data.clear();
+                }
+                std::fclose(f);
+            }
+        }
+        VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        if (!init_data.empty()) {
+            pcci.initialDataSize = init_data.size();
+            pcci.pInitialData = init_data.data();
+        }
+        if (vkCreatePipelineCache(dev, &pcci, nullptr, &pipeline_cache) != VK_SUCCESS) {
+            if (!init_data.empty()) {
+                pcci.initialDataSize = 0;
+                pcci.pInitialData = nullptr;
+                if (vkCreatePipelineCache(dev, &pcci, nullptr, &pipeline_cache) != VK_SUCCESS)
+                    pipeline_cache = VK_NULL_HANDLE;
+            } else {
+                pipeline_cache = VK_NULL_HANDLE;
+            }
+        } else {
+            pipeline_cache_saved_bytes = init_data.size();
+        }
+#else
+        (void)props;
+#endif
+    }
+
+    void save_pipeline_cache() {
+#ifndef _WIN32
+        if (!dev || pipeline_cache == VK_NULL_HANDLE || pipeline_cache_path.empty() || !pipeline_cache_dirty) return;
+        size_t sz = 0;
+        if (vkGetPipelineCacheData(dev, pipeline_cache, &sz, nullptr) != VK_SUCCESS || sz == 0 || sz > 64ULL * 1024ULL * 1024ULL)
+            return;
+        if (sz == pipeline_cache_saved_bytes) { pipeline_cache_dirty = false; return; }
+        std::vector<uint8_t> data(sz);
+        if (vkGetPipelineCacheData(dev, pipeline_cache, &sz, data.data()) != VK_SUCCESS || sz == 0) return;
+        data.resize(sz);
+        size_t slash = pipeline_cache_path.find_last_of('/');
+        if (slash != std::string::npos) mkdir_p_cache(pipeline_cache_path.substr(0, slash));
+        std::string tmp = pipeline_cache_path + ".tmp." + std::to_string((long long)::getpid());
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        bool ok = (std::fwrite(data.data(), 1, data.size(), f) == data.size()) && (std::fflush(f) == 0);
+        if (std::fclose(f) != 0) ok = false;
+        if (ok && std::rename(tmp.c_str(), pipeline_cache_path.c_str()) == 0) {
+            pipeline_cache_saved_bytes = data.size();
+            pipeline_cache_dirty = false;
+        } else {
+            std::remove(tmp.c_str());
+        }
+#endif
+    }
+
+    void save_and_destroy_pipeline_cache() {
+        save_pipeline_cache();
+        if (dev && pipeline_cache != VK_NULL_HANDLE) {
+            vkDestroyPipelineCache(dev, pipeline_cache, nullptr);
+            pipeline_cache = VK_NULL_HANDLE;
+        }
+    }
+
     VkPipe make_pipe_mem(const unsigned char* spv, unsigned int spv_len, const std::vector<VkBuf>& bufs, uint32_t pc_sz, bool require_wave32 = false) {
         VkPipe p{};
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -454,7 +579,8 @@
             }
         }
         cpci.layout = p.layout;
-        ORO_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipe));
+        ORO_VK_CHECK(vkCreateComputePipelines(dev, pipeline_cache, 1, &cpci, nullptr, &p.pipe));
+        pipeline_cache_dirty = true;
         vkDestroyShaderModule(dev, sm, nullptr);
 
         VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)bufs.size()};

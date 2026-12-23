@@ -1,0 +1,162 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// BLACKADDER v2.3.3 Pure Vulkan 1.2 — BM=64 x BN=64 x BK=32 Planar 8-bit S8 GEMM (Exact FP32 Activations)
+// Every signed int8 weight [-128..127] is 100% lossless in IEEE-754 float16_t s_W; activations & accum stay FP32!
+// Cuts VRAM weight reads up to 4x vs gemm_s8_batch.comp (16x16) on exact-FP32 Nemotron-H & OROCHI_NO_IDP=1 prefills.
+// WG: 16x16 = 256 threads | 4x4 FP32 register tile | 64-bit coalesced uvec2 W loads | register prefetch | K-phase rotation.
+// LDS: s_W[32][68] FP16 (4.25 KiB) + s_X[32][68] FP32 (8.5 KiB) + s_sc[64] FP32 (256 B) = 13.0 KiB total (<16 KiB).
+// Requires shaderFloat16; subgroup-agnostic (require_wave32 = false); Dispatch: ((M + 63) / 64, (B + 63) / 64, 1)
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer SlabU2  { uvec2 w_u2[];  };
+layout(std430, binding = 1) readonly buffer SlabS16 { uint  w_s16[]; };
+layout(std430, binding = 2) readonly buffer InX     { vec4  x_v4[];  };
+layout(std430, binding = 3) writeonly buffer OutY   { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off_u4;   // byte_offset_qs / 16
+    uint s_off_f32;  // byte_offset_scales / 4 (packed 2x FP16 per uint, 1 FP16 per 32 weights)
+    uint x_str_v4;   // per-token input stride in vec4 (float_stride / 4)
+    uint y_str_f32;  // per-token output stride in floats
+    uint M;
+    uint K;          // multiple of 32
+    uint B;          // total tokens
+    float scale_out;
+} pc;
+
+// +4 pad cuts LDS bank conflicts while preserving alignment
+shared float16_t s_W[32][68];
+shared float     s_X[32][68];
+shared float     s_sc[64];
+
+void store_w8_i8_exact(uint r, uint k0, uvec2 pw) {
+    int w0 = int(pw.x);
+    int w1 = int(pw.y);
+    s_W[k0 + 0u][r] = float16_t(bitfieldExtract(w0,  0, 8));
+    s_W[k0 + 1u][r] = float16_t(bitfieldExtract(w0,  8, 8));
+    s_W[k0 + 2u][r] = float16_t(bitfieldExtract(w0, 16, 8));
+    s_W[k0 + 3u][r] = float16_t(bitfieldExtract(w0, 24, 8));
+    s_W[k0 + 4u][r] = float16_t(bitfieldExtract(w1,  0, 8));
+    s_W[k0 + 5u][r] = float16_t(bitfieldExtract(w1,  8, 8));
+    s_W[k0 + 6u][r] = float16_t(bitfieldExtract(w1, 16, 8));
+    s_W[k0 + 7u][r] = float16_t(bitfieldExtract(w1, 24, 8));
+}
+
+void main() {
+    uint tx  = gl_LocalInvocationID.x; // 0..15 -> 4 tokens (n0 = tx*4 .. +3)
+    uint ty  = gl_LocalInvocationID.y; // 0..15 -> 4 rows   (r0 = ty*4 .. +3)
+    uint tid = ty * 16u + tx;          // 0..255
+
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint b0 = gl_WorkGroupID.y * 64u;
+
+    uint num_groups = pc.K >> 5u;
+    if (num_groups == 0u) return;
+    uint num_sw     = (num_groups + 1u) >> 1u;
+    uint q_u2_base  = pc.q_off_u4 << 1u;
+
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+
+    // W load: 256 threads load 64 rows x 4 uvec2 (= 32 bytes/row = 1 BK=32 tile), 100% coalesced
+    uint w_r   = tid >> 2u;          // 0..63
+    uint w_sub = tid & 3u;           // 0..3 -> k0 = w_sub * 8
+    uint w_k0  = w_sub << 3u;
+    bool w_ok  = (m0 + w_r < pc.M);
+    uint w_qb  = q_u2_base + ((m0 + w_r) * num_groups) * 4u + w_sub;
+    uint w_sb  = pc.s_off_f32 + (m0 + w_r) * num_sw;
+
+    // X load: 256 threads load 64 tokens x 8 vec4 = 512 vec4 (2 vec4/thread, 100% coalesced)
+    uint x_t0   = tid >> 3u;         // 0..31
+    uint x_v    = tid & 7u;          // 0..7
+    uint x_t1   = x_t0 + 32u;        // 32..63
+    bool x_ok0  = (b0 + x_t0 < pc.B);
+    bool x_ok1  = (b0 + x_t1 < pc.B);
+    uint x_off0 = (b0 + x_t0) * pc.x_str_v4 + x_v;
+    uint x_off1 = (b0 + x_t1) * pc.x_str_v4 + x_v;
+    uint xk     = x_v << 2u;
+
+    uint r0 = ty * 4u;
+    uint n0 = tx * 4u;
+
+    // WG-uniform K-stride phase rotation breaks RDNA2/RDNA3 L2/DRAM set conflicts on K % 2048 == 0.
+    // p_off is always a multiple of 32 (even), preserving aligned (even, odd) FP16 scale pairs!
+    bool is_p64 = (num_groups >= 64u) && ((num_groups & 63u) == 0u);
+    uint p_mask = (num_groups >= 256u) ? 7u : ((num_groups >= 128u) ? 3u : 1u);
+    uint p_off  = is_p64 ? ((gl_WorkGroupID.x & p_mask) * 32u) : 0u;
+    uint gr0    = p_off;
+
+    // Prefetch tile 0 before entering the loop so global reads overlap the compute phase
+    uvec2 pw = w_ok ? w_u2[w_qb + (gr0 << 2u)] : uvec2(0u);
+    uint  ps = (w_ok && w_sub == 0u) ? w_s16[w_sb + (gr0 >> 1u)] : 0u;
+    vec4 px0 = x_ok0 ? x_v4[x_off0 + (gr0 << 3u)] : vec4(0.0);
+    vec4 px1 = x_ok1 ? x_v4[x_off1 + (gr0 << 3u)] : vec4(0.0);
+
+    for (uint g = 0u; g < num_groups; ++g) {
+        if (w_ok) {
+            store_w8_i8_exact(w_r, w_k0, pw);
+            if (w_sub == 0u) {
+                vec2 sp = unpackHalf2x16(ps);
+                s_sc[w_r] = ((g & 1u) != 0u) ? sp.y : sp.x;
+            }
+        } else {
+            for (uint j = 0u; j < 8u; ++j) s_W[w_k0 + j][w_r] = float16_t(0.0);
+            if (w_sub == 0u) s_sc[w_r] = 0.0;
+        }
+
+        s_X[xk + 0u][x_t0] = px0.x; s_X[xk + 1u][x_t0] = px0.y;
+        s_X[xk + 2u][x_t0] = px0.z; s_X[xk + 3u][x_t0] = px0.w;
+        s_X[xk + 0u][x_t1] = px1.x; s_X[xk + 1u][x_t1] = px1.y;
+        s_X[xk + 2u][x_t1] = px1.z; s_X[xk + 3u][x_t1] = px1.w;
+
+        barrier();
+
+        uint gn = g + 1u;
+        if (gn < num_groups) {
+            uint gnr = gn + p_off;
+            if (is_p64 && gnr >= num_groups) gnr -= num_groups;
+            pw = w_ok ? w_u2[w_qb + (gnr << 2u)] : uvec2(0u);
+            if (w_ok && w_sub == 0u && ((gn & 1u) == 0u)) {
+                ps = w_s16[w_sb + (gnr >> 1u)];
+            }
+            uint g8n = gnr << 3u;
+            px0 = x_ok0 ? x_v4[x_off0 + g8n] : vec4(0.0);
+            px1 = x_ok1 ? x_v4[x_off1 + g8n] : vec4(0.0);
+        }
+
+        vec4 t0 = vec4(0.0), t1 = vec4(0.0), t2 = vec4(0.0), t3 = vec4(0.0);
+        for (uint k = 0u; k < 32u; ++k) {
+            vec4 rx = vec4(s_X[k][n0 + 0u], s_X[k][n0 + 1u], s_X[k][n0 + 2u], s_X[k][n0 + 3u]);
+            t0 = fma(vec4(float(s_W[k][r0 + 0u])), rx, t0);
+            t1 = fma(vec4(float(s_W[k][r0 + 1u])), rx, t1);
+            t2 = fma(vec4(float(s_W[k][r0 + 2u])), rx, t2);
+            t3 = fma(vec4(float(s_W[k][r0 + 3u])), rx, t3);
+        }
+
+        c0 = fma(t0, vec4(s_sc[r0 + 0u]), c0);
+        c1 = fma(t1, vec4(s_sc[r0 + 1u]), c1);
+        c2 = fma(t2, vec4(s_sc[r0 + 2u]), c2);
+        c3 = fma(t3, vec4(s_sc[r0 + 3u]), c3);
+
+        barrier();
+    }
+
+    float sc = pc.scale_out;
+    uint gr0_out = m0 + r0;
+    uint gb0_out = b0 + n0;
+
+    #define STORE_ROW(ROW, CV) \
+        if ((ROW) < pc.M) { \
+            vec4 v = (CV) * sc; \
+            if (gb0_out + 0u < pc.B) y_out[(gb0_out + 0u) * pc.y_str_f32 + (ROW)] = v.x; \
+            if (gb0_out + 1u < pc.B) y_out[(gb0_out + 1u) * pc.y_str_f32 + (ROW)] = v.y; \
+            if (gb0_out + 2u < pc.B) y_out[(gb0_out + 2u) * pc.y_str_f32 + (ROW)] = v.z; \
+            if (gb0_out + 3u < pc.B) y_out[(gb0_out + 3u) * pc.y_str_f32 + (ROW)] = v.w; \
+        }
+
+    STORE_ROW(gr0_out + 0u, c0)
+    STORE_ROW(gr0_out + 1u, c1)
+    STORE_ROW(gr0_out + 2u, c2)
+    STORE_ROW(gr0_out + 3u, c3)
+    #undef STORE_ROW
+}

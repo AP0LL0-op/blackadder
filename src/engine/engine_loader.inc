@@ -1636,7 +1636,8 @@
                         }
                     }
                     cpci.layout = p.layout;
-                    ORO_VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipe));
+                    ORO_VK_CHECK(vkCreateComputePipelines(dev, pipeline_cache, 1, &cpci, nullptr, &p.pipe));
+                    pipeline_cache_dirty = true;
                     vkDestroyShaderModule(dev, sm, nullptr);
                     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
                     dpci.maxSets = 1; dpci.poolSizeCount = (uint32_t)psizes.size(); dpci.pPoolSizes = psizes.data();
@@ -1665,6 +1666,7 @@
                 const VkDeviceSize r_xin = (VkDeviceSize)moe_prefill_b * (VkDeviceSize)H * 4ULL;
                 const VkDeviceSize r_mi  = (VkDeviceSize)moe_prefill_b * (VkDeviceSize)moe_mi * 4ULL;
                 const VkDeviceSize r_h1  = (VkDeviceSize)H * 4ULL;
+                const bool moe_tiled_ok  = tiled_gemm_active && (H >= 128) && ((H & 127) == 0) && (moe_mi >= 128) && ((moe_mi & 127) == 0);
                 for (int s = 0; s < n_s4_slabs; ++s) {
                     const VkBuf& sb = b_slabs[s];
                     if (!C.moe_non_gated) {
@@ -1672,6 +1674,11 @@
                         p_bl_eg_dyn[s] = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
                                                        {sb, sb, b_moe_xin, b_moe_g}, {0, 0, 1, 1},
                                                        {sb.size, sb.size, r_xin, r_mi}, 32, true);
+                        if (moe_tiled_ok) {
+                            p_bl_eg_dyn_t[s] = make_pipe_dyn(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len,
+                                                             {sb, sb, b_moe_xin, b_moe_g}, {0, 0, 1, 1},
+                                                             {sb.size, sb.size, r_xin, r_mi}, 32, false);
+                        }
                     }
                     p_sl_eu_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_moe_xin, b_moe_u}, 32, true);
                     p_sl_ed_m[s] = make_pipe_mem(gemv_s4_off_spv, gemv_s4_off_spv_len, {sb, sb, b_moe_h, b_moe_out}, 32, true);
@@ -1681,6 +1688,14 @@
                     p_bl_ed_dyn[s] = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
                                                    {sb, sb, b_moe_h, b_moe_out}, {0, 0, 1, 1},
                                                    {sb.size, sb.size, r_mi, r_xin}, 32, true);
+                    if (moe_tiled_ok) {
+                        p_bl_eu_dyn_t[s] = make_pipe_dyn(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len,
+                                                         {sb, sb, b_moe_xin, b_moe_u}, {0, 0, 1, 1},
+                                                         {sb.size, sb.size, r_xin, r_mi}, 32, false);
+                        p_bl_ed_dyn_t[s] = make_pipe_dyn(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len,
+                                                         {sb, sb, b_moe_h, b_moe_out}, {0, 0, 1, 1},
+                                                         {sb.size, sb.size, r_mi, r_xin}, 32, false);
+                    }
                 }
                 if (!C.moe_non_gated)
                     p_eswiglu_m = make_pipe_mem(vec_ops_spv, vec_ops_spv_len, {b_moe_g, b_moe_u, b_moe_h}, 16, false);
@@ -1722,6 +1737,14 @@
                         p_pcie_ed_dyn = make_pipe_dyn(gemm_s4_batch_spv, gemm_s4_batch_spv_len,
                                                       {b_cpu_slab_vk, b_cpu_slab_vk, b_moe_h, b_moe_out}, {0, 0, 1, 1},
                                                       {b_cpu_slab_vk.size, b_cpu_slab_vk.size, r_mi, r_xin}, 32, true);
+                        if (moe_tiled_ok) {
+                            p_pcie_eu_dyn_t = make_pipe_dyn(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len,
+                                                            {b_cpu_slab_vk, b_cpu_slab_vk, b_moe_xin, b_moe_u}, {0, 0, 1, 1},
+                                                            {b_cpu_slab_vk.size, b_cpu_slab_vk.size, r_xin, r_mi}, 32, false);
+                            p_pcie_ed_dyn_t = make_pipe_dyn(gemm_s4_tiled_spv, gemm_s4_tiled_spv_len,
+                                                            {b_cpu_slab_vk, b_cpu_slab_vk, b_moe_h, b_moe_out}, {0, 0, 1, 1},
+                                                            {b_cpu_slab_vk.size, b_cpu_slab_vk.size, r_mi, r_xin}, 32, false);
+                        }
                         cpu_slab_gpu_active = true;
                         printf("[OROCHI PCIE-MOE] Zero-copy host-pinned cold slab active: %.2f GiB (0.00 GiB VRAM!)\n",
                                (double)model.cpu_slab.size() / 1073741824.0);
@@ -1914,6 +1937,19 @@
                 p_bs8_d   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_h_b,    b_sub_b},  32, true);
                 p_bs8_qkv = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_qkv_b},  32, true);
                 p_bs8_z   = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_z_b},    32, true);
+                if (has_shader_f16) {
+                    p_bs8_t_q   = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_q_b},    32, false);
+                    p_bs8_t_k   = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_k_b},    32, false);
+                    p_bs8_t_v   = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_v_b},    32, false);
+                    p_bs8_t_o   = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_aout_b, b_sub_b},  32, false);
+                    p_bs8_t_g   = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_gate_b}, 32, false);
+                    p_bs8_t_u   = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_up_b},   32, false);
+                    p_bs8_t_d   = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_h_b,    b_sub_b},  32, false);
+                    p_bs8_t_qkv = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_qkv_b},  32, false);
+                    p_bs8_t_z   = make_pipe_mem(gemm_s8_tiled_spv, gemm_s8_tiled_spv_len, {b_slab_s8, b_slab_s8, b_xn_b,   b_z_b},    32, false);
+                    printf("[OROCHI S8-TILED] Exact-FP32 BM=64xBN=64 gemm_s8_tiled active (B>=32, 0%% act quant!)\n");
+                    fflush(stdout);
+                }
                 if (C.has_hc) {
                     p_bs8_hc_dn = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_hc_xn_b,     b_hc_lo_inj_b}, 32, true);
                     p_bs8_hc_up = make_pipe_mem(gemm_s8_batch_spv, gemm_s8_batch_spv_len, {b_slab_s8, b_slab_s8, b_hc_lo_inj_b, b_hc_gate_b},   32, true);
@@ -2131,6 +2167,7 @@
         lm_scores.resize(C.vocab_size);
 
         reset();
+        save_pipeline_cache();
         if (C.is_moe) {
             printf("[OROCHI READY] GPU=%s | Pure Vulkan 1.2 MoE (0%% CUDA, 0%% Python!) | Active VRAM=%.2f / %.2f GiB | %d/%d hot experts/L | ctx=%d\n",
                    gpu_name.c_str(), vram_used_gib, (double)total_vram_bytes / 1073741824.0,
