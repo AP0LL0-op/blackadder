@@ -99,6 +99,7 @@
         free_pipe(p_mtp_eh_proj);
         free_pipe(p_mtp_eh_proj_b);
         free_pipe(p_mtp_moe_allgpu);
+        free_pipe(p_mtp_router_gpu);
         free_buf(b_mtp_e_in);
         free_buf(b_mtp_h_verify);
         free_buf(b_mtp_h_pending);
@@ -141,7 +142,7 @@
         b_mtp_h_cur         = make_buf(W * 4ULL, S, DL);
         b_mtp_eh_in         = make_buf(cap * (size_t)C.n_hc * (2ULL * H) * 4ULL, S, DL);
         b_mtp_pool_acc_snap = make_buf(idim * 4ULL, S, DL);
-        b_mtp_rlog          = make_buf(std::max<size_t>(256ULL, (size_t)(C.num_experts + 2) * 4ULL), S, DL);
+        b_mtp_rlog          = make_buf((H + (size_t)std::max(256, C.num_experts) + 16ULL) * 4ULL, S, DL);
         b_mtp_route         = make_buf(std::max<size_t>(256ULL, (size_t)(C.num_experts_per_tok + 1) * 8ULL), S, DL);
 
         p_mtp_eh_prep   = make_pipe_mem(mtp_ops_spv, mtp_ops_spv_len, {b_mtp_e_in, b_mtp_h_in, b_misc, b_mtp_eh_in}, 28, false);
@@ -166,11 +167,12 @@
                                (b_sub.size >= H * 4ULL) && (b_x.size >= H * 4ULL);
         if (allgpu_ok) {
             VkBuf exp_slab = b_slabs[ML.gpu_exp_slab]; // [v1.2-platform]
+            p_mtp_router_gpu = make_pipe_mem(router_fp32_spv, router_fp32_spv_len, {b_misc, b_xn, b_mtp_rlog}, 16, true);
             p_mtp_moe_allgpu = make_pipe_mem(
                 mtp_moe_allgpu_spv, mtp_moe_allgpu_spv_len,
                 {exp_slab, exp_slab, b_xn, b_mtp_rlog, b_mtp_route, b_eh, b_sub, b_x, b_misc, b_eh},
                 76, true);
-            mtp_allgpu_moe_ok = (p_mtp_moe_allgpu.pipe != VK_NULL_HANDLE);
+            mtp_allgpu_moe_ok = (p_mtp_router_gpu.pipe != VK_NULL_HANDLE) && (p_mtp_moe_allgpu.pipe != VK_NULL_HANDLE);
         }
 
         mtp_exp_slot.assign(C.num_experts, -1);
@@ -344,8 +346,9 @@
             out_probs.push_back({best_id, 1.0f});
             return;
         }
-        std::vector<std::pair<float, int>> cand;
-        cand.reserve(n_top);
+        thread_local std::vector<std::pair<float, int>> cand;
+        cand.clear();
+        if (cand.capacity() < n_top) cand.reserve(n_top);
         for (size_t i = 0; i < n_top; ++i)
             if (std::isfinite(exact_sc[i])) cand.push_back({exact_sc[i], top[i].second});
         if (cand.empty()) {
@@ -356,7 +359,8 @@
         std::partial_sort(cand.begin(), cand.begin() + klim, cand.end(),
                           [](const auto& a, const auto& b) { return a.first > b.first; });
         float ml = cand[0].first, invt = 1.0f / samp_temp, sp = 0.0f;
-        std::vector<float> pr(klim);
+        thread_local std::vector<float> pr;
+        pr.resize((size_t)klim);
         for (int i = 0; i < klim; ++i) { pr[i] = std::exp((cand[i].first - ml) * invt); sp += pr[i]; }
         for (int i = 0; i < klim; ++i) pr[i] /= sp;
         float min_p_thresh = (samp_min_p > 0.0f) ? (pr[0] * samp_min_p) : 0.0f;
@@ -663,7 +667,8 @@
                                     (C.norm_topk_prob ? 2u : 0u) |
                                     (ML.has_shared_gate ? 4u : 0u) |
                                     (ML.has_shared_expert ? 8u : 0u) |
-                                    (ML.has_router_bias ? 16u : 0u);
+                                    (ML.has_router_bias ? 16u : 0u) |
+                                    128u /*rlog_off_H: read directly from VRAM b_mtp_rlog, zero PCIe bounce*/;
             MtpMoePC mpc{
                 0u, (uint32_t)H, (uint32_t)MI, (uint32_t)NE, (uint32_t)TK, mflags, act_mode,
                 ML.has_router_bias ? ML.router_bias_off : 0u,
@@ -674,19 +679,16 @@
                 (uint32_t)(model.exp_off_dq >> 4), (uint32_t)(model.exp_off_ds >> 2),
                 C.routed_scaling_factor
             };
-            dispatch(p_router, &rpc, sizeof(rpc), ((uint32_t)NE + 4u) / 4u);
+            dispatch(p_mtp_router_gpu, &rpc, sizeof(rpc), ((uint32_t)NE + 4u) / 4u);
             if (ML.has_shared_expert) {
                 emit_w(p_sl_g, p_s8_g, ML.wgate);
                 emit_w(p_sl_u, p_s8_u, ML.wup);
             }
-            transfer_barrier();
-            VkBufferCopy c_rlog{(VkDeviceSize)H * 4ULL, 0, (VkDeviceSize)(NE + (ML.has_shared_gate ? 1 : 0)) * 4ULL};
-            vkCmdCopyBuffer(cmd, b_rb.buf, b_mtp_rlog.buf, 1, &c_rlog);
+            barrier();
             if (ML.has_shared_expert) {
                 VecPC vsw{act_mode, (uint32_t)C.shared_expert_intermediate_size, 1.0f, 0u};
                 dispatch(p_swiglu, &vsw, sizeof(vsw), ((uint32_t)C.shared_expert_intermediate_size + 255u) / 256u);
             }
-            transfer_barrier();
             dispatch(p_mtp_moe_allgpu, &mpc, sizeof(mpc), 1u);
             if (ML.has_shared_expert) emit_w(p_sl_d, p_s8_d, ML.wdown);
             barrier();

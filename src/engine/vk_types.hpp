@@ -1,6 +1,8 @@
 #pragma once
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #else
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN

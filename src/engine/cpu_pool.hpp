@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -23,16 +24,28 @@ struct CpuPool {
     std::mutex cv_mu;
     std::condition_variable cv;
 
+    static int spin_iters() {
+        static const int val = []() {
+            if (const char* e = std::getenv("OROCHI_CPU_SPIN")) {
+                int v = std::atoi(e);
+                return std::max(0, std::min(5000000, v));
+            }
+            return 80000;
+        }();
+        return val;
+    }
+
     void init(int nt) {
         n_threads = std::max(1, nt);
+        const int max_spin = spin_iters();
         stop.store(false);
         for (int t = 1; t < n_threads; ++t) {
-            workers.emplace_back([this, t]() {
+            workers.emplace_back([this, t, max_spin]() {
                 uint64_t seen = 0;
                 while (!stop.load(std::memory_order_acquire)) {
                     uint64_t cur = epoch.load(std::memory_order_acquire);
                     if (cur == seen) {
-                        for (int k = 0; k < 80000 && epoch.load(std::memory_order_relaxed) == seen; ++k) _mm_pause();
+                        for (int k = 0; k < max_spin && epoch.load(std::memory_order_relaxed) == seen; ++k) _mm_pause();
                         cur = epoch.load(std::memory_order_acquire);
                         if (cur == seen) {
                             std::unique_lock<std::mutex> lk(cv_mu);

@@ -36,6 +36,10 @@ public:
 
     VkInstance instance{}; VkPhysicalDevice phys{}; VkDevice dev{}; VkQueue queue{};
     uint32_t qfamily = 0; VkCommandPool cmd_pool{}; VkCommandBuffer cmd{}; VkFence sync_fence = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+    std::string pipeline_cache_path;
+    size_t pipeline_cache_saved_bytes = 0;
+    bool pipeline_cache_dirty = false;
     VkPhysicalDeviceMemoryProperties mem_props{};
     int requested_gpu_idx = -1;
     std::string gpu_name;
@@ -128,6 +132,7 @@ public:
     VkPipe p_s0_eg, p_s0_eu, p_s0_ed, p_s1_eg, p_s1_eu, p_s1_ed, p_eswiglu, p_ered;
     VkPipe p_sl_eg_m[MAX_S4_SLABS]{}, p_sl_eu_m[MAX_S4_SLABS]{}, p_sl_ed_m[MAX_S4_SLABS]{}, p_eswiglu_m{};
     VkPipe p_bl_eg_dyn[MAX_S4_SLABS]{}, p_bl_eu_dyn[MAX_S4_SLABS]{}, p_bl_ed_dyn[MAX_S4_SLABS]{}, p_add_sub_dyn{}, p_add_moe_dyn{};
+    VkPipe p_bl_eg_dyn_t[MAX_S4_SLABS]{}, p_bl_eu_dyn_t[MAX_S4_SLABS]{}, p_bl_ed_dyn_t[MAX_S4_SLABS]{}; // [v2.3.3] 64x64 tiled MoE grouped GEMM
     // Qwen4-exp Hyper-Connections, PLE, and Sparse Indexer pipelines
     VkPipe p_hc_ops_attn{}, p_hc_ops_moe{}, p_hc_ops_moe_io{}, p_hc_ops_attn_b{}, p_hc_ops_moe_b{}; // [v1.2-turbo]
     VkPipe p_hc_dn[MAX_S4_SLABS]{}, p_hc_up[MAX_S4_SLABS]{}, p_hc_dn_b[MAX_S4_SLABS]{}, p_hc_up_b[MAX_S4_SLABS]{};
@@ -137,6 +142,7 @@ public:
     VkPipe p_s8_q{}, p_s8_k{}, p_s8_v{}, p_s8_o{}, p_s8_g{}, p_s8_u{}, p_s8_d{}, p_s8_qkv{}, p_s8_z{};
     VkPipe p_s8_hc_dn{}, p_s8_hc_up{}, p_s8_ple_k{}, p_s8_ple_v{}, p_s8_idx_q{}, p_s8_idx_k{};
     VkPipe p_bs8_q{}, p_bs8_k{}, p_bs8_v{}, p_bs8_o{}, p_bs8_g{}, p_bs8_u{}, p_bs8_d{}, p_bs8_qkv{}, p_bs8_z{};
+    VkPipe p_bs8_t_q{}, p_bs8_t_k{}, p_bs8_t_v{}, p_bs8_t_o{}, p_bs8_t_g{}, p_bs8_t_u{}, p_bs8_t_d{}, p_bs8_t_qkv{}, p_bs8_t_z{}; // [v2.3.3] 64x64 exact-FP32 S8 tiled prefill
     VkPipe p_bs8_hc_dn{}, p_bs8_hc_up{}, p_bs8_ple_k{}, p_bs8_ple_v{}, p_bs8_idx_q{}, p_bs8_idx_k{};
     // [v1.2-turbo] DP4A int8xint8 FMT_S8 prefill pipelines + HC/PLE quantizers
     VkPipe p_is8_q{}, p_is8_k{}, p_is8_v{}, p_is8_o{}, p_is8_g{}, p_is8_u{}, p_is8_d{}, p_is8_qkv{}, p_is8_z{};
@@ -152,7 +158,7 @@ public:
     VkPipe p_relu2_sh{}, p_relu2_sh_b{}, p_relu2_e{}, p_relu2_em{};
     VkPipe p_router_gpu{};
     std::vector<VkPipe> p_nh_moe_gpu; // [0..n_s4_slabs-1] VRAM slabs + optional [n_s4_slabs] PCIe zero-copy cold slab
-    VkPipe p_pcie_eu_m{}, p_pcie_ed_m{}, p_pcie_eu_dyn{}, p_pcie_ed_dyn{};
+    VkPipe p_pcie_eu_m{}, p_pcie_ed_m{}, p_pcie_eu_dyn{}, p_pcie_ed_dyn{}, p_pcie_eu_dyn_t{}, p_pcie_ed_dyn_t{};
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;
     // Bidirectional Decision-Model Engine (lazy-allocated only when forward_bidir_hidden() is used!)
     int bidir_cap_t = 0, bidir_mlp_cap = 0;
@@ -235,7 +241,7 @@ public:
     std::vector<uint32_t> mtp_exp_hits;
     VkBuf b_mtp_e_in{}, b_mtp_h_verify{}, b_mtp_h_pending{}, b_mtp_h_in{}, b_mtp_h_cur{}, b_mtp_eh_in{}, b_mtp_pool_acc_snap{};
     VkBuf b_mtp_rlog{}, b_mtp_route{};
-    VkPipe p_mtp_eh_prep{}, p_mtp_eh_proj{}, p_mtp_eh_proj_b{}, p_mtp_moe_allgpu{};
+    VkPipe p_mtp_eh_prep{}, p_mtp_eh_proj{}, p_mtp_eh_proj_b{}, p_mtp_moe_allgpu{}, p_mtp_router_gpu{};
 
     // Zero-Copy PCIe Gen4/5 Host-Pinned 4-bit S4 Cold Verifier (0% extra VRAM! 25.6 GB/s PCIe || CPU!)
     static constexpr int MAX_PCIE_SLABS = 4;
@@ -395,6 +401,8 @@ public:
         if (!dev) return;
         free_pipe(p_is8_q); free_pipe(p_is8_k); free_pipe(p_is8_v); free_pipe(p_is8_o);
         free_pipe(p_is8_g); free_pipe(p_is8_u); free_pipe(p_is8_d); free_pipe(p_is8_qkv); free_pipe(p_is8_z);
+        free_pipe(p_bs8_t_q); free_pipe(p_bs8_t_k); free_pipe(p_bs8_t_v); free_pipe(p_bs8_t_o);
+        free_pipe(p_bs8_t_g); free_pipe(p_bs8_t_u); free_pipe(p_bs8_t_d); free_pipe(p_bs8_t_qkv); free_pipe(p_bs8_t_z);
         free_pipe(p_is8_hc_dn); free_pipe(p_is8_hc_up); free_pipe(p_is8_ple_k); free_pipe(p_is8_ple_v);
         free_pipe(p_is8_idx_q); free_pipe(p_is8_idx_k);
         free_pipe(p_qx_hc_xn); free_pipe(p_qx_hc_lo); free_pipe(p_qx_ple_emb);
@@ -405,9 +413,14 @@ public:
         free_pipe(p_router_gpu);
         for (auto& p : p_nh_moe_gpu) free_pipe(p);
         p_nh_moe_gpu.clear();
+        for (int s = 0; s < MAX_S4_SLABS; ++s) {
+            free_pipe(p_bl_eg_dyn_t[s]); free_pipe(p_bl_eu_dyn_t[s]); free_pipe(p_bl_ed_dyn_t[s]);
+        }
         free_pipe(p_pcie_eu_m); free_pipe(p_pcie_ed_m); free_pipe(p_pcie_eu_dyn); free_pipe(p_pcie_ed_dyn);
+        free_pipe(p_pcie_eu_dyn_t); free_pipe(p_pcie_ed_dyn_t);
         free_buf(b_rlog_gpu); free_buf(b_route_gpu); free_buf(b_cpu_slab_vk);
         cpu_slab_gpu_active = false;
+        save_and_destroy_pipeline_cache();
     }
 
     // Modular engine implementation units (zero virtual-call overhead)
