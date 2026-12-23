@@ -101,6 +101,10 @@
 
     // 100.000% EXACT 17,408/17,408 BATCHED FORWARD PASS (0% dropped neurons! Used for BOTH Exact Speculative Verify & Fast Exact Prefill!)
     void verify_batch(const int* tok_ids, int B, int pos0, bool skip_lm, int* out_next_toks, int* out_match_end = nullptr) {
+        if (check_cancel_requested()) {
+            if (out_match_end) *out_match_end = 0;
+            return;
+        }
         const auto& C = model.cfg;
         int H = C.hidden_size, V = C.vocab_size;
         int max_b = (all_gpu_batch_active && skip_lm) ? MAX_PREFILL_B : MAX_SPEC_B;
@@ -224,6 +228,11 @@
                                            p_lm_topk_b.pipe && B <= MAX_NGRAM_B && !lm_full_rerank);
             bool xn_ready_b = false;
             for (int li = 0; li < C.num_hidden_layers; ++li) {
+                if (check_cancel_requested()) {
+                    submit_and_wait();
+                    if (out_match_end) *out_match_end = 0;
+                    return;
+                }
                 const auto& L = model.layers[li];
                 uint32_t kh = all_gpu_full ? (uint32_t)C.intermediate_size : (uint32_t)L.gpu_hot_experts;
                 uint32_t kp = all_gpu_full ? 0u : (uint32_t)pcie_kc[li];
@@ -457,6 +466,10 @@
             }
             sp_gpuw_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv_all0).count();
         } else for (int li = 0; li < C.num_hidden_layers; ++li) {
+            if (check_cancel_requested()) {
+                if (out_match_end) *out_match_end = 0;
+                return;
+            }
             const auto& L = model.layers[li];
             uint32_t kh = (uint32_t)L.gpu_hot_experts;
 
@@ -848,6 +861,14 @@
             in_spec_draft = true;
             for (int d = 0; d < k_draft; ++d) {
                 int dt = step(draft[d], pos_cur + d, false);
+                if (cancel_requested.load(std::memory_order_relaxed)) {
+                    in_spec_draft = false;
+                    dense_cold_k = saved_ck;
+                    samp_temp = saved_temp;
+                    restore_state();
+                    out_emitted.clear();
+                    return;
+                }
                 draft[B++] = dt;
                 bool eos = false;
                 for (int e : model.cfg.eos_token_ids) if (dt == e) { eos = true; break; }
@@ -863,6 +884,7 @@
         int exact_next[MAX_SPEC_B];
         int m_end = B - 1;
         verify_batch(draft, B, pos_cur, false, exact_next, &m_end);
+        if (cancel_requested.load(std::memory_order_relaxed)) { out_emitted.clear(); return; }
         // Sync E2B draft KV if all draft tokens were accepted (so pos_cur+B-1 is populated!)
         if (draft_e2b.active && m_end == B - 1) {
             draft_e2b.step(draft[B - 1], pos_cur + B - 1, true);
@@ -1020,6 +1042,7 @@
         if (C.is_moe) prefill_moe_batch(draft, B, pos_cur, false, exact_next, &m_end);
         else          verify_batch(draft, B, pos_cur, false, exact_next, &m_end);
         ngram_spec_saving = false;
+        if (cancel_requested.load(std::memory_order_relaxed)) { out_emitted.clear(); return; }
 
         for (int i = 0; i <= m_end; ++i) out_emitted.push_back(exact_next[i]);
         if (m_end < B - 1) {
@@ -1060,11 +1083,23 @@
                            bool skip_lm = true, int* out_next_toks = nullptr, int* out_match_end = nullptr,
                            const float* opt_img_embd = nullptr, const int* opt_embd_slot = nullptr,
                            const vision::VisionTokenCoord* opt_mrope = nullptr) { // [v2.0-vision]
+        if (check_cancel_requested()) {
+            if (out_match_end) *out_match_end = 0;
+            return;
+        }
         const auto& C = model.cfg;
         if (!C.is_moe || (B <= 1 && !opt_img_embd && !opt_mrope)) {
             int match_end = std::max(0, B - 1);
             for (int b = 0; b < B; ++b) {
+                if (check_cancel_requested()) {
+                    if (out_match_end) *out_match_end = 0;
+                    return;
+                }
                 int tok = step(tok_ids[b], pos0 + b, skip_lm);
+                if (cancel_requested.load(std::memory_order_relaxed)) {
+                    if (out_match_end) *out_match_end = 0;
+                    return;
+                }
                 if (!skip_lm && out_next_toks) out_next_toks[b] = tok;
                 if (!skip_lm && b + 1 < B && tok != tok_ids[b + 1]) { match_end = b; break; }
             }
@@ -1074,11 +1109,19 @@
         const int b_chunk = std::max(1, moe_prefill_b); // [v1.2-turbo]
         if (B > b_chunk) {
             for (int off = 0; off < B; off += b_chunk) {
+                if (check_cancel_requested()) {
+                    if (out_match_end) *out_match_end = 0;
+                    return;
+                }
                 int bc = std::min(b_chunk, B - off);
                 prefill_moe_batch(tok_ids + off, bc, pos0 + off, skip_lm,
                                   out_next_toks ? (out_next_toks + off) : nullptr, nullptr,
                                   opt_img_embd, opt_embd_slot ? (opt_embd_slot + off) : nullptr,
                                   opt_mrope ? (opt_mrope + off) : nullptr);
+                if (cancel_requested.load(std::memory_order_relaxed)) {
+                    if (out_match_end) *out_match_end = 0;
+                    return;
+                }
             }
             if (out_match_end) *out_match_end = B - 1;
             return;
@@ -1229,6 +1272,11 @@
             bool cmd_open = true;
 
             for (int li = 0; li < C.num_hidden_layers; ++li) {
+                if (check_cancel_requested()) {
+                    if (cmd_open) { submit_and_wait(); cmd_open = false; }
+                    if (out_match_end) *out_match_end = 0;
+                    return;
+                }
                 const auto& L = model.layers[li];
                 if (!cmd_open) { begin_cmd(); cmd_open = true; }
                 RmsPC r1{L.in_ln_off, (uint32_t)H, C.rms_norm_eps, opw};
@@ -1557,6 +1605,11 @@
             }
 
             int match_end = B - 1;
+            if (check_cancel_requested()) {
+                if (cmd_open) { submit_and_wait(); cmd_open = false; }
+                if (out_match_end) *out_match_end = 0;
+                return;
+            }
             if (!skip_lm && out_next_toks) {
                 if (!cmd_open) { begin_cmd(); cmd_open = true; }
                 RmsPC rf{model.final_norm_off, (uint32_t)H, C.rms_norm_eps, opw};
@@ -1702,6 +1755,10 @@
         double pf_p1 = 0, pf_rt = 0, pf_sub = 0, pf_cpu = 0, pf_wt = 0, pf_add = 0;
         auto pf_t_start = std::chrono::steady_clock::now();
         for (int li = 0; li < C.num_hidden_layers; ++li) {
+            if (check_cancel_requested()) {
+                if (out_match_end) *out_match_end = 0;
+                return;
+            }
             auto pf_t0 = std::chrono::steady_clock::now();
             const auto& L = model.layers[li];
             for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);
@@ -2223,6 +2280,10 @@
                     B, pos0, pf_p1, pf_rt, pf_sub, pf_cpu, pf_wt, pf_add, pf_tot, 1000.0 * B / std::max(1e-3, pf_tot));
         }
         int match_end = B - 1;
+        if (check_cancel_requested()) {
+            if (out_match_end) *out_match_end = 0;
+            return;
+        }
         // [v1.2-mtp] Finalize trunk layer-L-1 HC combine & capture h_nextn BEFORE output_hc / skip_lm
         if (mtp_active && C.has_hc && b_mtp_h_verify.buf) {
             for (int b = 0; b < B; ++b) std::memcpy(io + (size_t)b * H, X_b[b].data(), (size_t)H * 4);

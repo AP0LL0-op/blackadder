@@ -215,7 +215,40 @@
         return 0u;
     }
 
+    // Cooperative cancellation callback slot (zero overhead when unset; works both cross-thread via
+    // cancel_requested and same-thread via ScopedCancelProbe).
+    using CancelProbeFn = bool (*)(void*);
+    struct CancelProbeSlot {
+        CancelProbeFn fn = nullptr;
+        void* ctx = nullptr;
+    };
+    static CancelProbeSlot& cancel_probe_slot() noexcept {
+        thread_local CancelProbeSlot slot{};
+        return slot;
+    }
+    struct ScopedCancelProbe {
+        CancelProbeSlot prev;
+        ScopedCancelProbe(CancelProbeFn fn, void* ctx) noexcept : prev(cancel_probe_slot()) {
+            cancel_probe_slot() = CancelProbeSlot{fn, ctx};
+        }
+        ~ScopedCancelProbe() noexcept {
+            cancel_probe_slot() = prev;
+        }
+        ScopedCancelProbe(const ScopedCancelProbe&) = delete;
+        ScopedCancelProbe& operator=(const ScopedCancelProbe&) = delete;
+    };
+    bool check_cancel_requested() noexcept {
+        if (cancel_requested.load(std::memory_order_relaxed)) return true;
+        const CancelProbeSlot slot = cancel_probe_slot();
+        if (slot.fn && slot.fn(slot.ctx)) {
+            cancel_requested.store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
     int step(int tok_id, int pos, bool skip_lm = false) {
+        if (check_cancel_requested()) return 0;
         const auto& C = model.cfg;
         int H = C.hidden_size, I = C.intermediate_size, V = C.vocab_size;
         if (tok_id < 0 || tok_id >= V) tok_id = 0;
@@ -348,6 +381,7 @@
         bool xn_ready = false;
         bool pending_hc_moe_combine_1 = false; // [v1.2-turbo] overlap HC combine with next-layer PLE k/v projections
         for (int li = 0; li < C.num_hidden_layers; ++li) {
+            if (check_cancel_requested()) { submit_and_wait(); return 0; }
             const auto& L = model.layers[li];
 
             if (C.is_nemotron_h) {

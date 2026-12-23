@@ -15,7 +15,12 @@ using oro_sock_t = SOCKET;
 static constexpr oro_sock_t ORO_INVALID_SOCK = INVALID_SOCKET;
 static inline void oro_close_sock(oro_sock_t s) { closesocket(s); }
 static constexpr int ORO_SEND_FLAGS = 0;
-static inline bool oro_client_disconnected(oro_sock_t) { return false; }
+static inline bool oro_client_disconnected(oro_sock_t fd) {
+    return (fd == ORO_INVALID_SOCK);
+}
+static inline bool oro_should_abort_request(oro_sock_t fd) {
+    return orochi::bouncer::shutdown_requested() || oro_client_disconnected(fd);
+}
 static inline void oro_set_recv_timeout(oro_sock_t fd, int ms) {
     DWORD tv = (DWORD)ms;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
@@ -25,6 +30,7 @@ static inline void oro_set_recv_timeout(oro_sock_t fd, int ms) {
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -34,11 +40,35 @@ static constexpr oro_sock_t ORO_INVALID_SOCK = -1;
 static inline void oro_close_sock(oro_sock_t s) { close(s); }
 static constexpr int ORO_SEND_FLAGS = MSG_NOSIGNAL;
 static inline bool oro_client_disconnected(oro_sock_t fd) {
-    char b = 0;
-    ssize_t r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (r == 0) return true;
-    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    if (fd == ORO_INVALID_SOCK) return true;
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+#ifdef POLLRDHUP
+    pfd.events |= POLLRDHUP;
+#endif
+    pfd.revents = 0;
+    int pr = ::poll(&pfd, 1, 0);
+    if (pr < 0) {
+        return (errno != EINTR);
+    }
+    if (pr > 0) {
+        short dead_mask = POLLERR | POLLHUP | POLLNVAL;
+#ifdef POLLRDHUP
+        dead_mask |= POLLRDHUP;
+#endif
+        if (pfd.revents & dead_mask) return true;
+        if (pfd.revents & POLLIN) {
+            char b = 0;
+            ssize_t r = ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (r == 0) return true;
+            if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+        }
+    }
     return false;
+}
+static inline bool oro_should_abort_request(oro_sock_t fd) {
+    return orochi::bouncer::shutdown_requested() || oro_client_disconnected(fd);
 }
 static inline void oro_set_recv_timeout(oro_sock_t fd, int ms) {
     timeval tv{};
@@ -245,18 +275,62 @@ static std::string sse_cors_headers() {
 }
 
 static bool send_all(oro_sock_t fd, const char* data, size_t len) {
+    if (fd == ORO_INVALID_SOCK) return false;
     size_t sent = 0;
     while (sent < len) {
 #ifdef _WIN32
         int chunk = (int)std::min<size_t>(len - sent, 1 << 20);
         int n = send(fd, data + sent, chunk, ORO_SEND_FLAGS);
+        if (n <= 0) return false;
 #else
         ssize_t n = send(fd, data + sent, len - sent, ORO_SEND_FLAGS);
+        if (n < 0) {
+            if (errno == EINTR && !orochi::bouncer::shutdown_requested()) continue;
+            return false;
+        }
+        if (n == 0) return false;
 #endif
-        if (n <= 0) return false;
         sent += (size_t)n;
     }
     return true;
+}
+
+enum class CancelKvAction {
+    PreserveSwaPrefix,   // dense model, SWA ring slack proven safe: resize kv_tok_ids to start_pos, clear recent_toks
+    PreserveCompleted,   // decode stopped between complete forward steps, non-MM, !partial_abort
+    FullResetKeepCkpts,  // prefill abort on recurrent/vault/unsafe-SWA, or partial mid-layer abort
+    FullResetDropCkpts,  // multimodal abort (mrope/image slots)
+};
+
+static inline CancelKvAction decide_cancel_kv_action(const ModelConfig& cfg,
+                                                     const std::vector<uint32_t>& kv_layer_max_slots,
+                                                     bool kv_vault_active,
+                                                     bool has_mm,
+                                                     bool in_prefill,
+                                                     bool partial_step_abort,
+                                                     size_t start_pos,
+                                                     size_t attempted_end) {
+    if (has_mm) return CancelKvAction::FullResetDropCkpts;
+    if (!in_prefill && !partial_step_abort) {
+        return CancelKvAction::PreserveCompleted;
+    }
+    if (!kv_vault_active &&
+        KvVault::is_dense_cancel_swa_safe(cfg, kv_layer_max_slots, start_pos, attempted_end)) {
+        return CancelKvAction::PreserveSwaPrefix;
+    }
+    return CancelKvAction::FullResetKeepCkpts;
+}
+
+struct SockCancelProbeCtx {
+    oro_sock_t sock = ORO_INVALID_SOCK;
+    const std::atomic<bool>* extra_cancel = nullptr;
+};
+
+static inline bool sock_cancel_probe_cb(void* ctx) noexcept {
+    const auto* c = static_cast<const SockCancelProbeCtx*>(ctx);
+    if (!c) return false;
+    if (c->extra_cancel && c->extra_cancel->load(std::memory_order_relaxed)) return true;
+    return oro_should_abort_request(c->sock);
 }
 
 static std::string to_lower_ascii(const std::string& s) {
@@ -1430,6 +1504,27 @@ struct BgJobState {
     std::string text;
     std::string error;
     std::atomic<bool> cancel_req{false};
+    std::atomic<bool> http_busy{false};
+    std::atomic<uint64_t> http_job_id{0};
+    std::atomic<int> http_n_decoded{0};
+};
+
+struct HttpSlotGuard {
+    BgJobState& bg;
+    std::atomic<bool>& eng_cancel;
+    HttpSlotGuard(BgJobState& b, std::atomic<bool>& ec, uint64_t jid) noexcept : bg(b), eng_cancel(ec) {
+        eng_cancel.store(false, std::memory_order_relaxed);
+        bg.http_job_id.store(jid, std::memory_order_relaxed);
+        bg.http_n_decoded.store(0, std::memory_order_relaxed);
+        bg.http_busy.store(true, std::memory_order_release);
+    }
+    ~HttpSlotGuard() noexcept {
+        eng_cancel.store(false, std::memory_order_relaxed);
+        bg.http_n_decoded.store(0, std::memory_order_relaxed);
+        bg.http_busy.store(false, std::memory_order_release);
+    }
+    HttpSlotGuard(const HttpSlotGuard&) = delete;
+    HttpSlotGuard& operator=(const HttpSlotGuard&) = delete;
 };
 
 struct HealthSnapshot {
@@ -2430,6 +2525,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         // Cancel and join any running generation thread BEFORE locking gpu_mu (zero UAF / deadlock!)
         bg.cancel_req.store(true);
         if (bg_worker.joinable()) bg_worker.join();
+        bg.cancel_req.store(false);
 
         auto t_sw0 = std::chrono::steady_clock::now();
         is_switching.store(true);
@@ -2565,7 +2661,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         int nd = 1; setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof(nd));
         oro_set_recv_timeout(cli, 15000);
 
-        auto reply_raw = [&](int code, const char* ctype, const std::string& body, bool head_only = false) {
+        auto reply_raw = [&](int code, const char* ctype, const std::string& body, bool head_only = false) -> bool {
             std::ostringstream os;
             os << "HTTP/1.1 " << code << " " << http_reason(code)
                << "\r\nContent-Type: " << ctype
@@ -2573,11 +2669,12 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                << "Content-Length: " << body.size() << "\r\nConnection: close\r\n\r\n";
             if (!head_only) os << body;
             std::string s = os.str();
-            send_all(cli, s.data(), s.size());
+            bool ok = send_all(cli, s.data(), s.size());
             oro_close_sock(cli);
+            return ok;
         };
-        auto reply_http = [&](int code, const std::string& body, bool head_only = false) {
-            reply_raw(code, "application/json", body, head_only);
+        auto reply_http = [&](int code, const std::string& body, bool head_only = false) -> bool {
+            return reply_raw(code, "application/json", body, head_only);
         };
 
         std::string req;
@@ -2725,6 +2822,11 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 busy = (bg.phase == "prefill" || bg.phase == "stream" || bg.phase == "switching");
                 tid = bg.job_id;
                 n_dec = bg.tok_count;
+            }
+            if (!busy && bg.http_busy.load(std::memory_order_acquire)) {
+                busy = true;
+                tid = bg.http_job_id.load(std::memory_order_relaxed);
+                n_dec = bg.http_n_decoded.load(std::memory_order_relaxed);
             }
             std::ostringstream os;
             os << "[{\"id\":0,\"n_ctx\":" << hs.max_ctx
@@ -3079,6 +3181,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         if (method == "POST" && req_path == "/api/reset_cache") {
             bg.cancel_req.store(true);
             if (bg_worker.joinable()) bg_worker.join();
+            bg.cancel_req.store(false);
             std::lock_guard<std::mutex> glk(gpu_mu);
             clear_prompt_cache();
             if (eng_ptr) eng_ptr->reset();
@@ -3238,6 +3341,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     bg.pf_done = (int)pf_start;
                     bg.pf_cached = (int)pf_start;
                 }
+                eng.cancel_requested.store(false, std::memory_order_relaxed);
+                SockCancelProbeCtx bg_probe_ctx{ORO_INVALID_SOCK, &bg.cancel_req};
+                auto bg_probe_fn = [](void* ctx) noexcept -> bool {
+                    const auto* c = static_cast<const SockCancelProbeCtx*>(ctx);
+                    return orochi::bouncer::shutdown_requested() ||
+                           (c && c->extra_cancel && c->extra_cancel->load(std::memory_order_relaxed));
+                };
+                DenseVulkanEngine::ScopedCancelProbe bg_probe_guard(bg_probe_fn, &bg_probe_ctx);
                 auto t_pf0 = std::chrono::steady_clock::now();
                 size_t pf_new = (ids.size() > pf_start + 1) ? (ids.size() - 1 - pf_start) : 0;
                 bool do_probe = (!has_mm && eng.dual_brain_active && !eng.gpu_s2_active && !eng.pcie_cold_active && pf_new >= 64 && (!eng.prompt_recycled_once || pf_start == 0));
@@ -3333,7 +3444,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     }
                 }
                 if (do_probe && !bg.cancel_req.load()) eng.maybe_recycle_from_probe();
-                if (bg.cancel_req.load()) {
+                if (bg.cancel_req.load() || eng.cancel_requested.load(std::memory_order_relaxed)) {
+                    eng.cancel_requested.store(false, std::memory_order_relaxed);
                     eng.reset(/*keep_checkpoints=*/!has_mm);
                     clear_prompt_cache();
                     std::lock_guard<std::mutex> lk(bg.state_mu);
@@ -3445,7 +3557,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         bg.phase = bg.cancel_req.load() ? "stopped" : "done";
                         bg.sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
                     }
-                    if (!bg.cancel_req.load() && !final_gen.empty() && !has_mm) {
+                    if (bg.cancel_req.load() || eng.cancel_requested.load(std::memory_order_relaxed)) {
+                        const bool partial = eng.cancel_requested.load(std::memory_order_relaxed);
+                        eng.cancel_requested.store(false, std::memory_order_relaxed);
+                        clear_prompt_cache();
+                        if (has_mm || partial) eng.reset(/*keep_checkpoints=*/!has_mm);
+                        else eng.recent_toks.clear();
+                    } else if (!final_gen.empty() && !has_mm) {
                         clear_prompt_cache();
                         cached_msgs = msgs;
                         cached_msgs.push_back({"assistant", final_gen});
@@ -3676,9 +3794,48 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 }
             }
 
+            HttpSlotGuard slot_guard(bg, eng.cancel_requested, next_job_id++);
+            // HTTP requests are served inline on the accept thread, so /api/stop cannot arrive mid-request;
+            // keep extra_cancel=nullptr so a prior idle /api/stop, /api/reset_cache, or /api/switch never poisons HTTP calls.
+            SockCancelProbeCtx http_probe_ctx{cli, nullptr};
+            DenseVulkanEngine::ScopedCancelProbe http_probe_guard(sock_cancel_probe_cb, &http_probe_ctx);
+
+            auto apply_cancel_kv_cleanup = [&](bool has_mm, bool in_prefill, bool partial_abort,
+                                               size_t start_pos, size_t attempted_end) {
+                const CancelKvAction act = decide_cancel_kv_action(
+                    eng.model.cfg, eng.kv_layer_max_slots, eng.kv_vault.active,
+                    has_mm, in_prefill, partial_abort, start_pos, attempted_end);
+                switch (act) {
+                    case CancelKvAction::PreserveSwaPrefix:
+                        if (eng.kv_tok_ids.size() > start_pos) eng.kv_tok_ids.resize(start_pos);
+                        eng.recent_toks.clear();
+                        break;
+                    case CancelKvAction::PreserveCompleted:
+                        eng.recent_toks.clear();
+                        clear_prompt_cache();
+                        break;
+                    case CancelKvAction::FullResetKeepCkpts:
+                        eng.reset(/*keep_checkpoints=*/true);
+                        clear_prompt_cache();
+                        break;
+                    case CancelKvAction::FullResetDropCkpts:
+                        eng.reset(/*keep_checkpoints=*/false);
+                        clear_prompt_cache();
+                        break;
+                }
+                eng.cancel_requested.store(false, std::memory_order_relaxed);
+            };
+
             auto prefill_prompt = [&](oro_sock_t sock, const std::vector<int>& tok_ids, size_t start_pos, bool& cancelled) {
                 cancelled = false;
                 eng.cancel_requested.store(false, std::memory_order_relaxed);
+                if (oro_should_abort_request(sock)) {
+                    cancelled = true;
+                    printf("[OROCHI CANCEL] Client disconnected before prefill — releasing GPU cleanly!\n");
+                    fflush(stdout);
+                    apply_cancel_kv_cleanup(has_mm_oai, /*in_prefill=*/true, /*partial_abort=*/false, start_pos, start_pos);
+                    return;
+                }
                 if (has_mm_oai) { // [v2.0-vision]
                     eng.mrope_pos_delta = mm_plan_oai.mrope_pos_delta;
                     eng.mtp_active = false;
@@ -3686,13 +3843,18 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     size_t i = 0;
                     int bs_cap = eng.model.cfg.is_moe ? std::max(1, eng.moe_prefill_b) : 1;
                     while (i < pf_end) {
-                        if (oro_client_disconnected(sock)) { cancelled = true; break; }
+                        if (oro_should_abort_request(sock)) { cancelled = true; break; }
                         int bs = (int)std::min<size_t>((size_t)bs_cap, pf_end - i);
                         eng.prefill_multimodal_embeddings(&tok_ids[i], mm_plan_oai.img_embd_flat.data(),
                                                           &mm_plan_oai.embd_slot[i], &mm_plan_oai.mrope[i], bs, (int)i, true);
+                        if (eng.cancel_requested.load(std::memory_order_relaxed)) { cancelled = true; break; }
                         i += (size_t)bs;
                     }
-                    if (cancelled) { eng.reset(/*keep_checkpoints=*/false); clear_prompt_cache(); }
+                    if (cancelled) {
+                        printf("[OROCHI CANCEL] Client disconnected mid-prefill — releasing GPU cleanly!\n");
+                        fflush(stdout);
+                        apply_cancel_kv_cleanup(/*has_mm=*/true, /*in_prefill=*/true, /*partial_abort=*/true, start_pos, i);
+                    }
                     return;
                 }
                 bool sys_ckpt_saved = (sys_ckpt_pos == 0 || sys_ckpt_pos <= start_pos);
@@ -3702,7 +3864,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (const char* pt = std::getenv("OROCHI_PROBE_TOKS")) p_target = std::max(4, std::atoi(pt));
                 size_t p_stride = do_probe ? std::max<size_t>(1, pf_new / (size_t)p_target) : 1;
                 if (do_probe) eng.begin_prompt_probe();
-                size_t written_end = start_pos;
+                size_t attempted_end = start_pos;
                 if (eng.dual_brain_active || eng.all_gpu_batch_active || eng.model.cfg.is_moe) {
                     size_t pf_end = tok_ids.size() - 1;
                     size_t batch_end = eng.kv_vault.active
@@ -3710,18 +3872,22 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         : pf_end;
                     size_t i = start_pos;
                     while (i < batch_end) {
-                        if (oro_client_disconnected(sock)) { cancelled = true; break; }
+                        if (oro_should_abort_request(sock)) { cancelled = true; break; }
                         if (do_probe && ((i - start_pos) % std::max<size_t>(1, p_stride) < 8) && eng.prompt_hm_toks < p_target) {
-                            eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
+                            attempted_end = i + 1;
+                            eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false;
+                            if (eng.cancel_requested.load(std::memory_order_relaxed)) { cancelled = true; break; }
+                            eng.prompt_hm_toks++;
                             i++;
                         } else {
                             size_t cap_end = (!sys_ckpt_saved && i < sys_ckpt_pos && sys_ckpt_pos < batch_end) ? sys_ckpt_pos : batch_end;
                             int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), cap_end - i);
+                            attempted_end = i + (size_t)bs;
                             if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                             else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
+                            if (eng.cancel_requested.load(std::memory_order_relaxed)) { cancelled = true; break; }
                             i += (size_t)bs;
                         }
-                        written_end = i;
                         if (!sys_ckpt_saved && i == sys_ckpt_pos) {
                             eng.save_recurrent_checkpoint(/*pinned=*/true);
                             sys_ckpt_saved = true;
@@ -3730,21 +3896,25 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     if (!cancelled && i < pf_end) {
                         if (eng.kv_vault.has_vault_pages()) {
                             for (; i < pf_end; ++i) {
-                                if ((i & 7u) == 0u && oro_client_disconnected(sock)) { cancelled = true; break; }
+                                if (oro_should_abort_request(sock)) { cancelled = true; break; }
+                                attempted_end = i + 1;
                                 eng.step(tok_ids[i], (int)i, true);
-                                written_end = i + 1;
+                                if (eng.cancel_requested.load(std::memory_order_relaxed)) { cancelled = true; break; }
                             }
-                            eng.kv_vault.fresh_decode_tokens = 0u;
-                            eng.kv_vault.decode_ticks_since_recall = 0u;
+                            if (!cancelled) {
+                                eng.kv_vault.fresh_decode_tokens = 0u;
+                                eng.kv_vault.decode_ticks_since_recall = 0u;
+                            }
                         } else {
                             while (i < pf_end) {
-                                if (oro_client_disconnected(sock)) { cancelled = true; break; }
+                                if (oro_should_abort_request(sock)) { cancelled = true; break; }
                                 size_t cap_end = (!sys_ckpt_saved && i < sys_ckpt_pos && sys_ckpt_pos < pf_end) ? sys_ckpt_pos : pf_end;
                                 int bs = (int)std::min<size_t>(eng.model.cfg.is_moe ? DenseVulkanEngine::MAX_MOE_PREFILL_B : (eng.all_gpu_batch_active ? DenseVulkanEngine::MAX_PREFILL_B : DenseVulkanEngine::MAX_SPEC_B), cap_end - i);
+                                attempted_end = i + (size_t)bs;
                                 if (eng.model.cfg.is_moe) eng.prefill_moe_batch(&tok_ids[i], bs, (int)i);
                                 else                      eng.verify_batch(&tok_ids[i], bs, (int)i, true, nullptr);
+                                if (eng.cancel_requested.load(std::memory_order_relaxed)) { cancelled = true; break; }
                                 i += (size_t)bs;
-                                written_end = i;
                                 if (!sys_ckpt_saved && i == sys_ckpt_pos) {
                                     eng.save_recurrent_checkpoint(/*pinned=*/true);
                                     sys_ckpt_saved = true;
@@ -3754,11 +3924,16 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     }
                 } else {
                     for (size_t i = start_pos; i + 1 < tok_ids.size(); ++i) {
-                        if ((i & 15u) == 0u && oro_client_disconnected(sock)) { cancelled = true; break; }
+                        if (oro_should_abort_request(sock)) { cancelled = true; break; }
+                        attempted_end = i + 1;
                         if (do_probe && (i % p_stride == 0) && eng.prompt_hm_toks < p_target) {
-                            eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false; eng.prompt_hm_toks++;
-                        } else { eng.step(tok_ids[i], (int)i, true); }
-                        written_end = i + 1;
+                            eng.probe_prompt_hm = true; eng.step(tok_ids[i], (int)i, true); eng.probe_prompt_hm = false;
+                            if (eng.cancel_requested.load(std::memory_order_relaxed)) { cancelled = true; break; }
+                            eng.prompt_hm_toks++;
+                        } else {
+                            eng.step(tok_ids[i], (int)i, true);
+                            if (eng.cancel_requested.load(std::memory_order_relaxed)) { cancelled = true; break; }
+                        }
                         if (!sys_ckpt_saved && i + 1 == sys_ckpt_pos) {
                             eng.save_recurrent_checkpoint(/*pinned=*/true);
                             sys_ckpt_saved = true;
@@ -3768,14 +3943,8 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 if (cancelled) {
                     printf("[OROCHI CANCEL] Client disconnected mid-prefill — releasing GPU cleanly!\n");
                     fflush(stdout);
-                    if (!eng.kv_vault.active && !has_mm_oai &&
-                        KvVault::is_dense_cancel_swa_safe(eng.model.cfg, eng.kv_layer_max_slots, start_pos, written_end)) {
-                        if (eng.kv_tok_ids.size() > start_pos) eng.kv_tok_ids.resize(start_pos);
-                        eng.recent_toks.clear();
-                    } else {
-                        eng.reset(/*keep_checkpoints=*/true);
-                        clear_prompt_cache();
-                    }
+                    const bool partial = eng.cancel_requested.load(std::memory_order_relaxed);
+                    apply_cancel_kv_cleanup(/*has_mm=*/false, /*in_prefill=*/true, partial, start_pos, attempted_end);
                     return;
                 }
                 if (do_probe) eng.maybe_recycle_from_probe();
@@ -3800,12 +3969,26 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 auto t_pf0 = std::chrono::steady_clock::now();
                 prefill_prompt(cli, ids, pf_start, cancelled);
                 if (cancelled) { oro_close_sock(cli); continue; }
+                if (oro_should_abort_request(cli)) {
+                    printf("[OROCHI CANCEL] Client disconnected before first decode token — releasing GPU cleanly!\n");
+                    fflush(stdout);
+                    apply_cancel_kv_cleanup(has_mm_oai, /*in_prefill=*/false, /*partial_abort=*/false, pf_start, ids.size() - 1);
+                    oro_close_sock(cli);
+                    continue;
+                }
                 int nxt = 0;
                 if (eng.dual_brain_active && eng.spec_k > 0 && !eng.kv_vault.active) {
                     int last_id = ids.back();
                     eng.verify_batch(&last_id, 1, (int)ids.size() - 1, false, &nxt);
                 } else {
                     nxt = eng.step(ids.back(), (int)ids.size() - 1, false);
+                }
+                if (eng.cancel_requested.load(std::memory_order_relaxed)) {
+                    printf("[OROCHI CANCEL] Client disconnected during first decode token — releasing GPU cleanly!\n");
+                    fflush(stdout);
+                    apply_cancel_kv_cleanup(has_mm_oai, /*in_prefill=*/false, /*partial_abort=*/true, pf_start, ids.size());
+                    oro_close_sock(cli);
+                    continue;
                 }
                 auto t0 = std::chrono::steady_clock::now();
                 double pf_ms = std::chrono::duration<double, std::milli>(t0 - t_pf0).count();
@@ -3894,12 +4077,16 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
 
                 Utf8StreamBuffer utf8_buf;
                 auto send_tok_chunk = [&](int tid) -> bool {
+                    // Poll socket even while buffering UTF-8, stop prefixes, <think>, or multi-token <tool_call> blocks
+                    if (oro_should_abort_request(cli)) return false;
                     std::string piece = tok.decode_token(tid);
                     final_raw += piece;
                     n_gen++;
+                    bg.http_n_decoded.store(n_gen, std::memory_order_relaxed);
                     std::string utf8_piece = utf8_buf.push(piece);
                     if (utf8_piece.empty()) return true;
                     std::string safe = stop_flt.push(utf8_piece);
+                    if (safe.empty()) return true;
                     if (split_think) {
                         StreamDelta sd = stream_parser.push(safe);
                         return send_split_delta(sd.reasoning, sd.content, sd.tool_calls);
@@ -3913,10 +4100,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     std::vector<int> emitted;
                     bool stop_hit = false;
                     while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
+                        if (oro_should_abort_request(cli)) { alive = false; break; }
                         if (is_eos(eng.model.cfg, nxt)) break;
-                        if (!send_tok_chunk(nxt) || stop_flt.hit) { alive = !stop_flt.hit ? false : alive; break; }
+                        if (!send_tok_chunk(nxt)) { alive = false; break; }
+                        if (stop_flt.hit) break;
                         if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = (n_gen >= max_tok); break; }
+                        if (oro_should_abort_request(cli)) { alive = false; break; }
                         eng.step_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
+                        if (eng.cancel_requested.load(std::memory_order_relaxed)) { alive = false; break; }
                         if (emitted.empty()) break;
                         pos_cur += (int)emitted.size();
                         for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
@@ -3932,10 +4123,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     std::vector<int> emitted;
                     bool stop_hit = false;
                     while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
+                        if (oro_should_abort_request(cli)) { alive = false; break; }
                         if (is_eos(eng.model.cfg, nxt)) break;
-                        if (!send_tok_chunk(nxt) || stop_flt.hit) { alive = !stop_flt.hit ? false : alive; break; }
+                        if (!send_tok_chunk(nxt)) { alive = false; break; }
+                        if (stop_flt.hit) break;
                         if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = (n_gen >= max_tok); break; }
+                        if (oro_should_abort_request(cli)) { alive = false; break; }
                         eng.step_mtp_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
+                        if (eng.cancel_requested.load(std::memory_order_relaxed)) { alive = false; break; }
                         if (emitted.empty()) break;
                         pos_cur += (int)emitted.size();
                         for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
@@ -3951,10 +4146,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     std::vector<int> emitted;
                     bool stop_hit = false;
                     while (n_gen < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
+                        if (oro_should_abort_request(cli)) { alive = false; break; }
                         if (is_eos(eng.model.cfg, nxt)) break;
-                        if (!send_tok_chunk(nxt) || stop_flt.hit) { alive = !stop_flt.hit ? false : alive; break; }
+                        if (!send_tok_chunk(nxt)) { alive = false; break; }
+                        if (stop_flt.hit) break;
                         if (n_gen >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = (n_gen >= max_tok); break; }
+                        if (oro_should_abort_request(cli)) { alive = false; break; }
                         eng.step_ngram_speculative(nxt, pos_cur, max_tok - n_gen + 1, emitted);
+                        if (eng.cancel_requested.load(std::memory_order_relaxed)) { alive = false; break; }
                         if (emitted.empty()) break;
                         pos_cur += (int)emitted.size();
                         for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
@@ -3968,13 +4167,17 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     }
                 } else {
                     for (int k = 0; k < max_tok && pos_cur < eng.max_ctx - 1; ++k) {
+                        if (oro_should_abort_request(cli)) { alive = false; break; }
                         if (is_eos(eng.model.cfg, nxt)) break;
                         if (!send_tok_chunk(nxt)) { alive = false; break; }
                         if (stop_flt.hit) break;
                         if (n_gen >= max_tok) { hit_length = true; break; }
+                        if (oro_should_abort_request(cli)) { alive = false; break; }
                         nxt = eng.step(nxt, pos_cur++, false);
+                        if (eng.cancel_requested.load(std::memory_order_relaxed)) { alive = false; break; }
                     }
                 }
+                if (alive && oro_should_abort_request(cli)) alive = false;
                 if (alive) {
                     std::string utf8_tail = utf8_buf.finish();
                     std::string tail_s;
@@ -3987,11 +4190,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                         fin_calls.insert(fin_calls.end(),
                                          std::make_move_iterator(f2.tool_calls.begin()),
                                          std::make_move_iterator(f2.tool_calls.end()));
-                        send_split_delta(f1.reasoning + f2.reasoning, f1.content + f2.content, fin_calls);
+                        if (!send_split_delta(f1.reasoning + f2.reasoning, f1.content + f2.content, fin_calls)) alive = false;
                     } else if (!tail_s.empty()) {
                         static const std::vector<ToolCall> kNoCalls;
-                        send_split_delta("", tail_s, kNoCalls);
+                        if (!send_split_delta("", tail_s, kNoCalls)) alive = false;
                     }
+                }
+                if (alive) {
                     double dt = std::max(1e-4, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                     const char* freason = hit_length ? "length" : (streamed_tc_count > 0 ? "tool_calls" : "stop");
                     std::ostringstream fos;
@@ -4035,10 +4240,19 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                             << "}\n\ndata: [DONE]\n\n";
                     }
                     std::string fin_s = fos.str();
-                    send_all(cli, fin_s.data(), fin_s.size());
+                    if (!send_all(cli, fin_s.data(), fin_s.size())) alive = false;
                 }
                 oro_close_sock(cli);
-                if (alive && !is_raw_mode && !hit_length && !stop_flt.hit && !final_raw.empty() && !has_mm_oai) { // [v2.0-vision + v2.2-agent-tools]
+                if (!alive) {
+                    const bool partial = eng.cancel_requested.load(std::memory_order_relaxed);
+                    printf("[OROCHI CANCEL] Client disconnected mid-stream (tok=%d, partial=%d) — releasing GPU cleanly!\n",
+                           n_gen, partial ? 1 : 0);
+                    fflush(stdout);
+                    apply_cancel_kv_cleanup(has_mm_oai, /*in_prefill=*/false, partial, pf_start, (size_t)pos_cur);
+                    update_bg_engine_telemetry(eng);
+                    continue;
+                }
+                if (!is_raw_mode && !hit_length && !stop_flt.hit && !final_raw.empty() && !has_mm_oai) { // [v2.0-vision + v2.2-agent-tools]
                     clear_prompt_cache();
                     if (uses_rich_tools) {
                         cached_rich_msgs = rich_msgs;
@@ -4062,6 +4276,13 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             auto t_pf0 = std::chrono::steady_clock::now();
             prefill_prompt(cli, ids, pf_start, cancelled);
             if (cancelled) { oro_close_sock(cli); continue; }
+            if (oro_should_abort_request(cli)) {
+                printf("[OROCHI CANCEL] Client disconnected before first decode token — releasing GPU cleanly!\n");
+                fflush(stdout);
+                apply_cancel_kv_cleanup(has_mm_oai, /*in_prefill=*/false, /*partial_abort=*/false, pf_start, ids.size() - 1);
+                oro_close_sock(cli);
+                continue;
+            }
             int nxt = 0;
             if (eng.dual_brain_active && eng.spec_k > 0 && !eng.kv_vault.active) {
                 int last_id = ids.back();
@@ -4069,12 +4290,22 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             } else {
                 nxt = eng.step(ids.back(), (int)ids.size() - 1, false);
             }
+            if (eng.cancel_requested.load(std::memory_order_relaxed)) {
+                printf("[OROCHI CANCEL] Client disconnected during first decode token — releasing GPU cleanly!\n");
+                fflush(stdout);
+                apply_cancel_kv_cleanup(has_mm_oai, /*in_prefill=*/false, /*partial_abort=*/true, pf_start, ids.size());
+                oro_close_sock(cli);
+                continue;
+            }
             std::vector<int> gen;
             std::string raw_acc;
             bool hit_length = false;
+            bool alive = true;
+            int pos_cur_ns = (int)ids.size();
             auto t0 = std::chrono::steady_clock::now();
             auto push_nonstream_tok = [&](int tid) -> bool {
                 gen.push_back(tid);
+                bg.http_n_decoded.store((int)gen.size(), std::memory_order_relaxed);
                 std::string piece = tok.decode_token(tid);
                 raw_acc += piece;
                 stop_flt.push(piece);
@@ -4084,13 +4315,17 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 std::vector<int> emitted;
                 int pos_cur = (int)ids.size();
                 bool stop_hit = false;
-                while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && !stop_hit) {
+                while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
+                    if (oro_should_abort_request(cli)) { alive = false; break; }
                     if (is_eos(eng.model.cfg, nxt)) break;
                     if (!push_nonstream_tok(nxt)) break;
                     if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = ((int)gen.size() >= max_tok); break; }
+                    if (oro_should_abort_request(cli)) { alive = false; break; }
                     eng.step_speculative(nxt, pos_cur, max_tok - (int)gen.size() + 1, emitted);
+                    if (eng.cancel_requested.load(std::memory_order_relaxed)) { alive = false; break; }
                     if (emitted.empty()) break;
                     pos_cur += (int)emitted.size();
+                    pos_cur_ns = pos_cur;
                     for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
                         int t_em = emitted[ei];
                         if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
@@ -4103,13 +4338,17 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 std::vector<int> emitted;
                 int pos_cur = (int)ids.size();
                 bool stop_hit = false;
-                while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && !stop_hit) {
+                while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
+                    if (oro_should_abort_request(cli)) { alive = false; break; }
                     if (is_eos(eng.model.cfg, nxt)) break;
                     if (!push_nonstream_tok(nxt)) break;
                     if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = ((int)gen.size() >= max_tok); break; }
+                    if (oro_should_abort_request(cli)) { alive = false; break; }
                     eng.step_mtp_speculative(nxt, pos_cur, max_tok - (int)gen.size() + 1, emitted);
+                    if (eng.cancel_requested.load(std::memory_order_relaxed)) { alive = false; break; }
                     if (emitted.empty()) break;
                     pos_cur += (int)emitted.size();
+                    pos_cur_ns = pos_cur;
                     for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
                         int t_em = emitted[ei];
                         if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
@@ -4122,13 +4361,17 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 std::vector<int> emitted;
                 int pos_cur = (int)ids.size();
                 bool stop_hit = false;
-                while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && !stop_hit) {
+                while ((int)gen.size() < max_tok && pos_cur < eng.max_ctx - 1 && alive && !stop_hit) {
+                    if (oro_should_abort_request(cli)) { alive = false; break; }
                     if (is_eos(eng.model.cfg, nxt)) break;
                     if (!push_nonstream_tok(nxt)) break;
                     if ((int)gen.size() >= max_tok || pos_cur >= eng.max_ctx - 2) { hit_length = ((int)gen.size() >= max_tok); break; }
+                    if (oro_should_abort_request(cli)) { alive = false; break; }
                     eng.step_ngram_speculative(nxt, pos_cur, max_tok - (int)gen.size() + 1, emitted);
+                    if (eng.cancel_requested.load(std::memory_order_relaxed)) { alive = false; break; }
                     if (emitted.empty()) break;
                     pos_cur += (int)emitted.size();
+                    pos_cur_ns = pos_cur;
                     for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
                         int t_em = emitted[ei];
                         if (is_eos(eng.model.cfg, t_em)) { stop_hit = true; break; }
@@ -4139,11 +4382,25 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                 }
             } else {
                 for (int k = 0; k < max_tok && (int)(ids.size() + k) < eng.max_ctx - 1; ++k) {
+                    if (oro_should_abort_request(cli)) { alive = false; break; }
                     if (is_eos(eng.model.cfg, nxt)) break;
                     if (!push_nonstream_tok(nxt)) break;
                     if ((int)gen.size() >= max_tok) { hit_length = true; break; }
+                    if (oro_should_abort_request(cli)) { alive = false; break; }
                     nxt = eng.step(nxt, (int)ids.size() + k, false);
+                    pos_cur_ns = (int)ids.size() + k + 1;
+                    if (eng.cancel_requested.load(std::memory_order_relaxed)) { alive = false; break; }
                 }
+            }
+            if (!alive || oro_should_abort_request(cli)) {
+                const bool partial = eng.cancel_requested.load(std::memory_order_relaxed);
+                printf("[OROCHI CANCEL] Client disconnected mid-decode (tok=%zu, partial=%d) — releasing GPU cleanly!\n",
+                       gen.size(), partial ? 1 : 0);
+                fflush(stdout);
+                apply_cancel_kv_cleanup(has_mm_oai, /*in_prefill=*/false, partial, pf_start, (size_t)pos_cur_ns);
+                oro_close_sock(cli);
+                update_bg_engine_telemetry(eng);
+                continue;
             }
             double dt = std::max(1e-6, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             double pf_ms = std::chrono::duration<double, std::milli>(t0 - t_pf0).count();
@@ -4205,7 +4462,14 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                        "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
                        ",\"finish_reason\":\"" + freason + "\"}]" + meta;
             }
-            reply_http(200, resp);
+            const bool sent_ok = reply_http(200, resp);
+            if (!sent_ok) {
+                printf("[OROCHI CANCEL] Client broken pipe writing non-streaming reply — clearing prompt cache!\n");
+                fflush(stdout);
+                apply_cancel_kv_cleanup(has_mm_oai, /*in_prefill=*/false, /*partial_abort=*/false, pf_start, (size_t)pos_cur_ns);
+                update_bg_engine_telemetry(eng);
+                continue;
+            }
             if (!is_raw_mode && !hit_length && !stop_flt.hit && !raw_acc.empty() && !has_mm_oai) { // [v2.0-vision + v2.2-agent-tools]
                 clear_prompt_cache();
                 if (uses_rich_tools) {
