@@ -559,7 +559,7 @@ struct BouncerPropsInfo {
     bool supports_thinking = false;
     bool supports_tools = true;
     bool vision = false;
-    std::string build_info = "BLACKADDER v2.2 (Vulkan 1.2)";
+    std::string build_info = "BLACKADDER v2.3.3 (Vulkan 1.2)";
 };
 
 inline std::string format_props_json(const BouncerPropsInfo& info) {

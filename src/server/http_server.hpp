@@ -2809,7 +2809,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             }
             os << "],\"active_loras\":" << format_active_loras_json_array(hs.active_loras)
                << ",\"loras_dir_configured\":" << (hs.loras_enabled ? "true" : "false")
-               << ",\"build_info\":\"BLACKADDER v2.2 (Vulkan 1.2)\"}";
+               << ",\"build_info\":\"BLACKADDER v2.3.3 (Vulkan 1.2)\"}";
             reply_http(200, os.str());
             continue;
         }

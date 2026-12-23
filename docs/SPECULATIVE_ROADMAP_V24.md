@@ -1,8 +1,8 @@
 # BLACKADDER v2.4+ Speculative Decoding & RADV Performance Roadmap
 
-*Compiled from `@perf-scout` read-only audit of v2.3.2 (`1819e87`, 2026-12-22), updated with v2.3.3 landed status (`0669bd7` + `0104ed0`). Target hardware: AMD RX 6800 XT (RDNA2 / Navi 21, 72 CUs, Mesa RADV Vulkan 1.2, 16 GiB VRAM) running hybrid Nemotron-H Mamba-2 (Cascade-3 30B-A3B), Qwen4 MTP, Gemma4 draft, and GGUF MoE/dense models for long-context agentic tool-calling loops.*
+*Compiled from an architecture audit of v2.3.2 (`1819e87`, 2026-12-22), updated with v2.3.3 landed status (`02ff103` + `0104ed0`). Target hardware: AMD RX 6800 XT (RDNA2 / Navi 21, 72 CUs, Mesa RADV Vulkan 1.2, 16 GiB VRAM) running hybrid Nemotron-H Mamba-2 (Cascade-3 30B-A3B), Qwen4 MTP, Gemma4 draft, and GGUF MoE/dense models for long-context agentic tool-calling loops.*
 
-> **Provenance note:** All external references and numbers below come verbatim from the v2.3.2 source audit and cited GitHub PRs/commits/papers (no `getxapi` results due to HTTP 429 on `/twitter/tweet/advanced_search`). No unverified benchmarks are included.
+> **Provenance note:** All external references and numbers below come verbatim from the v2.3.2 source audit and cited GitHub PRs, commits, and papers. No unverified benchmarks are included.
 
 ---
 
@@ -26,14 +26,14 @@
 
 ## Bucket B — Ranked v2.4+ Roadmap (by RX 6800 XT ROI)
 
-### 1. Hybrid N-gram/Suffix-Tree + MTP Cost-Aware EMA Arbiter (`Qwen4-35B-A3B` & OMP loops)
-- **Gap:** `qwen4_mtp.inc:1110` runs only `blk.40` MTP (max 2-3 tok/cyc, `74.5-82.7 tok/s`), ignoring exact code/tool-output matches in context where `--spec` N-gram already hit `87.17 tok/s` (`5.70 tok/cyc`). And `forward_batch.inc:973` does a naive backward linear scan capped at 8,192 tokens (missing 64K-256K OMP file reads).
+### 1. Hybrid N-gram/Suffix-Tree + MTP Cost-Aware EMA Arbiter (`Qwen4-35B-A3B` & agentic coding loops)
+- **Gap:** `qwen4_mtp.inc:1110` runs only `blk.40` MTP (max 2-3 tok/cyc, `74.5-82.7 tok/s`), ignoring exact code/tool-output matches in context where `--spec` N-gram already hit `87.17 tok/s` (`5.70 tok/cyc`). And `forward_batch.inc:973` does a naive backward linear scan capped at 8,192 tokens (missing 64K-256K long-context coding file reads).
 - **References:**
   - `stew675/llama-cpp-rdna-boosts` `r600` PR #586 (2026-12-22, `LLAMA_SPEC_HYBRID_ARBITER`: `1.05x` skip bonus, probes skipped n-gram hits every 16 steps)
   - `stew675/llama-cpp-rdna-boosts` `r597` PR #576 (`ngram-v2`, `n_max=63`)
   - `SuffixDecoding` (`arXiv:2411.04975`, `snowflakedb/ArcticInference`: up to `5.3x` on SWE-bench, `1.8-4.5x` on OpenHands agentic coding)
 - **Implementation sketch:** Maintain an incremental CPU suffix automaton / rolling hash-index over full `kv_tok_ids` (0 VRAM, O(1) lookup beyond 8K) + per-bucket EMA arbiter choosing suffix vs `blk.40` MTP each cycle; cross-turn response corpus optional.
-- **Expected impact (projected, unverified on RX 6800 XT):** `+15-40%+` on repetitive OMP patches/tool JSON/file edits (exact lossless).
+- **Expected impact (projected, unverified on RX 6800 XT):** `+15-40%+` on repetitive agentic patches, tool JSON, and file edits (exact lossless).
 
 ### 2. Nemotron-H Mamba-2 Speculative Rollback + Suffix/N-gram Speculation
 - **Gap:** `forward_batch.inc:973` hard-disables `ngram_spec` when `C.has_mamba2`, and `snapshot_state()`/`restore_state()` (`forward_batch.inc:2-50`) only cover `has_deltanet`. Yet Nemotron-H Mamba-2 state is only `46 MiB` (`conv=2.2 MiB`) — `<0.1 ms` D2D copy at 502 GB/s GDDR6.
@@ -43,7 +43,7 @@
   - `vLLM` PR #40454 (`--mamba-cache-mode align`)
   - `SGLang` `MambaRadixCache` / `UnifiedRadixCache`
 - **Implementation sketch:** Snapshot `b_state` + `b_conv` (48 MiB) pre-verify; on partial accept `m_end < B-1`, restore + replay `mamba2_batch` (`B_keep = m_end+1`, or store per-token activation replay / `B` small checkpoints if VRAM allows — `8*46 = 368 MiB`).
-- **Expected impact (projected, unverified on RX 6800 XT):** `1.4-2.5x` on repetitive OMP code/XML tool calls on Cascade-3 (pushes `148.8 tok/s` toward `200-350 tok/s` on edits).
+- **Expected impact (projected, unverified on RX 6800 XT):** `1.4-2.5x` on repetitive agentic code and XML tool calls on Cascade-3 (pushes `148.8 tok/s` toward `200-350 tok/s` on edits).
 
 ### 3. `mamba2_batch.comp` Occupancy Split -> Mamba-2 SSD Chunked Prefill
 - **Gap:** `forward_batch.inc:1250` dispatches `64` WGs on a `72-CU` RX 6800 XT (8 CUs idle, 1 WG/CU), and `mamba2_batch.comp:135-177` runs a serial `for (b = 0..B-1)` loop inside each WG with `red32` per `(b, p)` — driving the `-24..-30%` `pp2048` gap vs `llama.cpp` `1,395 tok/s`.

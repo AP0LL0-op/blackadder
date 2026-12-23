@@ -1,9 +1,19 @@
-# BLACKADDER v2.3
+# BLACKADDER v2.3.3
 
 ![BLACKADDER](./assets/blackadder_hero.jpg)
 
 > **Upstream Attribution & License (AGPL-3.0)**
 > **BLACKADDER** is an AMD RDNA2 / RDNA3 / Mesa RADV Vulkan 1.2 fork of **[`1picassoai/orochi`](https://github.com/1picassoai/orochi)** (`HEAD 3b83ead5`, tag `v0.2.3`), originally created by **[@_Vinnj](https://github.com/1picassoai)** (`1picassoai/orochi`). All original engine architecture, 4-bit S4 quantization, Dual-Brain execution, and KV-Vault concepts belong to upstream OROCHI. BLACKADDER inherits and preserves the **GNU Affero General Public License v3.0 (`AGPL-3.0`)** — see [`LICENSE`](./LICENSE).
+
+---
+
+## What's New in BLACKADDER v2.3.3
+
+- **Immediate HTTP/SSE/Non-Streaming Client-Disconnect Abort & Slot/KV Hygiene** (`src/server/http_server.hpp`, `src/engine/{forward_step,forward_batch}.inc`, `src/engine/qwen4_mtp.inc`, `tests/test_disconnect_abort.cpp`): POSIX `poll(POLLIN | POLLRDHUP, 0)` + `MSG_PEEK | MSG_DONTWAIT` (handles `FIN` incl. unread trailing bytes, `RST`/`POLLERR`/`POLLHUP`, `POLLNVAL`, shutdown), `MSG_NOSIGNAL` `send_all()` + `bool reply_raw()`/`reply_http()`, silent-buffer polling during UTF-8 / `StopSeqFilter` / `<think>` / `<tool_call>` buffering, abort checks across all 4 streaming and 4 non-streaming decode paths, decoupled HTTP cancel probe (`extra_cancel=nullptr`), `thread_local ScopedCancelProbe` mid-layer cancel hooks (incl. `step_mtp_speculative` bailout), `HttpSlotGuard`, and conservative `attempted_end` SWA-safe recovery (`decide_cancel_kv_action`). Verified **`148 / 148`** ASan+UBSan assertions (`test_disconnect_abort`) and live **AMD RX 6800 XT (RDNA2, Mesa RADV Vulkan 1.2)** **`50 ms` GPU release (`91% -> 0%`, `slot_idle=50ms`, verbatim parity PASS)**.
+- **Exact-FP32 `shaders/gemm_s8_tiled.comp` & Grouped MoE Tiled Dispatch**: `BM=64xBN=64xBK=32` planar S8 GEMM (`int8 [-128..127]` lossless in `float16_t s_W[32][68]`, exact FP32 activations/accum, K-phase rotation; `64` VGPRs vs `128` in `gemm_s8_batch`, `0` spills, `13,312 B` LDS, `16` sg/SIMD, **`1.77-2.07x`** vs `gemm_s8_batch` on Radeon 780M `B=256`, worst FP64 err `1.436e-03`), preserving exact-FP32 Nemotron-H `wdown` prefill when `!nemotron_idp`, plus `gemm_s4_tiled_spv` reuse for grouped MoE (`grp.nh >= 32`).
+- **`shaders/mtp_moe_allgpu.comp` 2->4 Rows/Warp & Zero-Bounce GPU MTP Router**: `local_size_x` `128 -> 64` (keeps existing dispatch grid; `80` VGPRs, `0` spills, `3,072 B` LDS, `12` sg/SIMD, FP64 parity `<= 5.005e-04`), plus `p_mtp_router_gpu` writing directly to VRAM `b_mtp_rlog` (flag bit 7 `rlog_off_H`) and `thread_local` vector reuse in `mtp_compute_dist()`.
+- **Persistent `VkPipelineCache`, Queue Guard & `OROCHI_CPU_SPIN`**: Atomic temp+rename disk cache under `~/.cache/blackadder/` (`64 MiB` cap, corrupt fail-open, `OROCHI_NO_PIPELINE_CACHE=1`; **`328,544 B`** live on RX 6800 XT), explicit graphics+compute queue preference (`OROCHI_COMPUTE_QUEUE=1` fallback), and `OROCHI_CPU_SPIN` (default `80000`, clamped `0..5000000`).
+- **Combined Verification:** `0` `-Wall -Wextra` warnings, **`46 / 46`** `spirv-val --target-env vulkan1.2`, ASan+UBSan suites green (`test_disconnect_abort` `148/148`, `test_v231_ckpt_cache` `95/95`, `test_qwen4_mtp`, `test_utf8_chat_fixes` `4/4`), live AMD RX 6800 XT (`nemotron_h_moe`, `kv_mode=gpu_vram_8bit`, `ctx=262144`, `15.243 / 15.481 GiB` VRAM) `770.3 pp / 90.1 tg tok/s` end-to-end streaming TTFT/decode (cold `110/128` + PCIe slab), `0.50 GiB` idle after stop. Ranked v2.4+ roadmap in [`docs/SPECULATIVE_ROADMAP_V24.md`](./docs/SPECULATIVE_ROADMAP_V24.md).
 
 ---
 

@@ -1,10 +1,10 @@
 <div align="center">
   <img src="./assets/blackadder_patch.jpg" alt="BLACKADDER Tactical Patch" width="148" />
 
-  <h1>BLACKADDER v2.3</h1>
+  <h1>BLACKADDER v2.3.3</h1>
 
   <p><strong>The 5.0 MB Zero-ROCm Omnimodal Bare-Metal C++17 + Vulkan 1.2 Engine for AMD RDNA2 / RDNA3 / Mesa RADV</strong><br />
-  <strong>4 Modalities · 1 Static Binary · 45 Validated SPIR-V Shaders · 16 ASan+UBSan Suites · 0% CUDA · 0% ROCm · 0% Python</strong><br />
+  <strong>4 Modalities · 1 Static Binary · 46 Validated SPIR-V Shaders · 19 ASan+UBSan Suites · 0% CUDA · 0% ROCm · 0% Python</strong><br />
   <strong>Native Mamba-2 Hybrid &amp; 1M Context:</strong> <strong><code>Nemotron-Labs-Cascade-3-30B-A3B</code></strong> (<code>nemotron_h_moe</code>, 23L Mamba-2 SSM + 23L Non-Gated ReLU&sup2; MoE + 6L Pure NoPE GQA) at <strong>148.84 tok/s</strong> (All-S4 + PCIe zero-copy, <strong>+37.2% vs hand-tuned peak <code>llama.cpp</code></strong>) / <strong>108.95 tok/s</strong> (S8-BB) · <strong>64K &amp; 256K needle 100% exact</strong> (`0.11` / `0.42 GiB` KV) · <strong>1M context (`1,048,576`) live @ 78.14 tok/s</strong> (`1.69 GiB` 4-bit KV + `46 MiB` Mamba-2 state in `15.32 GiB` VRAM) · <strong>18/18 Tekken BPE</strong> &amp; native XML <code>tool_calls</code><br />
   <strong>Agent-Ready LLMs &amp; 256K QSA:</strong> Native OpenAI <code>tools</code> / <code>tool_calls</code> (streaming SSE + multi-turn <code>role:"tool"</code> for <strong>Nemotron-Cascade-3</strong>, <strong>Muse Harmony/Atem</strong> &amp; <strong>Qwen3/Qwen4</strong>) · <strong><code>14/14</code> bit-exact GPT-4o BPE</strong> (<code>heretic-q8</code> <strong>15/16</strong> bakeoff) · <code>Qwen4-35B-A3B</code> at <strong>74.5–95.3 tok/s native <code>blk.40</code> MTP</strong> &amp; <strong>256K QSA (`103K` dual-needle exact, `14.83 GiB`)</strong> · <code>Muse-Glimmer-1.5-30B</code> up to <strong>512K exact VRAM KV</strong> / <strong>1M KV-Vault</strong> · <strong>Phoenix Bouncer Drop-In (`199 ms` SIGTERM teardown)</strong><br />
   <strong>Native Vision (<code>--mmproj</code>):</strong> GPU 27L Qwen3-VL/Qwen4 ViT w/ Wave32 Flash-Attention 2 (<strong>1.03 s</strong> for 1,008 HD tokens, exact OCR, OpenAI <code>image_url</code> &amp; XSS-safe Web UI upload)<br />
@@ -26,6 +26,27 @@
 
 > **Upstream Attribution & License (`AGPL-3.0`)**
 > **BLACKADDER** is an AMD RDNA2 / RDNA3 / Mesa RADV fork of **[`1picassoai/orochi`](https://github.com/1picassoai/orochi)** (`v0.2.3`, commit `3b83ead5`) by **[@_Vinnj](https://github.com/1picassoai)**. All original engine architecture, 4-bit S4 quantization, Dual-Brain execution, and KV-Vault concepts belong to upstream OROCHI. BLACKADDER preserves the **GNU Affero General Public License v3.0 (`AGPL-3.0`)** — see [`LICENSE`](./LICENSE).
+
+---
+
+## What's New in BLACKADDER v2.3.3 (Client-Disconnect Abort, Exact-FP32 S8 Tiled GEMM & RADV Tuning)
+
+Hardened for long-running agentic tool-calling servers on **AMD RX 6800 XT (RDNA2, Mesa RADV Vulkan 1.2)** (`0` `-Wall -Wextra` warnings, **`46 / 46`** `spirv-val --target-env vulkan1.2`, **`0`** spilled VGPRs / `0 B` scratch):
+
+- **Immediate Client-Disconnect Abort & Slot/KV Hygiene (`src/server/http_server.hpp`, `src/engine/{forward_step,forward_batch}.inc`, `src/engine/qwen4_mtp.inc`, `tests/test_disconnect_abort.cpp`):**
+  - POSIX `poll(POLLIN | POLLRDHUP, 0)` + `MSG_PEEK | MSG_DONTWAIT` catches `FIN` (including unread trailing bytes), `RST` (`POLLERR | POLLHUP`), `POLLNVAL`, and server shutdown; `send_all()` handles `EINTR`/`EPIPE`/`ECONNRESET` cleanly with `MSG_NOSIGNAL`, and `reply_raw()`/`reply_http()` return `bool` so broken-pipe replies skip prompt caching and hot-expert promotion.
+  - Closed the streaming silent-buffer blind spot (polling during UTF-8, `StopSeqFilter`, `<think>`, and multi-token `<tool_call>` buffering), added abort checks across all 4 streaming and 4 non-streaming decode paths, decoupled HTTP probes from sticky `bg.cancel_req`, and wired zero-overhead `thread_local ScopedCancelProbe` mid-layer cancel hooks (including `step_mtp_speculative` bailout), `HttpSlotGuard` `/slots` tracking, and conservative `attempted_end` SWA-safe post-cancel KV recovery (`decide_cancel_kv_action`).
+  - **Verified:** **`148 / 148`** loopback TCP assertions in `test_disconnect_abort` (ASan+UBSan) and live **AMD RX 6800 XT (RDNA2, Mesa RADV Vulkan 1.2)** mid-stream abort releasing the GPU from **`91% -> 0%` in `50 ms`** (`slot_idle=50ms`, post-cancel verbatim parity PASS).
+- **Exact-FP32 Tiled S8 GEMM & Grouped MoE Tiled Dispatch (`shaders/gemm_s8_tiled.comp`, `src/engine/{engine_loader,forward_batch}.inc`):**
+  - New `BM=64xBN=64xBK=32` planar 8-bit S8 GEMM keeping `int8 [-128..127]` lossless in `float16_t s_W[32][68]` with exact FP32 activations, FP32 accumulation, and K-phase rotation (`64` VGPRs vs `128` in `gemm_s8_batch`, `0` spills, `13,312 B` LDS, `16` subgroups/SIMD; **`1.77-2.07x`** faster vs `gemm_s8_batch` on Radeon 780M `B=256`, worst FP64 err `1.436e-03`). Preserves Nemotron-H exact-FP32 `wdown` prefill when `!nemotron_idp`.
+  - Reuses `gemm_s4_tiled_spv` for grouped MoE dynamic dispatches (`grp.nh >= 32`, guarded on `H` and `moe_mi` multiples of `128`).
+- **4-Row `mtp_moe_allgpu.comp` & Zero-Bounce GPU MTP Router (`shaders/mtp_moe_allgpu.comp`, `src/engine/qwen4_mtp.inc`):**
+  - Switched `local_size_x` `128 -> 64` (2 warps × 4 rows/warp, preserving the exact existing dispatch grid; `80` VGPRs, `0` spills, `3,072 B` LDS, `12` subgroups/SIMD, FP64 parity max err `<= 5.005e-04`).
+  - Added `p_mtp_router_gpu` writing directly to resized VRAM `b_mtp_rlog` (flag bit 7 `rlog_off_H`), eliminating the host-cached bounce copy and two `transfer_barrier()`s, plus `thread_local` scratch reuse in `mtp_compute_dist()`.
+- **Persistent `VkPipelineCache`, Queue Guard & CPU Spin Knob (`src/engine/{vk_context.inc,vk_types.hpp,cpu_pool.hpp}`):**
+  - Atomic temp+rename disk cache under `~/.cache/blackadder/` keyed on `(vendorID, deviceID, driverVersion, pipelineCacheUUID)` (`64 MiB` cap, corrupt fail-open, `OROCHI_NO_PIPELINE_CACHE=1` opt-out; **`328,544 B`** verified live on RX 6800 XT).
+  - Explicit universal graphics+compute queue family preference (`OROCHI_COMPUTE_QUEUE=1` fallback) and env-tunable `OROCHI_CPU_SPIN` (default `80000`, clamped `0..5000000`).
+- **Live AMD RX 6800 XT (RDNA2, Mesa RADV Vulkan 1.2) Smoke Check (`nemotron_h_moe`, `kv_mode=gpu_vram_8bit`, `ctx=262144`, `15.243 / 15.481 GiB` VRAM):** `770.3 pp / 90.1 tg tok/s` end-to-end streaming TTFT/decode (cold `110/128` + PCIe slab; exact-FP32 S8 tiled active), `0.50 GiB` idle after stop. See [`docs/SPECULATIVE_ROADMAP_V24.md`](./docs/SPECULATIVE_ROADMAP_V24.md) for the ranked v2.4+ speculative & RADV roadmap.
 
 ---
 
