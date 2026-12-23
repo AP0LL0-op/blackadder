@@ -2525,6 +2525,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         // Cancel and join any running generation thread BEFORE locking gpu_mu (zero UAF / deadlock!)
         bg.cancel_req.store(true);
         if (bg_worker.joinable()) bg_worker.join();
+        bg.cancel_req.store(false);
 
         auto t_sw0 = std::chrono::steady_clock::now();
         is_switching.store(true);
@@ -3180,6 +3181,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
         if (method == "POST" && req_path == "/api/reset_cache") {
             bg.cancel_req.store(true);
             if (bg_worker.joinable()) bg_worker.join();
+            bg.cancel_req.store(false);
             std::lock_guard<std::mutex> glk(gpu_mu);
             clear_prompt_cache();
             if (eng_ptr) eng_ptr->reset();
@@ -3793,7 +3795,9 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
             }
 
             HttpSlotGuard slot_guard(bg, eng.cancel_requested, next_job_id++);
-            SockCancelProbeCtx http_probe_ctx{cli, &bg.cancel_req};
+            // HTTP requests are served inline on the accept thread, so /api/stop cannot arrive mid-request;
+            // keep extra_cancel=nullptr so a prior idle /api/stop, /api/reset_cache, or /api/switch never poisons HTTP calls.
+            SockCancelProbeCtx http_probe_ctx{cli, nullptr};
             DenseVulkanEngine::ScopedCancelProbe http_probe_guard(sock_cancel_probe_cb, &http_probe_ctx);
 
             auto apply_cancel_kv_cleanup = [&](bool has_mm, bool in_prefill, bool partial_abort,

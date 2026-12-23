@@ -231,8 +231,19 @@ static void test_cancel_kv_policy_and_slot_guard() {
     check(bg.http_n_decoded.load() == 0, "slot guard clears http_n_decoded on exit");
     check(!eng_cancel.load(), "slot guard clears eng_cancel on exit");
 
-    // ScopedCancelProbe nesting + extra_cancel (bg.cancel_req)
+    // Stale bg.cancel_req == true (from idle /api/stop, /api/reset_cache, or /api/switch) must not poison HTTP slot probe
     auto lp = make_loopback_pair();
+    bg.cancel_req.store(true);
+    SockCancelProbeCtx http_ctx{lp.server_fd, nullptr};
+    {
+        HttpSlotGuard sg(bg, eng_cancel, 78u);
+        DenseVulkanEngine::ScopedCancelProbe g_http(sock_cancel_probe_cb, &http_ctx);
+        check(!sock_cancel_probe_cb(&http_ctx), "HTTP slot probe ignores stale bg.cancel_req=true");
+        check(!eng_cancel.load(), "HTTP eng_cancel stays clear when bg.cancel_req=true");
+    }
+    bg.cancel_req.store(false);
+
+    // ScopedCancelProbe nesting + extra_cancel (bg.cancel_req for bg_worker)
     std::atomic<bool> extra{false};
     SockCancelProbeCtx ctx1{lp.server_fd, &extra};
     check(DenseVulkanEngine::cancel_probe_slot().fn == nullptr, "probe initially null");
@@ -276,7 +287,7 @@ static void test_mid_prefill_abort_via_probe() {
 
     {
         HttpSlotGuard sg(bg, cancel_flag, 101u);
-        SockCancelProbeCtx pctx{lp.server_fd, &bg.cancel_req};
+        SockCancelProbeCtx pctx{lp.server_fd, nullptr};
         DenseVulkanEngine::ScopedCancelProbe pg(sock_cancel_probe_cb, &pctx);
 
         auto probe_check = [&]() -> bool {
