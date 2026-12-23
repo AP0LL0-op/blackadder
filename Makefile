@@ -130,9 +130,13 @@ test_v231_ckpt_cache: $(BUILD)/embedded_spv.hpp tests/test_v231_ckpt_cache.cpp s
 	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_v231_ckpt_cache.cpp -o $(BUILD)/test_v231_ckpt_cache $(LDFLAGS)
 	./$(BUILD)/test_v231_ckpt_cache
 
-test_all: test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache
+test_disconnect_abort: $(BUILD)/embedded_spv.hpp tests/test_disconnect_abort.cpp src/server/http_server.hpp src/engine/forward_step.inc src/engine/forward_batch.inc | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_disconnect_abort.cpp -o $(BUILD)/test_disconnect_abort $(LDFLAGS)
+	./$(BUILD)/test_disconnect_abort
+
+test_all: test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_disconnect_abort
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_all clean
+.PHONY: all windows verify test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_disconnect_abort test_all clean
